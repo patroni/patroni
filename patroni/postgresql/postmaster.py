@@ -222,10 +222,10 @@ class PostmasterProcess(psutil.Process):
             the list of children could not be retrieved or some backends were still alive after
             *stop_timeout*.
         """
-        # These regexps are cross checked against versions PostgreSQL 9.1 .. 18
+        # These regexps are cross checked against versions PostgreSQL 9.1 .. 19
         aux_proc_re = re.compile("(?:postgres:)( .*:)? (?:(?:archiver|startup|autovacuum launcher|autovacuum worker|"
                                  "checkpointer|logger|stats collector|wal receiver|wal writer|writer)(?: process  )?|"
-                                 "walreceiver|wal sender process|walsender|walwriter|background writer|"
+                                 "syslogger|walreceiver|wal sender process|walsender|walwriter|background writer|"
                                  "logical replication launcher|logical replication worker for subscription|"
                                  "logical replication tablesync worker for subscription|"
                                  "logical replication parallel apply worker for subscription|"
