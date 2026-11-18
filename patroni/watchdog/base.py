@@ -141,6 +141,8 @@ class Watchdog(object):
             actual_timeout = self._set_timeout()
         except WatchdogError as e:
             logger.warning("Could not activate %s: %s", self.impl.describe(), e)
+            # The device is armed if open() succeeded, but _set_timeout() failed
+            self._disable()
             self.impl = NullWatchdog()
             actual_timeout = self.impl.get_timeout()
 
@@ -199,6 +201,9 @@ class Watchdog(object):
                 self.impl.keepalive()
                 logger.warning("Watchdog implementation can't be disabled. System will reboot after "
                                "%s seconds when watchdog times out.", self.impl.get_timeout())
+        except WatchdogError as e:
+            logger.error("Error while disabling watchdog: %s", e)
+        try:
             self.impl.close()
         except WatchdogError as e:
             logger.error("Error while disabling watchdog: %s", e)
