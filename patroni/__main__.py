@@ -186,6 +186,10 @@ class Patroni(AbstractPatroniDaemon, Tags):
             if local or received_new_cert:
                 self.api.reload_config(self.config['restapi'])
             self.watchdog.reload_config(self.config)
+            if self.watchdog.needs_immediate_keepalive:
+                # Not every DCS starts the next cycle right away when the TTL changes, so the HA loop would sleep for
+                # the new loop_wait while the watchdog is still armed with the timeout of the previous configuration.
+                self.ha.wakeup()
             self.postgresql.reload_config(self.config['postgresql'], sighup)
             self.dcs.reload_config(self.config)
         except Exception:
