@@ -708,6 +708,9 @@ class Postgresql(object):
     def set_role(self, value: str) -> None:
         with self._role_lock:
             self._role = value
+        if value not in ('primary', 'master', 'promoted') \
+                and hasattr(self, 'sync_handler'):
+            self.sync_handler.reset_state()
 
     @property
     def state(self) -> str:
