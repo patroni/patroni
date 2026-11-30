@@ -2,7 +2,7 @@ import logging
 import subprocess
 
 from threading import Lock
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import psutil
 
@@ -72,11 +72,30 @@ class CancellableExecutor(object):
 
 class CancellableSubprocess(CancellableExecutor):
 
-    def __init__(self) -> None:
+    def __init__(self, stopping: Callable[[], bool] = lambda: False) -> None:
+        """Set up a cancellable subprocess runner.
+
+        :param stopping: callback returning ``True`` when shutdown should prevent launching another subprocess.
+        """
         super(CancellableSubprocess, self).__init__()
+        self._stopping = stopping
         self._is_cancelled = False
 
-    def call(self, *args: Any, **kwargs: Any) -> Optional[int]:
+    def call(self, *args: Any, stopping: Optional[Callable[[], bool]] = None, **kwargs: Any) -> Optional[int]:
+        """Start a cancellable subprocess, optionally capture its output, and wait for it to finish.
+
+        :param args: positional arguments for :class:`psutil.Popen`, including the command to run.
+        :param stopping: optional callback overriding the runner's default check for this call. Returning ``True``
+                         prevents launch even if the executor has not been cancelled.
+        :param kwargs: keyword arguments for :class:`psutil.Popen`, except for the following options consumed here.
+        :keyword communicate: optional :class:`dict` used to exchange data with the process. When provided,
+                              *stdout* and *stderr* are captured and stored back into it under the ``stdout`` and
+                              ``stderr`` keys, and an optional ``input`` value is sent to *stdin*.
+
+        :raises PostgresException: if the executor was already cancelled.
+
+        :returns: the process' exit code, or ``None`` if launch was refused or failed.
+        """
         for s in ('stdin', 'stdout', 'stderr'):
             kwargs.pop(s, None)
 
@@ -98,7 +117,7 @@ class CancellableSubprocess(CancellableExecutor):
                     raise PostgresException('cancelled')
 
                 self._is_cancelled = False
-                started = self._start_process(*args, **kwargs)
+                started = not (stopping or self._stopping)() and self._start_process(*args, **kwargs)
 
             if started and self._process is not None:
                 if isinstance(communicate, dict):
