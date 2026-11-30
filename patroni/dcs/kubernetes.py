@@ -1303,6 +1303,7 @@ class Kubernetes(AbstractDCS):
                 # therefore we will check if annotations on the read object match expectations.
                 if kind and kind_resource_version != resource_version and\
                         all(kind_annotations.get(k) == v for k, v in annotations.items()):
+                    self._kinds.set(self.leader_path, kind)
                     ret = True
 
         if not ret:
