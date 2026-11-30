@@ -28,6 +28,7 @@ from . import global_config, psycopg
 from .__main__ import Patroni
 from .dcs import Cluster
 from .exceptions import PostgresConnectionException, PostgresException
+from .interrupt import Interrupter, interruptible_call, interruptible_reader, interruptible_writer, RequestInterrupted
 from .postgresql.misc import postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .thread_pool import PatroniThreadPoolExecutor
 from .utils import cluster_as_json, deep_compare, enable_keepalive, getaddrinfo, parse_bool, \
@@ -988,7 +989,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 * exception is faced while performing an immediate restart.
 
             * ``409``: if another restart was already previously scheduled; or
-            * ``503``: if any issue was found while performing an immediate restart; or
+            * ``503``: if shutting down or any issue was found while performing an immediate restart; or
             * HTTP status returned by :func:`parse_schedule`, if any error was observed while parsing the schedule.
 
         .. note::
@@ -1048,6 +1049,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 if self.server.patroni.ha.schedule_future_restart(request):
                     data = "Restart scheduled"
                     status_code = 202
+                elif self.server.patroni.received_sigterm:
+                    data = 'shutdown already in progress'
+                    status_code = 503
                 else:
                     data = "Another restart is already scheduled"
                     status_code = 409
@@ -1066,11 +1070,15 @@ class RestApiHandler(BaseHTTPRequestHandler):
         Response HTTP status codes:
 
             * ``200``: if a scheduled restart was removed; or
-            * ``404``: if no scheduled restart could be found.
+            * ``404``: if no scheduled restart could be found; or
+            * ``503``: if shutting down.
         """
         if self.server.patroni.ha.delete_future_restart():
             data = "scheduled restart deleted"
             code = 200
+        elif self.server.patroni.received_sigterm:
+            data = 'shutdown already in progress'
+            code = 503
         else:
             data = "no restarts are scheduled"
             code = 404
@@ -1351,6 +1359,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         ret = BaseHTTPRequestHandler.parse_request(self)
         if ret:
+            if self.server.interrupter.is_set():
+                self.send_error(503)
+                return False
             urlpath = urlparse(self.path)
             self.path = urlpath.path
             self.path_query = parse_qs(urlpath.query) or {}
@@ -1506,6 +1517,11 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         super(RestApiHandler, self).setup()
         self.connection.settimeout(self.server.request_timeout)
+        if isinstance(self.connection, socket.socket):
+            self.rfile.close()
+            self.rfile = interruptible_reader(self.connection, self.server.interrupter)
+            self.wfile.close()
+            self.wfile = interruptible_writer(self.connection, self.server.interrupter)
 
     def handle_one_request(self) -> None:
         """Parse and dispatch a request to the appropriate ``do_*`` method.
@@ -1601,6 +1617,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.__handshake_timeout: int = 2
         self.http_extra_headers: Dict[str, str] = {}
         self.patroni = patroni
+        self.interrupter = Interrupter()
         self.__listen = None
         self.__started = False
         self.request_queue_size = int(config.get('request_queue_size', 5))
@@ -1960,8 +1977,8 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
                     # blocks this worker forever, and `restapi.thread_pool_size`. Such clients are enough
                     # to make the REST API stop answering until Patroni is restarted.
                     request.settimeout(self.__handshake_timeout)
-                    request.do_handshake()
-                except OSError as e:
+                    interruptible_call(request, self.interrupter, request.do_handshake)
+                except (OSError, RequestInterrupted) as e:
                     # The client may reset the connection (or otherwise fail the TLS handshake, e.g.
                     # ssl.SSLError or a timeout -- all OSError subclasses) before we even start handling
                     # the request. In that case the parent process_request_thread(), which is responsible
@@ -1995,14 +2012,23 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         """
         try:
             super(RestApiServer, self).finish_request(request, client_address)
+        except RequestInterrupted:
+            logger.debug('Request from %s:%s was interrupted', client_address[0], client_address[1])
         except OSError as e:
             logger.debug('Connection from %s:%s was reset: %r', client_address[0], client_address[1], e)
 
     def shutdown(self) -> None:
+        """Stop accepting requests and interrupt client waits without waiting for active handlers."""
+        self.interrupter.interrupt()
         if self.__started and self.__listen is not None:
             super(RestApiServer, self).shutdown()
         self.__started = False
-        self._executor.shutdown(wait=True)
+        self._executor.shutdown(wait=False)
+
+    def wait(self) -> None:
+        """Wait for accepted requests to finish after HA shutdown."""
+        if not self.__started:
+            self._executor.shutdown(wait=True)
 
     def shutdown_request(self, request: Union[socket.socket, Tuple[bytes, socket.socket]]) -> None:
         """Shut down a request to the REST API.
@@ -2017,8 +2043,8 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
             try:
                 from ssl import SSLSocket
                 if isinstance(request, SSLSocket):  # pyright
-                    request.unwrap()
-            except Exception as e:
+                    interruptible_call(request, self.interrupter, request.unwrap)
+            except (Exception, RequestInterrupted) as e:
                 logger.debug('Failed to shutdown SSL connection: %r', e)
         super(RestApiServer, self).shutdown_request(request)
 
