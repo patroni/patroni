@@ -298,8 +298,9 @@ class TestKubernetesConfigMaps(BaseTestKubernetes):
 
     @patch.object(k8s_client.CoreV1Api, 'read_namespaced_config_map', create=True)
     def test_attempt_to_acquire_leader(self, mock_read):
-        metadata = k8s_client.V1ObjectMeta(resource_version='2', labels={'f': 'b'}, name='test',
-                                           annotations={'optime': '1234', 'leader': 'p-0', 'transitions': '0',
+        del self.k._kinds.get(self.k.leader_path).metadata.annotations['leader']
+        metadata = k8s_client.V1ObjectMeta(resource_version='2', labels={'f': 'b'}, name=self.k.leader_path,
+                                           annotations={'optime': '1234', 'leader': 'p-0', 'transitions': '1',
                                                         'renewTime': 'now', 'acquireTime': 'now', 'ttl': '30'})
         mock_read.return_value = k8s_client.V1ConfigMap(metadata=metadata)
         self.k.get_cluster = Mock(return_value=self.k.get_cluster())
@@ -310,6 +311,9 @@ class TestKubernetesConfigMaps(BaseTestKubernetes):
             mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
             self.k._isotime = Mock(return_value='now')
             self.assertTrue(self.k.attempt_to_acquire_leader())
+            with patch.object(self.k, 'patch_or_create', return_value=True) as release:
+                self.assertTrue(self.k.delete_leader(None))
+                release.assert_called_once_with(self.k.leader_path, {'leader': None}, '2', True, False, [])
 
             mock_read.side_effect = Exception
             self.assertFalse(self.k.attempt_to_acquire_leader())
