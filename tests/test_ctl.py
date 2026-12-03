@@ -935,6 +935,7 @@ class TestCtl(unittest.TestCase):
             result = self.runner.invoke(ctl, ['promote-cluster', 'dummy', '--force'])
             assert result.exit_code == 0
             assert 'cluster is successfully promoted' in result.output
+            assert mock_get_cluster.call_count == 3
 
 
 class TestPatronictlPrettyTable(unittest.TestCase):
