@@ -17,19 +17,22 @@ class QuorumTest(unittest.TestCase):
 
     def check_state_transitions(self, leader: str, quorum: int, voters: Set[str], numsync: int, sync: Set[str],
                                 numsync_confirmed: int, active: Set[str], sync_wanted: int, leader_wanted: str,
-                                expected: List[Tuple[str, str, int, Set[str]]]) -> None:
+                                expected: List[Tuple[str, str, int, Set[str]]],
+                                quorum_catchup_pending: bool = False) -> None:
         self.nesting += 1
         kwargs = {
             'leader': leader, 'quorum': quorum, 'voters': voters,
             'numsync': numsync, 'sync': sync, 'numsync_confirmed': numsync_confirmed,
-            'active': active, 'sync_wanted': sync_wanted, 'leader_wanted': leader_wanted
+            'active': active, 'sync_wanted': sync_wanted, 'leader_wanted': leader_wanted,
+            'quorum_catchup_pending': quorum_catchup_pending
         }
         state = {k: v for k, v in kwargs.items()}
         result = list(QuorumStateResolver(**kwargs))
         self.assertEqual(result, expected)
 
-        # also check interrupted transitions
-        if len(result) > 0 and result[0][0] != 'restart' and kwargs['leader'] == result[0][1]:
+        # also check interrupted transitions, unless the state is read again right after the first one
+        if len(result) > 0 and result[0][0] != 'restart' and kwargs['leader'] == result[0][1] \
+                and (len(result) == 1 or result[1][0] != 'restart'):
             if result[0][0] == 'sync':
                 kwargs.update(numsync=result[0][2], sync=result[0][3])
             else:
@@ -142,7 +145,7 @@ class QuorumTest(unittest.TestCase):
                                      numsync=1, sync=set('b'), numsync_confirmed=1, active=set('bc'),
                                      sync_wanted=2, leader_wanted=leader, expected=[
             ('sync', leader, 2, set('bc')),
-            ('quorum', leader, 1, set('bc')),
+            ('restart', leader, 0, set('b')),
         ])
         # Reduce quorum after added node caught up
         self.check_state_transitions(leader=leader, quorum=1, voters=set('bc'),
@@ -156,8 +159,7 @@ class QuorumTest(unittest.TestCase):
                                      numsync=1, sync=set('b'), numsync_confirmed=1, active=set('BCdE'),
                                      sync_wanted=2, leader_wanted=leader, expected=[
             ('sync', leader, 2, set('bC')),
-            ('quorum', leader, 3, set('bCdE')),
-            ('sync', leader, 2, set('bCdE')),
+            ('restart', leader, 0, set('b')),
         ])
         # Reduce quorum after added nodes caught up
         self.check_state_transitions(leader=leader, quorum=3, voters=set('bcde'),
@@ -277,13 +279,13 @@ class QuorumTest(unittest.TestCase):
                                      numsync=2, sync=set('bcde'), numsync_confirmed=2, active=set('bc'),
                                      sync_wanted=2, leader_wanted=leader, expected=[
             ('sync', leader, 2, set('bc')),
-            ('quorum', leader, 0, set('bc')),
+            ('restart', leader, 2, set('bcde')),
         ])
         self.check_state_transitions(leader=leader, quorum=2, voters=set('bcde'),
                                      numsync=2, sync=set('bcde'), numsync_confirmed=3, active=set('bcd'),
                                      sync_wanted=2, leader_wanted=leader, expected=[
             ('sync', leader, 2, set('bcd')),
-            ('quorum', leader, 1, set('bcd')),
+            ('restart', leader, 2, set('bcde')),
         ])
 
         # remove nodes and decrease sync
@@ -291,15 +293,13 @@ class QuorumTest(unittest.TestCase):
                                      numsync=2, sync=set('bcde'), numsync_confirmed=2, active=set('bc'),
                                      sync_wanted=1, leader_wanted=leader, expected=[
             ('sync', leader, 2, set('bc')),
-            ('quorum', leader, 1, set('bc')),
-            ('sync', leader, 1, set('bc')),
+            ('restart', leader, 2, set('bcde')),
         ])
         self.check_state_transitions(leader=leader, quorum=1, voters=set('bcde'),
                                      numsync=3, sync=set('bcde'), numsync_confirmed=2, active=set('bc'),
                                      sync_wanted=1, leader_wanted=leader, expected=[
             ('sync', leader, 3, set('bcd')),
-            ('quorum', leader, 1, set('bc')),
-            ('sync', leader, 1, set('bc')),
+            ('restart', leader, 1, set('bcde')),
         ])
 
         # Increase replication factor and decrease quorum
@@ -331,8 +331,8 @@ class QuorumTest(unittest.TestCase):
                                      sync_wanted=3, leader_wanted=leader, expected=[
             # node e removed from sync with replication factor increase
             ('sync', leader, 3, set('bcd')),
-            # node e removed from voters with quorum decrease
-            ('quorum', leader, 1, set('bcd')),
+            # b, c and d have to confirm it before e is removed from voters
+            ('restart', leader, 2, set('bcde')),
         ])
 
     def test_remove_nosync_node(self):
@@ -351,7 +351,7 @@ class QuorumTest(unittest.TestCase):
                                      sync_wanted=2, leader_wanted=leader, expected=[
             ('quorum', leader, 0, set('b')),
             ('sync', leader, 2, set('bd')),
-            ('quorum', leader, 1, set('bd'))
+            ('restart', leader, 0, set('b'))
         ])
 
     def test_promotion(self):
@@ -369,8 +369,8 @@ class QuorumTest(unittest.TestCase):
         self.check_state_transitions(leader='c', quorum=2, voters=set('abd'),
                                      numsync=1, sync=set('abd'), numsync_confirmed=0, active=set('b'),
                                      sync_wanted=1, leader_wanted='c', expected=[
-            ('sync', 'c', 1, set('b')),    # remove a from sync as inactive
-            ('quorum', 'c', 0, set('b')),  # remove a from voters and reduce quorum
+            ('sync', 'c', 1, set('b')),       # remove a from sync as inactive
+            ('restart', 'c', 2, set('abd')),  # b has to confirm it before a is removed from voters
         ])
 
         # alternative reality: next loop, no one reconnected
@@ -400,9 +400,8 @@ class QuorumTest(unittest.TestCase):
         self.check_state_transitions(leader=leader, quorum=1, voters=set('abc'),
                                      numsync=2, sync=set('abc'), numsync_confirmed=0, active=set('bc'),
                                      sync_wanted=1, leader_wanted=leader, expected=[
-            ('sync', leader, 2, set('bc')),     # Remove a from being synced to.
-            ('quorum', leader, 1, set('bc')),   # Remove a from quorum
-            ('sync', leader, 1, set('bc')),     # Can now reduce replication factor back
+            ('sync', leader, 2, set('bc')),      # Remove a from being synced to.
+            ('restart', leader, 1, set('abc')),  # b and c have to confirm it before a is removed from quorum
         ])
         # alternative reality: next loop, no one reconnected
         self.check_state_transitions(leader=leader, quorum=1, voters=set('abc'),
@@ -466,10 +465,8 @@ class QuorumTest(unittest.TestCase):
                                      sync_wanted=2, leader_wanted=leader, expected=[
             # node f removed from sync
             ('sync', leader, 4, set('bcde')),
-            # nodes e and f removed from voters with quorum decrease
-            ('quorum', leader, 1, set('bcd')),
-            # node e removed from sync with replication factor decrease
-            ('sync', leader, 2, set('bcd')),
+            # b, c, d and e have to confirm it before e and f are removed from voters
+            ('restart', leader, 1, set('bcdef')),
         ])
 
         # Interrupted state, and node g joined
@@ -492,10 +489,8 @@ class QuorumTest(unittest.TestCase):
                                      sync_wanted=2, leader_wanted=leader, expected=[
             # replace node e with f in sync
             ('sync', leader, 4, set('bcdf')),
-            # remove nodes e from voters with quorum decrease
-            ('quorum', leader, 2, set('bcdf')),
-            # reduce replication factor as it was requested
-            ('sync', leader, 2, set('bcdf')),
+            # b, c, d and f have to confirm it before e is removed from voters
+            ('restart', leader, 1, set('bcdef')),
         ])
 
         # node e returned
@@ -533,8 +528,8 @@ class QuorumTest(unittest.TestCase):
         self.check_state_transitions(leader='c', quorum=1, voters=set('ab'),
                                      numsync=1, sync=set('ab'), numsync_confirmed=0, active=set('b'),
                                      sync_wanted=1, leader_wanted='c', expected=[
-            ('sync', 'c', 1, set('b')),    # remove a from sync as inactive
-            ('quorum', 'c', 0, set('b')),  # remove a from voters and reduce quorum
+            ('sync', 'c', 1, set('b')),      # remove a from sync as inactive
+            ('restart', 'c', 1, set('ab')),  # b has to confirm it before a is removed from voters
         ])
 
     def test_voters_gone_while_increasing_replication_factor(self):
@@ -544,17 +539,17 @@ class QuorumTest(unittest.TestCase):
         self.check_state_transitions(leader=leader, quorum=1, voters=set('bc'),
                                      numsync=2, sync=set('bcd'), numsync_confirmed=2, active=set('cd'),
                                      sync_wanted=2, leader_wanted=leader, expected=[
-            ('quorum', leader, 1, set('bcd')),  # add d to voters, b must stay there until removed from sync
-            ('sync', leader, 2, set('cd')),     # remove b from sync
-            ('quorum', leader, 0, set('cd')),   # remove b from voters
+            ('quorum', leader, 1, set('bcd')),   # add d to voters, b must stay there until removed from sync
+            ('sync', leader, 2, set('cd')),      # remove b from sync
+            ('restart', leader, 1, set('bcd')),  # c and d have to confirm it before b is removed from voters
         ])
 
         # Node b was added to sync with replication factor increase, but before it was added to voters b and c are gone
         self.check_state_transitions(leader=leader, quorum=1, voters=set('cd'),
                                      numsync=2, sync=set('bcd'), numsync_confirmed=1, active=set('d'),
                                      sync_wanted=2, leader_wanted=leader, expected=[
-            ('sync', leader, 1, set('d')),    # remove b and c from sync
-            ('quorum', leader, 0, set('d')),  # remove c from voters
+            ('sync', leader, 1, set('d')),      # remove b and c from sync
+            ('restart', leader, 1, set('cd')),  # d has to confirm it before c is removed from voters
         ])
 
     def test_add_node_with_replication_factor_increase(self):
@@ -565,8 +560,7 @@ class QuorumTest(unittest.TestCase):
                                      numsync=1, sync=set('bc'), numsync_confirmed=2, active=set('bcd'),
                                      sync_wanted=3, leader_wanted=leader, expected=[
             ('sync', leader, 2, set('bcd')),    # add d to sync with replication factor increase
-            ('quorum', leader, 1, set('bcd')),  # add d to voters without changing guarantees
-            ('sync', leader, 3, set('bcd')),    # increase replication factor to requested value
+            ('restart', leader, 1, set('bc')),  # b, c and d have to confirm it before d is added to voters
         ])
 
     def test_reduce_replication_factor_before_new_node_confirmed(self):
@@ -579,4 +573,75 @@ class QuorumTest(unittest.TestCase):
                                      sync_wanted=1, leader_wanted=leader, expected=[
             ('quorum', leader, 2, set('bcd')),  # increase quorum before reducing replication factor
             ('sync', leader, 1, set('bcd')),    # reduce replication factor
+        ])
+
+    def test_catchup(self):
+        leader = 'a'
+
+        # synchronous_standby_names was changed from ANY 2 (b,c,d,e) to ANY 2 (d,e), but d and e didn't catch up yet
+        self.check_state_transitions(leader=leader, quorum=2, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set('de'),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[])
+
+        # f joined, quorum is increased to keep the guarantees given by the /sync key
+        self.check_state_transitions(leader=leader, quorum=3, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set('def'),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('quorum', leader, 4, set('bcdef')),
+            ('sync', leader, 2, set('def')),
+        ])
+
+        # e is gone, quorum is increased before numsync is reduced
+        self.check_state_transitions(leader=leader, quorum=2, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set('d'),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('quorum', leader, 3, set('bcde')),
+            ('sync', leader, 1, set('d')),
+        ])
+
+        # with empty voters only the recorded leader's vote counts
+        self.check_state_transitions(leader=leader, quorum=0, voters=set(),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set('d'),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('sync', leader, 1, set('d')),
+            ('restart', leader, 0, set()),
+        ])
+
+        # quorum can't be increased, but synchronous_standby_names can list active voters
+        self.check_state_transitions(leader=leader, quorum=4, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set('cd'),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('sync', leader, 2, set('cd')),
+        ])
+
+        # new nodes can't be added to voters, until they catch up only the leader's vote counts
+        self.check_state_transitions(leader=leader, quorum=4, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set('fgh'),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('quorum', leader, 0, set()),
+            ('sync', leader, 2, set('fgh')),
+            ('restart', leader, 0, set()),
+        ])
+
+        # d and e caught up, the /sync key can be updated as usual
+        self.check_state_transitions(leader=leader, quorum=2, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=2, active=set('de'),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('quorum', leader, 0, set('de')),
+        ])
+
+        # synchronous_node_count was reduced, quorum is increased before numsync is reduced
+        self.check_state_transitions(leader=leader, quorum=2, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set('de'),
+                                     sync_wanted=1, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('quorum', leader, 3, set('bcde')),
+            ('sync', leader, 1, set('de')),
+        ])
+
+        # without active nodes voters become empty as usual
+        self.check_state_transitions(leader=leader, quorum=2, voters=set('bcde'),
+                                     numsync=2, sync=set('de'), numsync_confirmed=0, active=set(),
+                                     sync_wanted=2, leader_wanted=leader, quorum_catchup_pending=True, expected=[
+            ('quorum', leader, 0, set()),
+            ('sync', leader, 0, set()),
         ])

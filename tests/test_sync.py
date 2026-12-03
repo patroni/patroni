@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch, PropertyMock
 
 from patroni import global_config
 from patroni.collections import CaseInsensitiveSet
-from patroni.dcs import Cluster, ClusterConfig, Status, SyncState
+from patroni.dcs import Cluster, ClusterConfig, Member, Status, SyncState
 from patroni.postgresql import Postgresql, PostgresqlState
 from patroni.postgresql.config import ConfigHandler
 from patroni.postgresql.misc import PostgresqlRole
@@ -125,6 +125,93 @@ class TestSync(BaseTestPostgresql):
                 {'pid': 200, 'application_name': a, 'sync_state': 'quorum', 'flush_lsn': 2},
                 {'pid': 201, 'application_name': b, 'sync_state': 'quorum', 'flush_lsn': 3}]
             self.assertEqual(self.s.current_state(self.cluster).sync_confirmed, CaseInsensitiveSet([b]))
+
+    @patch.object(Postgresql, 'last_operation', Mock(return_value=1))
+    def test_current_state_empty_after_reset(self):
+        # there is nothing to confirm, and during promotion the WAL marker would fail in recovery
+        with patch.object(Postgresql, '_cluster_info_state_get', side_effect=['', 'on', None]), \
+                patch.object(Postgresql, 'query') as mock_query:
+            self.assertEqual(self.s.current_state(self.cluster).sync_confirmed, CaseInsensitiveSet())
+        mock_query.assert_not_called()
+
+    def test_current_state_quorum_stricter(self):
+        self.cluster.config.data['synchronous_mode'] = 'quorum'
+        global_config.update(self.cluster)
+        members = [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'abc']
+
+        def replicas(flush_lsn, **replay_lsn):
+            return [{'pid': ord(name), 'application_name': name, 'sync_state': 'quorum',
+                     'flush_lsn': flush_lsn, 'replay_lsn': lsn} for name, lsn in replay_lsn.items()]
+
+        def current_state(quorum=2):
+            cluster = Cluster(True, self.cluster.config, self.leader, Status.empty(), members,
+                              None, SyncState(0, self.p.name, 'a,b,c', quorum), None, None, None)
+            return self.s.current_state(cluster).sync_confirmed, self.s.quorum_catchup_pending
+
+        state = {'synchronous_standby_names': 'ANY 1 (a,b,c)', 'synchronous_commit': 'remote_apply',
+                 'pg_stat_replication': replicas(100, a=100, b=100, c=100)}
+        with patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state[name]), \
+                patch.object(Postgresql, 'last_operation', Mock(return_value=100)) as mock_last_operation:
+            # The /sync key with quorum 2 of (a,b,c) reflects ANY 1 (a,b,c)
+            self.assertEqual(current_state(), (CaseInsensitiveSet('abc'), False))
+
+            # A commit acknowledged under ANY 1 (a,b,c) might be applied only on one node. Nodes are confirmed
+            # under ANY 2 (a,b,c) when they applied WAL up to the position where the new value was noticed.
+            mock_last_operation.return_value = 170
+            state.update(synchronous_standby_names='ANY 2 (a,b,c)',
+                         pg_stat_replication=replicas(170, a=169, b=110, c=170))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+            # Confirmed nodes allow to update the /sync key, but until then the catch-up is pending
+            state['pg_stat_replication'] = replicas(200, a=170, b=120, c=200)
+            self.assertEqual(current_state(), (CaseInsensitiveSet('ac'), True))
+
+            # c was reinitialized, its new replication connection has to reach the position again
+            a, b, c = replicas(210, a=200, b=120, c=100)
+            state['pg_stat_replication'] = [a, b, dict(c, pid=1)]
+            self.assertEqual(current_state(), (CaseInsensitiveSet('a'), True))
+
+            # Removing b is stricter as well
+            mock_last_operation.return_value = 250
+            state.update(synchronous_standby_names='ANY 2 (a,c)', pg_stat_replication=replicas(250, a=240, c=250))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+
+            # Adding b back doesn't finish the catch-up
+            mock_last_operation.return_value = 260
+            state.update(synchronous_standby_names='ANY 2 (a,b,c)',
+                         pg_stat_replication=replicas(255, a=245, b=255, c=255))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+
+            # a was restored, its new replication connection has to reach the position at which it was noticed
+            mock_last_operation.return_value = 270
+            a, b, c = replicas(255, a=265, b=255, c=255)
+            state['pg_stat_replication'] = [dict(a, pid=1, flush_lsn=265), dict(b, flush_lsn=260), c]
+            self.assertEqual(current_state(), (CaseInsensitiveSet('c'), True))
+
+            # Flush positions are checked against the same targets, c keeps the one at which ANY 2 (a,c) was noticed
+            state['synchronous_commit'] = 'on'
+            self.assertEqual(current_state(), (CaseInsensitiveSet('bc'), True))
+
+            # The /sync key with quorum 1 of (a,b,c) reflects ANY 2 (a,b,c), b didn't replay WAL up to its target
+            state['synchronous_commit'] = 'remote_apply'
+            self.assertEqual(current_state(quorum=1), (CaseInsensitiveSet('c'), False))
+
+            # After reset the previous value is unknown, it could be less strict than the current one
+            self.s.reset_state()
+            mock_last_operation.return_value = 300
+            state['pg_stat_replication'] = replicas(300, a=280, b=280, c=280)
+            self.assertEqual(current_state(), (CaseInsensitiveSet(), True))
+
+            # ANY 1 (a,c) and ANY 1 (a,b,c) are less strict, b has to reach the position at which it was added back
+            state['synchronous_standby_names'] = 'ANY 1 (a,c)'
+            self.assertEqual(current_state(), (CaseInsensitiveSet(), True))
+            mock_last_operation.return_value = 310
+            state.update(synchronous_standby_names='ANY 1 (a,b,c)',
+                         pg_stat_replication=replicas(305, a=305, b=305, c=305))
+            self.assertEqual(current_state(), (CaseInsensitiveSet('ac'), False))
+
+            # The placeholder used by synchronous_mode_strict can't be confirmed, there is nothing to wait for
+            state['synchronous_standby_names'] = 'ANY 1 (__patroni_strict_sync_replica_placeholder__)'
+            self.assertEqual(current_state(), (CaseInsensitiveSet(), False))
 
     @patch.object(Postgresql, 'last_operation', Mock(return_value=1))
     def test_current_state_cascading(self):

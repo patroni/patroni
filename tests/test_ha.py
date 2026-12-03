@@ -2701,6 +2701,95 @@ class TestHa(PostgresInit):
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (foo)',))
 
+    def _setup_quorum_replication(self, voters, quorum, synchronous_standby_names):
+        self.p._major_version = 150000
+        self.p.name = 'leader'
+        leader = Leader(0, 0, Member(0, 'leader', 28, {'state': PostgresqlState.RUNNING}))
+        members = [leader.member] + [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in voters]
+        self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(0, 'leader', ','.join(voters), quorum))
+        state = {'synchronous_standby_names': synchronous_standby_names, 'synchronous_commit': 'on'}
+
+        def set_synchronous_standby_names(value):
+            state['synchronous_standby_names'] = value  # PostgreSQL applies it immediately
+            return True
+
+        self.p.config.set_synchronous_standby_names = Mock(side_effect=set_synchronous_standby_names)
+        self.ha.dcs.write_sync_state = Mock(side_effect=lambda leader, voters, quorum, version:
+                                            SyncState(1, leader, ','.join(sorted(voters)), quorum))
+        return state
+
+    @staticmethod
+    def _quorum_replicas(**flush_lsn):
+        return [{'pid': ord(name), 'application_name': name, 'sync_state': 'quorum', 'flush_lsn': lsn}
+                for name, lsn in flush_lsn.items()]
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'synchronous_node_count', PropertyMock(return_value=2))
+    def test__process_quorum_replication_stricter_names(self):
+        state = self._setup_quorum_replication('abcd', 2, 'ANY 2 (a,b,c,d)')
+        state.update(wal_position=100, pg_stat_replication=self._quorum_replicas(a=100, b=100, c=100, d=100))
+        with patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state.get(name)):
+            self.ha.process_sync_replication()  # all nodes confirmed ANY 2 (a,b,c,d)
+
+            # A commit at 160 was acknowledged by a and b only, and they are gone.
+            state.update(wal_position=170, pg_stat_replication=self._quorum_replicas(c=105, d=110))
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_once_with('ANY 2 (c,d)')
+            # c and d didn't receive the commit, neither of them may win the leader race alone
+            self.ha.dcs.write_sync_state.assert_not_called()
+
+            # After restart Patroni doesn't know that synchronous_standby_names became stricter
+            self.p.sync_handler.reset_state()
+            self.ha.process_sync_replication()
+            self.ha.dcs.write_sync_state.assert_not_called()
+
+            # e joined before c and d caught up
+            self.ha.cluster.members.append(Member(0, 'e', 28, {'state': PostgresqlState.RUNNING}))
+            state.update(wal_position=200, pg_stat_replication=self._quorum_replicas(c=150, d=150, e=150))
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_with('ANY 2 (c,d,e)')
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet('abcde'), 3, version=0)
+            self.ha.cluster = get_cluster(SYSID, self.ha.cluster.leader, self.ha.cluster.members, None,
+                                          SyncState(1, 'leader', 'a,b,c,d,e', 3))
+
+            state.update(wal_position=210, pg_stat_replication=self._quorum_replicas(c=170, d=165, e=150))
+            self.ha.process_sync_replication()
+            self.ha.dcs.write_sync_state.assert_called_once()
+
+            # ANY 2 (c,d,e) is less strict, c and d don't have to reach the position at which it was noticed
+            state.update(wal_position=220, pg_stat_replication=self._quorum_replicas(c=175, d=170, e=150))
+            self.ha.process_sync_replication()
+            self.assertEqual(self.ha.dcs.write_sync_state.call_args_list,
+                             [(('leader', CaseInsensitiveSet('abcde'), 3), {'version': 0}),
+                              (('leader', CaseInsensitiveSet('cde'), 1), {'version': 1})])
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'synchronous_node_count', PropertyMock(return_value=2))
+    def test__process_quorum_replication_stricter_first_to_any(self):
+        def cluster_info_state_get(name):
+            if name == 'pg_stat_replication':  # PostgreSQL reports the sync_state 'quorum' only under ANY
+                sync_state = 'quorum' if state['synchronous_standby_names'].startswith('ANY ') else 'potential'
+                return [dict(r, sync_state=sync_state) for r in state['pg_stat_replication']]
+            return state.get(name)
+
+        # The quorum 2 of (a,b) is too high to add another voter, the third standby is either c or a new one
+        for standby in ('c', 'd'):
+            with self.subTest(standby=standby):
+                self.p.sync_handler.reset_state()
+                state = self._setup_quorum_replication('ab', 2, 'FIRST 2 (a,b,c)')
+                self.ha.cluster.members.append(Member(0, standby, 28, {'state': PostgresqlState.RUNNING}))
+                state.update(wal_position=100,
+                             pg_stat_replication=self._quorum_replicas(a=100, b=100, **{standby: 100}))
+                with patch.object(Postgresql, '_cluster_info_state_get', side_effect=cluster_info_state_get):
+                    self.ha.process_sync_replication()
+                # FIRST is replaced before the retry, also when the names and the count don't change
+                self.p.config.set_synchronous_standby_names.assert_called_once_with(f'ANY 2 (a,b,{standby})')
+                self.assertEqual(self.ha.dcs.write_sync_state.call_args_list,
+                                 [(('leader', CaseInsensitiveSet(), 0), {'version': 0}),
+                                  (('leader', CaseInsensitiveSet('ab' + standby), 1), {'version': 1})])
+
     def test_is_failover_possible(self):
         self.p._major_version = 140000  # supports_multiple_sync
         self.p.name = 'leader'

@@ -1033,7 +1033,9 @@ class Ha(object):
 
         while True:
             transition = 'break'  # we need define transition value if `QuorumStateResolver` produced no changes
+            ssn_updated = False  # synchronous_standby_names was set in this iteration
             sync_state = self.state_handler.sync_handler.current_state(self.cluster)
+            quorum_catchup_pending = self.state_handler.sync_handler.quorum_catchup_pending
 
             if leader == self.state_handler.name and \
                     self._handle_synchronous_strict_mode(sync, sync_state):
@@ -1047,7 +1049,8 @@ class Ha(object):
                                                                       numsync_confirmed=len(sync_state.sync_confirmed),
                                                                       active=sync_state.active,
                                                                       sync_wanted=global_config.synchronous_node_count,
-                                                                      leader_wanted=self.state_handler.name):
+                                                                      leader_wanted=self.state_handler.name,
+                                                                      quorum_catchup_pending=quorum_catchup_pending):
                 if _check_timeout():
                     return
 
@@ -1058,8 +1061,9 @@ class Ha(object):
                         return logger.info('Synchronous replication key updated by someone else.')
                 elif transition == 'sync':
                     self.state_handler.sync_handler.set_synchronous_standby_names(nodes, num)
+                    ssn_updated = True
 
-            if transition == 'break' and sync_state.sync_type != 'quorum':
+            if transition in ('break', 'restart') and not ssn_updated and sync_state.sync_type != 'quorum':
                 # FIRST -> ANY
                 self.state_handler.sync_handler.set_synchronous_standby_names(sync_state.sync, sync_state.numsync)
 
@@ -1068,7 +1072,7 @@ class Ha(object):
                 if transition == 'break':
                     self.state_handler.slots_handler.handle_manage_sync_slots_toggle(sync_state.active)
                 return
-            # synchronous_standby_names was transitioned from empty to non-empty and it may take
+            # synchronous_standby_names was transitioned from empty to non-empty or made stricter and it may take
             # some time for nodes to become synchronous. In this case we want to restart state machine
             # hoping that we can update /sync key earlier than in loop_wait seconds.
             time.sleep(1)
