@@ -929,8 +929,8 @@ class TestCtl(unittest.TestCase):
             result = self.runner.invoke(ctl, ['promote-cluster', 'dummy', '--force'])
             assert result.exit_code == 0
         # A promoted leader is still in recovery; report success only once it becomes primary.
-        with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(side_effect=[promoted_cluster, promoted_cluster,
-                                                                            only_leader_cluster])), \
+        with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(side_effect=[
+                promoted_cluster, promoted_cluster, only_leader_cluster])) as mock_get_cluster, \
                 patch('time.sleep', Mock()):
             result = self.runner.invoke(ctl, ['promote-cluster', 'dummy', '--force'])
             assert result.exit_code == 0
