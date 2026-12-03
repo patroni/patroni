@@ -2235,18 +2235,24 @@ class Ha(object):
         return False
 
     def schedule_future_restart(self, restart_data: Dict[str, Any]) -> bool:
+        if self.patroni.received_sigterm:
+            return False
         with self._async_executor:
+            if self.patroni.received_sigterm:
+                return False
             restart_data['postmaster_start_time'] = self.state_handler.postmaster_start_time()
-            if not self.patroni.scheduled_restart:
+            if not self.patroni.scheduled_restart and not self.patroni.received_sigterm:
                 self.patroni.scheduled_restart = restart_data
                 self.touch_member()
                 return True
         return False
 
     def delete_future_restart(self) -> bool:
+        if self.patroni.received_sigterm:
+            return False
         ret = False
         with self._async_executor:
-            if self.patroni.scheduled_restart:
+            if self.patroni.scheduled_restart and not self.patroni.received_sigterm:
                 self.patroni.scheduled_restart = {}
                 self.touch_member()
                 ret = True
@@ -2261,6 +2267,9 @@ class Ha(object):
     def restart(self, restart_data: Dict[str, Any], run_async: bool = False) -> Tuple[bool, str]:
         """ conditional and unconditional restart """
         assert isinstance(restart_data, dict)
+
+        if self.patroni.received_sigterm:
+            return (False, 'shutdown already in progress')
 
         if (not self.restart_matches(restart_data.get('role'),
                                      restart_data.get('postgres_version'),
@@ -2322,7 +2331,11 @@ class Ha(object):
             return self.clone(clone_member, "from {0} '{1}'".format(member_role, clone_member.name), from_leader)
 
     def reinitialize(self, force: bool = False, from_leader: bool = False) -> Optional[str]:
+        if self.patroni.received_sigterm:
+            return 'shutdown already in progress'
         with self._async_executor:
+            if self.patroni.received_sigterm:
+                return 'shutdown already in progress'
             self.load_cluster_from_dcs()
 
             if self.cluster.is_unlocked():
@@ -2331,8 +2344,11 @@ class Ha(object):
             if self.has_lock(False):
                 return 'I am the leader, can not reinitialize'
 
-            previous = self._async_executor.current_action if force else None
-            if previous is None:
+            previous = self._async_executor.current_action
+            if previous is not None and previous.name == 'promote':
+                return 'promote already in progress'
+
+            if not force or previous is None:
                 action = self._async_executor.schedule('reinitialize')
                 if isinstance(action, str):
                     return '{0} already in progress'.format(action)
