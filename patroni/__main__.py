@@ -425,17 +425,27 @@ class Patroni(AbstractPatroniDaemon, Tags):
             * Postgres configuration;
             * DCS configuration.
 
+        .. note::
+            A failed REST API reload is logged and does not stop the remaining reloads.
+
         :param sighup: if it is related to a SIGHUP signal.
         :param local: if there has been changes to the local configuration file.
         """
+        from patroni.api import RestApiConfigError
+
         try:
             super(Patroni, self).reload_config(sighup, local)
             if local:
                 self._tags = self._get_tags()
                 self.request.reload_config(self.config)
-            received_new_cert = sighup and self.api.reload_local_certificate()
-            if local or received_new_cert:
-                self.api.reload_config(self.config['restapi'])
+            try:
+                received_new_cert = sighup and self.api.reload_local_certificate()
+                if local or received_new_cert:
+                    self.api.reload_config(self.config['restapi'])
+            except RestApiConfigError as e:
+                logger.error('Failed to reload REST API configuration: %s', e)
+            except Exception:
+                logger.exception('Failed to reload REST API configuration')
             self.watchdog.reload_config(self.config)
             if self.watchdog.needs_immediate_keepalive:
                 # Not every DCS starts the next cycle right away when the TTL changes, so the HA loop would sleep for
