@@ -850,13 +850,86 @@ class TestRestApiServer(unittest.TestCase):
 
     @patch.object(HTTPServer, '__init__', Mock())
     def test_reload_config(self):
+        import ssl
+
+        self.srv.start()
+        policy = self.srv._RestApiServer__access_policy
         bad_config = {'listen': 'foo'}
         self.assertRaises(ValueError, MockRestApiServer, None, '', bad_config)
         self.assertRaises(ValueError, self.srv.reload_config, bad_config)
         self.assertRaises(ValueError, self.srv.reload_config, {})
+        with patch('ssl.create_default_context') as create_context, \
+                patch.object(HTTPServer, 'shutdown') as shutdown, \
+                patch.object(MockRestApiServer, 'server_close', Mock()):
+            config = dict(self.srv._RestApiServer__ssl_options, listen='*:8008', cafile='new-ca.pem', auth='new:auth')
+            create_context.return_value.wrap_socket.return_value = self.srv.socket
+            for failure in (create_context, create_context.return_value.set_ciphers,
+                            create_context.return_value.load_cert_chain):
+                error = failure.side_effect = ssl.SSLError('invalid TLS configuration')
+                with self.assertRaises(OSError) as e:
+                    self.srv.reload_config(config)
+                self.assertIs(e.exception.__cause__, error)
+                self.assertIn('cafile=new-ca.pem', str(e.exception))
+                self.assertIn(str(error), str(e.exception))
+                failure.side_effect = None
+                shutdown.assert_not_called()
+                self.assertIs(self.srv._RestApiServer__access_policy, policy)
+                self.assertTrue(self.srv.reload_local_certificate())
+
+            def start():
+                self.assertFalse(self.srv._RestApiServer__access_policy.allowlist)
+                self.assertIsNotNone(self.srv.check_auth_header(None))
+                self.assertTrue(self.srv.check_basic_auth_key('bmV3OmF1dGg='))
+
+            with patch.object(self.srv, 'start', side_effect=start) as mock_start:
+                self.srv.reload_config(config)
+            shutdown.assert_called_once_with(self.srv)
+            mock_start.assert_called_once_with()
         with patch.object(socket.socket, 'setsockopt', Mock(side_effect=socket.error)), \
                 patch.object(MockRestApiServer, 'server_close', Mock()):
             self.srv.reload_config({'listen': ':8008'})
+
+    @patch('patroni.api.PatroniThreadPoolExecutor', Mock())
+    @patch('ssl.create_default_context')
+    def test_tls_error_hides_keyfile_password(self, create_context):
+        import traceback
+
+        marker = 'private-passphrase-marker'
+        create_context.return_value.load_cert_chain.side_effect = lambda **kwargs: kwargs['password'].encode('utf-8')
+        with self.assertRaises(OSError) as caught:
+            RestApiServer(Mock(), {'listen': '127.0.0.1:0', 'certfile': 'server.pem', 'keyfile': 'server.key',
+                                   'keyfile_password': marker + '\ud800'})
+        error = caught.exception
+        self.assertIn('server.pem', str(error))
+        self.assertIn('server.key', str(error))
+        self.assertNotIn(marker, ''.join(traceback.format_exception(type(error), error, None)))
+
+    @patch.object(MockRestApiServer, 'server_close', Mock())
+    def test_reload_config_retries_after_bind_failure(self):
+        config = {'listen': '*:8008'}
+        self.srv.start()
+        self.srv._executor.submit.reset_mock()
+        with patch.object(HTTPServer, '__init__', side_effect=[OSError('bind failed'), None]), \
+                patch.object(HTTPServer, 'shutdown') as shutdown:
+            self.assertRaisesRegex(OSError, 'bind failed', self.srv.reload_config, config)
+            self.srv._executor.submit.assert_not_called()
+            self.assertTrue(self.srv.reload_local_certificate())
+            self.srv.reload_config(config)
+            shutdown.assert_called_once_with(self.srv)
+            self.srv._executor.submit.assert_called_once_with(self.srv.serve_forever)
+            self.assertIsNone(self.srv.reload_local_certificate())
+
+    @patch.object(HTTPServer, '__init__', Mock())
+    def test_unbound_listener_after_failed_reload(self):
+        self.srv.start()
+        with patch.object(MockRestApiServer, 'server_close') as server_close, \
+                patch.object(MockRestApiServer, '_set_fd_cloexec', Mock(side_effect=OSError('cloexec failed'))), \
+                patch.object(HTTPServer, 'shutdown', side_effect=[None, AssertionError('no request loop')]) as shutdown:
+            self.assertRaisesRegex(OSError, 'cloexec failed', self.srv.reload_config, {'listen': '*:8008'})
+            self.assertEqual(server_close.call_count, 2)
+            self.assertTrue(self.srv.reload_local_certificate())
+            self.srv.shutdown()
+        shutdown.assert_called_once_with(self.srv)
 
     @patch('socket.getaddrinfo', socket_getaddrinfo)
     @patch.object(MockPatroni, 'dcs')
@@ -870,6 +943,36 @@ class TestRestApiServer(unittest.TestCase):
         mock_rh.client_address = ('127.0.0.1',)
         mock_rh.request.getpeercert.return_value = None
         self.assertIsNot(self.srv.check_access(mock_rh), True)
+
+    @patch.object(HTTPServer, '__init__', Mock())
+    @patch.object(MockRestApiServer, 'server_close', Mock())
+    def test_check_access_during_reload(self):
+        handler = Mock(client_address=('127.0.0.1', 8008), headers={})
+        initialize = self.srv._RestApiServer__initialize
+
+        def initialize_listener(*args):
+            initialize(*args)
+            other_handler = Mock(client_address=handler.client_address, headers={})
+            other_handler.request.getpeercert.return_value = None
+            self.srv.check_access(other_handler, allowlist_check_members=False)
+            other_handler.write_response.assert_called_once_with(403, 'client certificate required')
+
+        def reload_and_return_certificate():
+            self.srv.reload_config({'listen': '*:8008', 'allowlist': ['192.0.2.0/24'], 'auth': 'test:test'})
+            return {'serialNumber': 'AA'}
+
+        handler.request.getpeercert.side_effect = reload_and_return_certificate
+        with patch.object(self.srv, '_RestApiServer__initialize', initialize_listener):
+            self.assertIs(self.srv.check_access(handler, allowlist_check_members=False), True)
+        handler.write_response.assert_not_called()
+        self.srv.check_access(handler, allowlist_check_members=False)
+        handler.write_response.assert_called_once_with(403, 'Access is denied')
+
+    def test_access_policy_repr(self):
+        policy = self.srv._RestApiServer__access_policy._replace(auth_key=b'dGVzdDp0ZXN0')
+        self.assertNotIn('dGVzdDp0ZXN0', repr(policy))
+        self.assertIn("auth_key='<hidden>'", repr(policy))
+        self.assertIn('auth_key=None', repr(policy._replace(auth_key=None)))
 
     def test_handle_error(self):
         error = ValueError('test error')
@@ -1028,18 +1131,70 @@ class TestRestApiServer(unittest.TestCase):
     def test_reload_local_certificate(self):
         self.assertTrue(self.srv.reload_local_certificate())
 
-    def test_reload_local_certificate_updates_expiry(self):
-        with patch.object(self.srv, '_RestApiServer__ssl_options', {'certfile': 'foo.crt'}):
-            with patch('ssl._ssl._test_decode_cert',
-                       Mock(return_value={'serialNumber': 'FF', 'notAfter': 'Aug 15 21:10:38 2026 GMT'})):
-                self.assertTrue(self.srv.reload_local_certificate())
-                self.assertEqual(self.srv.ssl_not_after, 1786828238)
+    @patch.object(HTTPServer, '__init__', Mock())
+    @patch.object(MockRestApiServer, 'server_close', Mock())
+    @patch('ssl.create_default_context')
+    def test_reload_local_certificate_updates_expiry(self, create_context):
+        config = dict(self.srv._RestApiServer__ssl_options, listen='*:8008')
+        context = create_context.return_value
+        context.wrap_socket.return_value = self.srv.socket
+        with patch.object(self.srv, 'parse_certificate', return_value=('AA', 100)) as certificate:
+            self.assertTrue(self.srv.reload_local_certificate())
+            self.srv.reload_config(config)
+            self.assertEqual(self.srv.ssl_not_after, 100)
+            self.assertIsNone(self.srv.reload_local_certificate())
 
-            # the expiry must follow the certificate on disk even when its serial number did not change
-            with patch('ssl._ssl._test_decode_cert',
-                       Mock(return_value={'serialNumber': 'FF', 'notAfter': 'Aug 15 21:10:38 2027 GMT'})):
-                self.assertIsNone(self.srv.reload_local_certificate())
-                self.assertEqual(self.srv.ssl_not_after, 1818364238)
+            certificate.return_value = ('BB', 200)
+            self.assertTrue(self.srv.reload_local_certificate())
+            context.load_cert_chain.side_effect = OSError('key mismatch')
+            self.assertRaises(OSError, self.srv.reload_config, config)
+            self.assertEqual(self.srv.ssl_not_after, 100)
+
+            context.load_cert_chain.side_effect = None
+            self.assertTrue(self.srv.reload_local_certificate())
+            self.srv.reload_config(config)
+            self.assertEqual(self.srv.ssl_not_after, 200)
+            certificate.return_value = ('BB', 300)
+            self.assertTrue(self.srv.reload_local_certificate())
+            self.assertEqual(self.srv.ssl_not_after, 200)
+            self.srv.reload_config(config)
+            self.assertEqual(self.srv.ssl_not_after, 300)
+            self.assertIsNone(self.srv.reload_local_certificate())
+
+    @patch.object(HTTPServer, '__init__', Mock())
+    @patch.object(MockRestApiServer, 'server_close', Mock())
+    @patch('ssl.create_default_context')
+    def test_certificate_changes_during_reload(self, create_context):
+        config = {'listen': '*:8008', 'certfile': 'new.crt'}
+        context = create_context.return_value
+        context.wrap_socket.return_value = self.srv.socket
+        original = ('AA', 100)
+        with patch.object(self.srv, 'parse_certificate', return_value=original) as certificate, \
+                patch.object(HTTPServer, 'shutdown') as shutdown:
+            self.srv.reload_config(dict(config, certfile='old.crt'))
+            self.srv.start()
+
+            def rotate(*args, **kwargs):
+                certificate.return_value = ('BB', 200)
+
+            context.load_cert_chain.side_effect = rotate
+            self.assertRaisesRegex(OSError, 'certificate changed', self.srv.reload_config, config)
+            shutdown.assert_not_called()
+            certificate.assert_called_with('new.crt')
+            self.assertEqual(self.srv.ssl_not_after, 100)
+
+            certificate.return_value = original
+            self.assertTrue(self.srv.reload_local_certificate())
+            context.load_cert_chain.side_effect = None
+            shutdown.side_effect = rotate
+            self.srv.reload_config(config)
+            self.assertEqual(self.srv.ssl_not_after, 100)
+            self.assertTrue(self.srv.reload_local_certificate())
+
+            shutdown.side_effect = None
+            self.srv.reload_config(config)
+            self.assertEqual(self.srv.ssl_not_after, 200)
+            self.assertIsNone(self.srv.reload_local_certificate())
 
     def test_parse_certificate(self):
         # the certificate configured in setUp() does not exist, therefore it can not be decoded

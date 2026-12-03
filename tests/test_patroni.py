@@ -19,7 +19,7 @@ import patroni.__main__ as patroni_main
 import patroni.config as config
 
 from patroni.__main__ import check_psycopg, main as _main, Patroni, ShutdownGuard
-from patroni.api import RestApiServer
+from patroni.api import RestApiConfigError, RestApiServer
 from patroni.async_executor import AsyncExecutor
 from patroni.dcs import Cluster, ClusterConfig, Member
 from patroni.dcs.etcd import AbstractEtcdClientWithFailover
@@ -563,6 +563,36 @@ class TestPatroni(unittest.TestCase):
         self.p.reload_config(sighup=True, local=True)
         self.p.api.reload_local_certificate.assert_called_once()
 
+    def test_reload_config_continues_after_rest_api_failure(self):
+        for method, error in (('reload_local_certificate', ValueError('bad certificate')),
+                              ('reload_config', RestApiConfigError('invalid TLS configuration'))):
+            with self.subTest(method=method), patch.object(self.p.api, method, side_effect=error), \
+                    patch.object(self.p.dcs, 'reload_config') as dcs_reload, \
+                    self.assertLogs('patroni.__main__', level='DEBUG') as captured:
+                self.p.reload_config(sighup=True, local=True)
+                self.assertEqual(len(captured.records), 1)
+                self.assertIn('Failed to reload REST API configuration', captured.output[0])
+                self.assertIn(str(error), captured.output[0])
+                self.assertEqual(bool(captured.records[0].exc_info), not isinstance(error, RestApiConfigError))
+                dcs_reload.assert_called_once_with(self.p.config)
+
+    @patch.object(RestApiServer, 'reload_local_certificate', Mock(return_value=True))
+    @patch('ssl.create_default_context')
+    def test_reload_config_hides_credentials(self, create_context):
+        marker = 'private-credential-marker'
+        password = marker + '\ud800'
+        create_context.return_value.load_cert_chain.side_effect = lambda **kwargs: kwargs['password'].encode('utf-8')
+        for expected, settings in (('UnicodeEncodeError', {'auth': 'user:' + password}),
+                                   ('server.pem', {'certfile': 'server.pem', 'keyfile_password': password})):
+            with self.subTest(expected=expected), patch.dict(self.p.config['restapi'], settings), \
+                    self.assertLogs('patroni.__main__', level='DEBUG') as captured:
+                self.p.reload_config(sighup=True)
+            self.assertEqual(len(captured.records), 1)
+            self.assertNotIn(marker, captured.output[0])
+            self.assertIn(expected, captured.output[0])
+            if 'certfile' in settings:
+                self.assertIsNone(captured.records[0].exc_info)
+
     def test_reload_config_updates_effective_role(self):
         """Test that reload_config updates _last_effective_role based on current role."""
         # When role is UNINITIALIZED, _last_effective_role should be None
@@ -673,9 +703,11 @@ class TestPatroni(unittest.TestCase):
         self.assertFalse(self.p.nostream)
 
     def test_shutdown(self):
-        self.p._api_started = True
         calls = Mock()
         self.p.api._executor = calls.pool
+        self.p.api.start()
+        self.p._api_started = True
+        calls.reset_mock()
         self.p.ha.shutdown, self.p.logger.shutdown = calls.ha, calls.logger
         calls.pool.shutdown.side_effect = calls.ha.side_effect = RuntimeError
         with patch.object(HTTPServer, 'shutdown', calls.http):
