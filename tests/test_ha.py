@@ -2,6 +2,7 @@ import datetime
 import os
 import sys
 
+from threading import Event, Thread
 from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
 import etcd
@@ -780,6 +781,12 @@ class TestHa(PostgresInit):
             self.assertEqual(self.ha.run_cycle(), 'DCS is not accessible')
             self.assertEqual(mock_logger.call_args_list[0][0][0], 'Failed to fetch current wal lsn: %r')
 
+        del self.ha.load_cluster_from_dcs
+        self.ha.dcs.get_cluster = Mock(return_value=get_cluster_initialized_without_leader())
+        with patch.object(self.ha, '_do_reinitialize') as reinitialize:
+            self.assertIsNone(self.ha.reinitialize())
+        self.assertEqual(reinitialize.call_args[0][0].leader.name, 'leader')
+
     def test_no_dcs_connection_replica_failsafe_not_enabled_but_active(self):
         self.ha.load_cluster_from_dcs = Mock(side_effect=DCSError('Etcd is not responding properly'))
         self.ha.cluster = get_cluster_initialized_with_leader()
@@ -952,6 +959,35 @@ class TestHa(PostgresInit):
         self.ha.state_handler.name = self.ha.cluster.leader.name
         self.assertIsNotNone(self.ha.reinitialize())
 
+    def test_reinitialize_checks_shutdown_before_load(self):
+        with patch.object(self.ha, '_async_executor') as executor:
+            executor.__enter__.side_effect = self.ha.patroni.request_shutdown
+            for _ in range(2):
+                self.assertEqual(self.ha.reinitialize(force=True), 'shutdown already in progress')
+            executor.__enter__.assert_called_once_with()
+        self.ha.load_cluster_from_dcs.assert_not_called()
+
+    def test_force_reinitialize_waits_without_executor_lock(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        executor = self.ha._async_executor
+        action = executor.schedule('restart')
+        started, release = Event(), Event()
+
+        def work():
+            started.set()
+            release.wait(5)
+
+        worker = Thread(target=executor.run, args=(action, work), daemon=True)
+        request = Thread(target=self.ha.reinitialize, args=(True,), daemon=True)
+        self.addCleanup(release.set)
+        with patch.object(executor._cancellable, 'cancel', release.set), patch.object(executor, 'run_async') as run:
+            worker.start()
+            self.assertTrue(started.wait(3))
+            request.start()
+            request.join(3)
+            self.assertFalse(request.is_alive(), 'forced reinitialize did not finish')
+            run.assert_called_once()
+
     @patch('time.sleep', Mock())
     def test_restart(self):
         self.assertEqual(self.ha.restart({}), (True, 'restarted successfully'))
@@ -1004,6 +1040,16 @@ class TestHa(PostgresInit):
             self.assertEqual(self.ha.reinitialize(force=True), 'I am the leader, can not reinitialize')
             dispatch.assert_not_called()
         self.assertEqual(executor.scheduled_action, 'promote')
+
+        promotion = executor.current_action
+        self.ha.dcs.get_cluster = Mock(return_value=before)
+        with patch.object(executor, 'schedule', side_effect=AssertionError), \
+                patch.object(executor, 'cancel', side_effect=AssertionError):
+            for force in (False, True):
+                self.ha.dcs.get_cluster.reset_mock()
+                self.assertEqual(self.ha.reinitialize(force=force), 'promote already in progress')
+                self.ha.dcs.get_cluster.assert_called_once_with()
+        self.assertIs(executor.current_action, promotion)
 
     @patch('time.sleep', Mock())
     @patch.object(ConfigHandler, 'replace_pg_hba', Mock())
@@ -1566,13 +1612,35 @@ class TestHa(PostgresInit):
         self.assertIsNone(self.ha.post_recover())
 
     def test_schedule_future_restart(self):
-        self.ha.patroni.scheduled_restart = {}
-        # do the restart 2 times. The first one should succeed, the second one should fail
-        self.assertTrue(self.ha.schedule_future_restart({'schedule': future_restart_time}))
-        self.assertFalse(self.ha.schedule_future_restart({'schedule': future_restart_time}))
+        def finish_previous_restart():
+            self.p.postmaster_start_time.return_value = 'new postmaster'
+            self.ha.patroni.scheduled_restart = {}
 
-    def test_delete_future_restarts(self):
-        self.ha.delete_future_restart()
+        with patch.object(self.ha, '_async_executor') as lock:
+            lock.__enter__.side_effect = finish_previous_restart
+            self.assertTrue(self.ha.schedule_future_restart({'schedule': future_restart_time}))
+        self.assertEqual(self.ha.patroni.scheduled_restart['postmaster_start_time'], 'new postmaster')
+        self.assertFalse(self.ha.schedule_future_restart({'schedule': future_restart_time}))
+        self.assertTrue(self.ha.delete_future_restart())
+        with patch.object(self.p, 'postmaster_start_time', side_effect=self.ha.patroni.request_shutdown) as query:
+            for _ in range(2):
+                self.assertIs(self.ha.schedule_future_restart({'schedule': future_restart_time}), False)
+            query.assert_called_once_with()
+        self.assertEqual(self.ha.patroni.scheduled_restart, {})
+
+    def test_restart_requests_after_sigterm(self):
+        for method, args, expected in ((self.ha.restart, ({},), (False, 'shutdown already in progress')),
+                                       (self.ha.schedule_future_restart, ({'schedule': future_restart_time},), False),
+                                       (self.ha.delete_future_restart, (), False)):
+            self.ha.patroni.received_sigterm = False
+            with self.subTest(method=method.__name__), \
+                    patch.object(self.ha, '_async_executor', wraps=self.ha._async_executor) as executor:
+                executor.__enter__.side_effect = self.ha.patroni.request_shutdown
+                for _ in range(2):
+                    self.assertEqual(method(*args), expected)
+                executor.__enter__.assert_called_once_with()
+        self.p.postmaster_start_time.assert_not_called()
+        self.assertEqual(self.ha.patroni.scheduled_restart['schedule'], future_restart_time)
 
     def test_evaluate_scheduled_restart(self):
         self.p.postmaster_start_time = Mock(return_value=str(postmaster_start_time))
