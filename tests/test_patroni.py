@@ -611,14 +611,18 @@ class TestPatroni(unittest.TestCase):
     def test_shutdown(self):
         calls = Mock()
         self.p.api._executor = calls.pool
-        self.p.api.start()
-        self.p._api_started = True
-        calls.reset_mock()
         self.p.ha.shutdown, self.p.logger.shutdown = calls.ha, calls.logger
-        calls.pool.shutdown.side_effect = calls.ha.side_effect = RuntimeError
-        with patch.object(HTTPServer, 'shutdown', calls.http):
-            self.p.shutdown()
-        self.assertEqual(calls.mock_calls, [call.http(), call.pool.shutdown(wait=True), call.ha(), call.logger()])
+        with patch.object(HTTPServer, 'shutdown', calls.http), \
+                patch('patroni.thread_pool.get_executor', return_value=calls.global_pool):
+            for stop_error, cleanup_error in ((None, None), (None, RuntimeError), (RuntimeError, None)):
+                self.p.api.start()
+                calls.reset_mock()
+                calls.pool.shutdown.side_effect = [stop_error, None]
+                calls.ha.side_effect = cleanup_error
+                self.p.shutdown()
+                self.assertEqual(calls.mock_calls, [call.http(), call.pool.shutdown(wait=False), call.ha(),
+                                                    call.pool.shutdown(wait=True),
+                                                    call.global_pool.shutdown(wait=False), call.logger()])
 
     def test_check_psycopg(self):
         with patch('builtins.__import__', Mock(side_effect=ImportError)):

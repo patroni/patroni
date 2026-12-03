@@ -5,13 +5,15 @@ import unittest
 
 from http.server import HTTPServer
 from io import BytesIO as IO
-from unittest.mock import Mock, patch, PropertyMock
+from threading import Event, Thread
+from unittest.mock import call, Mock, patch, PropertyMock
 
 from patroni import global_config
 from patroni.api import RestApiHandler, RestApiServer
 from patroni.dcs import ClusterConfig, Member
 from patroni.exceptions import PostgresConnectionException
 from patroni.ha import _MemberStatus
+from patroni.interrupt import RequestInterrupted
 from patroni.postgresql.config import get_param_diff
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.psycopg import OperationalError
@@ -158,6 +160,7 @@ class MockPatroni(object):
     tags = {"key1": True, "key2": False, "key3": 1, "key4": 1.4, "key5": "RandomTag"}
     version = '0.00'
     noloadbalance = PropertyMock(return_value=False)
+    received_sigterm = False
     scheduled_restart = {'schedule': future_restart_time,
                          'postmaster_start_time': postgresql.postmaster_start_time()}
 
@@ -478,6 +481,7 @@ class TestRestApiHandler(unittest.TestCase):
     def test_do_POST_sigterm(self):
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'POST /sigterm HTTP/1.0' + self._authorization))
 
+    @patch.object(global_config.__class__, 'is_paused', PropertyMock(return_value=False))
     def test_do_POST_restart(self):
         request = 'POST /restart HTTP/1.0' + self._authorization
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, request))
@@ -518,10 +522,13 @@ class TestRestApiHandler(unittest.TestCase):
         # everything fine, but the schedule is missing
         request = make_request(role=PostgresqlRole.PRIMARY, postgres_version='9.5.2')
         MockRestApiServer(RestApiHandler, request)
+        for accepted, stopping, code in ((True, False, 202), (False, False, 409), (False, True, 503)):
+            with patch.object(MockHa, 'schedule_future_restart', return_value=accepted), \
+                    patch.object(MockPatroni, 'received_sigterm', stopping), \
+                    patch.object(RestApiHandler, 'write_response') as response:
+                MockRestApiServer(RestApiHandler, make_request(schedule=future_restart_time.isoformat()))
+                self.assertEqual(response.call_args[0][0], code)
         for retval in (True, False):
-            with patch.object(MockHa, 'schedule_future_restart', Mock(return_value=retval)):
-                request = make_request(schedule=future_restart_time.isoformat())
-                MockRestApiServer(RestApiHandler, request)
             with patch.object(MockHa, 'restart', Mock(return_value=(retval, "foo"))):
                 request = make_request(role=PostgresqlRole.PRIMARY, postgres_version='9.5.2')
                 MockRestApiServer(RestApiHandler, request)
@@ -535,10 +542,12 @@ class TestRestApiHandler(unittest.TestCase):
             MockRestApiServer(RestApiHandler, make_request(timeout='42towels'))
 
     def test_do_DELETE_restart(self):
-        for retval in (True, False):
-            with patch.object(MockHa, 'delete_future_restart', Mock(return_value=retval)):
-                request = 'DELETE /restart HTTP/1.0' + self._authorization
-                self.assertIsNotNone(MockRestApiServer(RestApiHandler, request))
+        for deleted, stopping, code in ((True, False, 200), (False, False, 404), (False, True, 503)):
+            with patch.object(MockHa, 'delete_future_restart', return_value=deleted), \
+                    patch.object(MockPatroni, 'received_sigterm', stopping), \
+                    patch.object(RestApiHandler, 'write_response') as response:
+                MockRestApiServer(RestApiHandler, 'DELETE /restart HTTP/1.0' + self._authorization)
+                self.assertEqual(response.call_args[0][0], code)
 
     @patch.object(MockPatroni, 'dcs')
     def test_do_DELETE_switchover(self, mock_dcs):
@@ -936,13 +945,14 @@ class TestRestApiServer(unittest.TestCase):
         # point while the request is handled, not only in write_response(). finish_request() must
         # swallow a ConnectionError (plain HTTP) or ssl.SSLError (TLS) raised anywhere during handling
         # and log it at DEBUG, instead of letting it propagate to handle_error() as a WARNING.
-        for exc in (ConnectionResetError(104, 'Connection reset by peer'), ssl.SSLError('reset')):
+        for exc in (ConnectionResetError(104, 'Connection reset by peer'), ssl.SSLError('reset'), RequestInterrupted()):
             self.srv.RequestHandlerClass = Mock(side_effect=exc)
             with patch('patroni.api.logger.debug') as mock_debug:
                 self.assertIsNone(self.srv.finish_request(Mock(), ('127.0.0.1', 55555)))
             self.srv.RequestHandlerClass.assert_called_once()
             mock_debug.assert_called_once()
-            self.assertIn('was reset', mock_debug.call_args[0][0])
+            self.assertIn('was interrupted' if isinstance(exc, RequestInterrupted) else 'was reset',
+                          mock_debug.call_args[0][0])
 
     @patch.object(HTTPServer, '__init__', Mock(side_effect=socket.error))
     def test_socket_error(self):
@@ -965,17 +975,64 @@ class TestRestApiServer(unittest.TestCase):
         with patch.object(self.srv._executor, 'submit', lambda f, r, c: f(r, c)):
             self.srv.process_request(self.__create_socket(), ('2', 54321))
 
+    def test_shutdown_interrupts_clients(self):
+        reading, writing, applied = Event(), Event(), Mock()
+
+        class Handler(RestApiHandler):
+            def do_POST(handler):
+                reading.set()
+                handler._read_json_content()
+                applied()
+
+            def do_GET(handler):
+                handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                writing.set()
+                handler.write_response(200, 'x' * (4 * 1024 * 1024))
+
+        srv = RestApiServer(MockPatroni(), {'listen': '127.0.0.1:0', 'request_timeout': 60})
+        srv.RequestHandlerClass = Handler
+
+        def stop():
+            srv.shutdown()
+            srv.wait()
+
+        srv.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(stop)
+        with socket.create_connection(srv.server_address, timeout=3) as reader, socket.socket() as writer:
+            reader.sendall(b'POST / HTTP/1.0\r\nContent-Length: 20\r\n\r\n{')
+            writer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            writer.settimeout(3)
+            writer.connect(srv.server_address)
+            writer.sendall(b'GET / HTTP/1.0\r\n\r\n')
+            self.assertTrue(reading.wait(3))
+            self.assertTrue(writing.wait(3))
+            stopping = Thread(target=stop, daemon=True)
+            stopping.start()
+            stopping.join(3)
+            self.assertFalse(stopping.is_alive())
+            self.assertEqual(reader.recv(1), b'')
+            applied.assert_not_called()
+
+    def test_parse_request_after_shutdown(self):
+        self.srv.interrupter.interrupt()
+        with patch.object(RestApiHandler, 'send_error') as response, \
+                patch.object(RestApiHandler, 'do_GET') as handler:
+            RestApiHandler(MockRequest('GET / HTTP/1.0\r\n\r\n'), ('127.0.0.1', 55555), self.srv)
+        response.assert_called_once_with(503)
+        handler.assert_not_called()
+
     def test_process_request_thread_ssl_handshake_reset(self):
         import ssl
 
-        # A reset/failed TLS handshake (ssl.SSLError, a connection reset, or a timeout -- all OSError
+        # A reset/failed TLS handshake (ssl.SSLError or a connection reset -- both OSError
         # subclasses) happens before the parent process_request_thread() (which is responsible for
         # closing the socket) is reached, so process_request_thread() must shut the request down
         # itself, log at DEBUG, and not proceed to handle the request.
         sock = self.__create_socket()
         if not isinstance(sock, ssl.SSLSocket):  # pragma: no cover - ssl not available
             self.skipTest('ssl is not available')
-        for exc in (ssl.SSLError('handshake reset'), TimeoutError(), ConnectionResetError(104, 'reset')):
+        for exc in (ssl.SSLError('handshake reset'), ConnectionResetError(104, 'reset')):
             sock.do_handshake = Mock(side_effect=exc)
             with patch.object(self.srv, 'shutdown_request') as mock_shutdown, \
                     patch.object(RestApiServer, 'finish_request') as mock_finish, \
@@ -995,20 +1052,37 @@ class TestRestApiServer(unittest.TestCase):
         if not isinstance(sock, ssl.SSLSocket):  # pragma: no cover - ssl not available
             self.skipTest('ssl is not available')
 
-        sock.do_handshake = Mock(side_effect=socket.timeout('timed out'))
-        with patch.object(sock, 'settimeout') as mock_settimeout, \
+        sock.do_handshake = Mock(side_effect=ssl.SSLWantReadError)
+        with patch('patroni.interrupt._wait', return_value=[]) as mock_wait, \
+                patch.object(sock, 'settimeout', wraps=sock.settimeout) as mock_settimeout, \
                 patch.object(self.srv, 'shutdown_request') as mock_shutdown, \
                 patch.object(RestApiServer, 'finish_request') as mock_finish:
             self.assertIsNone(self.srv.process_request_thread(sock, ('127.0.0.1', 55555)))
-        mock_settimeout.assert_called_once_with(2)
+        sock.do_handshake.assert_called_once_with()
+        mock_wait.assert_called_once()
+        self.assertEqual([c[0][0] for c in mock_settimeout.call_args_list], [2, 0, 2])
         mock_finish.assert_not_called()
         mock_shutdown.assert_called_once_with(sock)
 
+        sock.settimeout(None)
         sock.do_handshake = Mock()
-        with patch.object(sock, 'settimeout') as mock_settimeout, \
+        with patch.object(sock, 'settimeout', wraps=sock.settimeout) as mock_settimeout, \
+                patch.object(self.srv, 'shutdown_request'), \
                 patch.object(RestApiServer, 'finish_request', Mock()):
             self.srv.process_request_thread(sock, ('127.0.0.1', 55555))
-        self.assertEqual([c[0][0] for c in mock_settimeout.call_args_list], [2, None])
+        self.assertEqual([c[0][0] for c in mock_settimeout.call_args_list], [2, 0, 2, None])
+
+    @patch('patroni.api.interruptible_call', side_effect=RequestInterrupted)
+    def test_tls_waits_interrupted(self, interruptible):
+        import ssl
+
+        sock = Mock(spec=ssl.SSLSocket)
+        with patch.object(HTTPServer, 'shutdown_request') as close, patch.object(self.srv, 'finish_request') as finish:
+            self.srv.process_request_thread(sock, ('127.0.0.1', 55555))
+        self.assertEqual(interruptible.call_args_list, [call(sock, self.srv.interrupter, sock.do_handshake),
+                                                        call(sock, self.srv.interrupter, sock.unwrap)])
+        finish.assert_not_called()
+        close.assert_called_once_with(sock)
 
     @patch.object(HTTPServer, '__init__', Mock())
     def test_request_timeout_config(self):

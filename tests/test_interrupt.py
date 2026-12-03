@@ -5,13 +5,14 @@ import ssl
 import unittest
 
 from threading import Timer
-from unittest.mock import Mock, patch
+from unittest.mock import call, Mock, patch
 
 import urllib3
 
 from urllib3.exceptions import ReadTimeoutError
 
-from patroni.interrupt import _InterruptibleSocketIO, Interrupter, make_interruptible, WatchInterrupted
+from patroni.interrupt import _InterruptibleSocketIO, Interrupter, \
+    interruptible_writer, make_interruptible, RequestInterrupted, WatchInterrupted
 
 from . import HangingHTTPServer
 
@@ -93,6 +94,46 @@ class TestInterrupter(unittest.TestCase):
     def test_read_timeout(self):
         with HangingHTTPServer() as server, self.interrupter.armed():
             self.assertRaises(ReadTimeoutError, self.request, server, read_timeout=0.1)
+
+
+class TestInterruptibleWriter(unittest.TestCase):
+
+    def setUp(self):
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        self.sock = Mock(wraps=sock)
+        self.interrupter = Interrupter()
+        self.writer = interruptible_writer(self.sock, self.interrupter)
+        self.addCleanup(self.writer.close)
+
+    @patch('patroni.interrupt._wait')
+    def test_partial_sends(self, wait):
+        fd, wakeup = self.writer.fileno(), self.interrupter.fileno()
+        wait.return_value = [fd]
+        self.sock.send.side_effect = [1, ssl.SSLWantReadError, ssl.SSLWantWriteError, 2]
+        self.assertTrue(self.writer.writable())
+        self.assertEqual(self.writer.write(b''), 0)
+        self.assertEqual(self.writer.write(b'abc'), 3)
+        self.assertEqual(self.sock.send.call_args_list, [call(b'abc')] + [call(b'bc')] * 3)
+        writable = call([wakeup], [fd], None)
+        self.assertEqual(wait.call_args_list, [writable, call([wakeup, fd], [], None), writable])
+
+    @patch('patroni.interrupt.time.monotonic', Mock(side_effect=[0, 0.5, 1]))
+    def test_timeout_includes_partial_sends(self):
+        self.sock.settimeout(1)
+        self.sock.send.return_value = 1
+        with patch('patroni.interrupt._wait', return_value=[self.sock.fileno()]):
+            self.assertRaises(socket.timeout, self.writer.write, b'abc')
+        self.assertEqual(self.sock.send.call_count, 2)
+        self.assertEqual(self.sock.gettimeout(), 1)
+
+    def test_write_after_interrupt(self):
+        self.interrupter.interrupt()
+        self.sock.send.side_effect = [3, ssl.SSLWantWriteError, 0]
+        self.assertEqual(self.writer.write(b'abc'), 3)
+        self.assertRaises(RequestInterrupted, self.writer.write, b'abc')
+        self.assertRaises(BrokenPipeError, self.writer.write, b'abc')
+        self.assertEqual(self.sock.send.call_args_list, [call(b'abc')] * 3)
 
 
 class TestInterruptibleSocketIO(unittest.TestCase):

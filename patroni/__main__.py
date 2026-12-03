@@ -334,7 +334,6 @@ class Patroni(AbstractPatroniDaemon, Tags):
         self.api = RestApiServer(self, self.config['restapi'])
         self.ha = Ha(self)
         self.postgresql.stopping = lambda: self.received_sigterm
-        self._api_started = False
         self.shutdown_guard = ShutdownGuard(
             is_requested=lambda: self.received_sigterm, on_request=self.shutdown_requested,
             on_timeout=self.logger.report_shutdown_timeout, force_stop=self.ha.shutdown_fence)
@@ -503,7 +502,6 @@ class Patroni(AbstractPatroniDaemon, Tags):
         # Arm the guard before starting services: even joining their threads during shutdown may block.
         self.shutdown_guard.start(set_armed)
         self.api.start()
-        self._api_started = True
         self.next_run = time.time()
         super(Patroni, self).run()
 
@@ -532,20 +530,20 @@ class Patroni(AbstractPatroniDaemon, Tags):
     def _shutdown(self) -> None:
         """Perform shutdown of ``patroni`` daemon process.
 
-        Shut down the REST API and the HA handler.
+        Stop the REST API, shut down HA, then wait for active REST API handlers.
         """
         from patroni import thread_pool
 
-        if self._api_started:
-            try:
-                self.api.shutdown()
-            except Exception:
-                logger.exception('Exception during RestApi.shutdown')
+        try:
+            self.api.shutdown()
+        except Exception:
+            logger.exception('Exception during RestApi.shutdown')
         try:
             self.ha.shutdown()
         except Exception:
             logger.exception('Exception during Ha.shutdown')
 
+        self.api.wait()
         thread_pool.get_executor().shutdown(wait=False)
 
     def shutdown(self) -> None:
