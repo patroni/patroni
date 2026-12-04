@@ -366,6 +366,17 @@ class TestEtcd(unittest.TestCase):
         with patch.object(etcd.Client, 'write', Mock(side_effect=etcd.EtcdKeyNotFound)):
             self.assertFalse(self.etcd.update_leader(cluster, None))
 
+    def test_update_leader_current_site(self):
+        cluster = self.etcd.get_cluster()
+        with patch.object(Etcd, '_write_status', Mock(return_value=True)) as mock_write_status:
+            self.assertTrue(self.etcd.update_leader(cluster, 1))
+            self.assertIn('"current_site":"dc1"', mock_write_status.call_args[0][0])
+
+            # a leader without a site clears the site of the previous leader
+            self.etcd._site = None
+            self.assertTrue(self.etcd.update_leader(cluster, 2))
+            self.assertNotIn('current_site', mock_write_status.call_args[0][0])
+
     def test_initialize(self):
         self.assertFalse(self.etcd.initialize())
 
