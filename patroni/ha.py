@@ -985,26 +985,28 @@ class Ha(object):
             current_cross_site_mode = global_config.sync_cross_site_mode if current_site else SyncCrossSiteMode.ANY
 
             msg = site_msg = ''
-            voter_sites = {member.name.lower(): member.site for member in self.cluster.members}
-            invalid_voters = False
+            member_sites = {member.name.lower(): member.site for member in self.cluster.members}
+            # A voter whose member key expired may hold every commit, so like in plain strict mode we keep it.
+            voter_sites = {voter: member_sites[voter.lower()] for voter in voters if voter.lower() in member_sites}
+            invalid_voters: List[str] = []
             if current_cross_site_mode == SyncCrossSiteMode.LOCAL_ONLY:
-                invalid_voters = any(voter_sites.get(voter.lower()) != current_site for voter in voters)
+                invalid_voters = [voter for voter, site in voter_sites.items() if site != current_site]
             elif current_cross_site_mode == SyncCrossSiteMode.REMOTE_ONLY:
-                invalid_voters = any(not site or site == current_site
-                                     for site in (voter_sites.get(voter.lower()) for voter in voters))
+                invalid_voters = [voter for voter, site in voter_sites.items() if not site or site == current_site]
             if invalid_voters:
-                self.dcs.write_sync_state(dcs_state.leader, CaseInsensitiveSet(), quorum, version=dcs_state.version)
-                self.state_handler.sync_handler.set_synchronous_standby_names(CaseInsensitiveSet(), numsync)
+                removed = self.dcs.write_sync_state(dcs_state.leader, CaseInsensitiveSet(), 0,
+                                                    version=dcs_state.version)
+                logger.warning("Synchronous standbys %s don't satisfy synchronous_cross_site=%s, %s %s from /sync",
+                               sorted(invalid_voters), current_cross_site_mode.value,
+                               'removed' if removed else 'failed to remove', sorted(voters))
+                # The placeholder blocks commits even if /sync wasn't updated, the next cycle retries.
+                self.state_handler.sync_handler.set_synchronous_standby_names(CaseInsensitiveSet(),
+                                                                              global_config.min_synchronous_nodes)
                 site_msg = 'that satisfy current synchronous_cross_site configuration '
             elif voters != replication_state.sync or \
                     numsync != replication_state.numsync or \
                     sync_type != replication_state.sync_type:
                 self.state_handler.sync_handler.set_synchronous_standby_names(voters, numsync)
-            elif current_cross_site_mode != dcs_state.cross_site_mode and \
-                    current_cross_site_mode in (SyncCrossSiteMode.LOCAL_ONLY, SyncCrossSiteMode.REMOTE_ONLY):
-                self.dcs.write_sync_state(dcs_state.leader, CaseInsensitiveSet(), quorum, version=dcs_state.version)
-                self.state_handler.sync_handler.set_synchronous_standby_names(CaseInsensitiveSet(), numsync)
-                site_msg = 'that satisfy current synchronous_cross_site configuration '
             else:
                 if voters:
                     msg = 'Continue using old value of synchronous_standby_names="{0}". '.format(
@@ -1630,7 +1632,7 @@ class Ha(object):
             elif self.patroni.site == current_site:
                 eligible_members = current_site_eligible
             else:
-                logger.info('No members in the curent site. Performing cross-site %s', action)
+                logger.info('No members in the current site. Performing cross-site %s', action)
 
         for st in eligible_members:
             low_priority = my_wal_position == st.wal_position \

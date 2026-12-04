@@ -2,7 +2,7 @@ import logging
 import re
 import time
 
-from collections import defaultdict
+from collections import OrderedDict
 from copy import deepcopy
 from itertools import zip_longest
 from typing import Collection, List, NamedTuple, Optional, TYPE_CHECKING
@@ -426,18 +426,18 @@ END;$$""")
 
     @staticmethod
     def pick_replicas_site_balanced(current_site: str, replicas: List[_Replica]) -> List[_Replica]:
-        site_replicas: defaultdict[Optional[str], List[_Replica]] = defaultdict(list)
+        site_replicas: OrderedDict[str, List[_Replica]] = OrderedDict()
         for replica in replicas:
-            site_replicas[replica.site or ''].append(replica)
+            site_replicas.setdefault(replica.site or '', []).append(replica)
 
         # Create selection order: pick one from each remote site, then local, then repeat.
         # Nodes with site not defined are added at the end.
-        # Ensure consistent sites order with sorting.
-        remote_lists = [val for site, val in sorted(site_replicas.items()) if site not in (current_site, '')]
+        # Remote sites are ordered by their top replica, because *replicas* are sorted by priority.
+        remote_lists = [val for site, val in site_replicas.items() if site not in (current_site, '')]
         all_iters = remote_lists + [site_replicas.get(current_site, [])]
         result = [replica for vals in zip_longest(*all_iters) for replica in vals if replica is not None]
 
-        return result + site_replicas['']
+        return result + site_replicas.get('', [])
 
     def current_state(self, cluster: Cluster) -> _SyncState:
         """Find the best candidates to be the synchronous standbys.
@@ -481,8 +481,6 @@ END;$$""")
             selection_order = sorted_replicas
         elif cross_site_mode == SyncCrossSiteMode.BALANCED:
             selection_order = self.pick_replicas_site_balanced(self._postgresql.site, sorted_replicas)
-            if global_config.is_quorum_commit_mode:
-                selection_order = sorted(selection_order, key=lambda x: x.nofailover)
         elif cross_site_mode in (SyncCrossSiteMode.REMOTE_ONLY, SyncCrossSiteMode.PREFER_REMOTE):
             selection_order = remote_replicas
             if cross_site_mode == SyncCrossSiteMode.PREFER_REMOTE:
@@ -496,8 +494,11 @@ END;$$""")
                            if sync_node_maxlag <= 0 or replica_list.max_lsn - node.lsn <= sync_node_maxlag]
         additional_replicas = [node for node in additional_replicas
                                if sync_node_maxlag <= 0 or replica_list.max_lsn - node.lsn <= sync_node_maxlag]
-        additional_count = max(0, sync_node_count - len(selection_order))
-        for replica in selection_order + additional_replicas[:additional_count]:
+        # Replicas from the other sites only make up for missing promotable replicas.
+        additional_count = max(0, sync_node_count - sum(not node.nofailover for node in selection_order))
+        # Promotable replicas first, the site-based order is kept otherwise.
+        candidates = sorted(selection_order + additional_replicas[:additional_count], key=lambda x: x.nofailover)
+        for replica in candidates:
             if global_config.is_quorum_commit_mode:
                 # We do not add nodes with `nofailover` enabled because that reduces availability.
                 # We need to check LSN quorum only among nodes that are promotable because

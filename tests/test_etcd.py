@@ -9,12 +9,11 @@ import urllib3.util.connection
 from dns.exception import DNSException
 from urllib3.exceptions import ReadTimeoutError
 
-from patroni import global_config
-from patroni.dcs import get_dcs, SyncState
+from patroni.dcs import get_dcs
 from patroni.dcs.etcd import AbstractDCS, Cluster, DnsCachingResolver, Etcd, EtcdClient, EtcdError
 from patroni.exceptions import DCSError
 from patroni.postgresql.mpp import get_mpp
-from patroni.utils import Retry, SyncCrossSiteMode
+from patroni.utils import Retry
 
 from . import HangingHTTPServer, MockResponse, requests_get, SleepException
 
@@ -367,6 +366,17 @@ class TestEtcd(unittest.TestCase):
         with patch.object(etcd.Client, 'write', Mock(side_effect=etcd.EtcdKeyNotFound)):
             self.assertFalse(self.etcd.update_leader(cluster, None))
 
+    def test_update_leader_current_site(self):
+        cluster = self.etcd.get_cluster()
+        with patch.object(Etcd, '_write_status', Mock(return_value=True)) as mock_write_status:
+            self.assertTrue(self.etcd.update_leader(cluster, 1))
+            self.assertIn('"current_site":"dc1"', mock_write_status.call_args[0][0])
+
+            # a leader without a site clears the site of the previous leader
+            self.etcd._site = None
+            self.assertTrue(self.etcd.update_leader(cluster, 2))
+            self.assertNotIn('current_site', mock_write_status.call_args[0][0])
+
     def test_initialize(self):
         self.assertFalse(self.etcd.initialize())
 
@@ -428,7 +438,7 @@ class TestEtcd(unittest.TestCase):
         self.assertTrue(self.etcd.watch(None, 1))
 
     def test_sync_state(self):
-        self.assertIsNone(self.etcd.write_sync_state('leader', None, 0, SyncCrossSiteMode.ANY))
+        self.assertIsNone(self.etcd.write_sync_state('leader', None, 0))
         self.assertFalse(self.etcd.delete_sync_state())
 
     def test_set_history_value(self):
@@ -436,24 +446,6 @@ class TestEtcd(unittest.TestCase):
 
     def test_last_seen(self):
         self.assertIsNotNone(self.etcd.last_seen)
-
-    @patch.object(global_config.__class__, 'sync_cross_site_mode',
-                  PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY))
-    @patch('patroni.dcs.AbstractDCS.sync_state')
-    def test_write_sync_state(self, mock_sync_state):
-        # test SyncState when leader is siteless
-        self.etcd._site = None
-        mock_sync_state.return_value = SyncState.empty()
-        self.etcd.write_sync_state('a', ['b'], 0, 1)
-        mock_sync_state.assert_called_with('a', ['b'], 0, SyncCrossSiteMode.ANY)
-
-        # test SyncState.from_node() when invalid mode is in the sate
-        self.etcd._site = 'dc1'
-        with patch.object(global_config.__class__, 'sync_cross_site_mode',
-                          PropertyMock(return_value='invalid')):
-            mock_sync_state.return_value = {'cross_site_mode': 'invalid'}
-            self.etcd.set_sync_state_value = Mock(return_value='foo')
-            self.etcd.write_sync_state('a', ['b'], 0, 1)
 
 
 class TestConfigureTLS(unittest.TestCase):
