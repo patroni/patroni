@@ -5,13 +5,13 @@ import threading
 import unittest
 
 from io import StringIO
-from queue import Full, Queue
+from queue import Full
 from unittest.mock import Mock, patch
 
 import yaml
 
 from patroni.config import Config
-from patroni.log import PatroniLogger
+from patroni.log import PatroniLogger, QueueHandler
 
 try:
     try:
@@ -38,7 +38,7 @@ class TestPatroniLogger(unittest.TestCase):
     def tearDown(self):
         logging.getLogger().handlers[:] = self._handlers
 
-    @patch('logging.FileHandler._open', Mock())
+    @patch('logging.FileHandler._open', Mock(side_effect=StringIO))
     def test_patroni_logger(self):
         config = {
             'log': {
@@ -64,30 +64,42 @@ class TestPatroniLogger(unittest.TestCase):
         _LOG.exception('test')
         logger.start()
 
-        with patch.object(logging.LogRecord, 'getMessage', Mock(side_effect=Exception)), \
-                patch('_pytest.logging.LogCaptureHandler.emit', Mock()):
-            logging.error('test')
-
         self.assertEqual(logger.log_handler.maxBytes, config['log']['file_size'])
         self.assertEqual(logger.log_handler.backupCount, config['log']['file_num'])
 
         config['log']['level'] = 'DEBUG'
         config['log'].pop('dir')
-        with patch('logging.Handler.close', Mock(side_effect=Exception)):
+        with patch.object(logger.log_handler, 'close', side_effect=RuntimeError):
             logger.reload_config(config['log'])
-            with patch.object(logging.Logger, 'makeRecord',
-                              Mock(side_effect=[logging.LogRecord('', logging.INFO, '', 0, '', (), None), Exception])):
-                logging.exception('test')
+            logging.exception('test')
             logging.error('test')
             # Stop the logger thread before mocking put_nowait(), otherwise its asynchronous
             # "Failed to close the old log handler" record could be lost and counted in records_lost.
-            self.assertRaises(Exception, logger.shutdown)
-            with patch.object(Queue, 'put_nowait', Mock(side_effect=Full)):
+            self.assertRaises(RuntimeError, logger.shutdown)
+            with patch.object(logger._queue_handler.queue, 'put_nowait', side_effect=Full):
                 self.assertRaises(SystemExit, logger.shutdown)
         self.assertLessEqual(logger.queue_size, 2)  # "Failed to close the old log handler" could be still in the queue
         self.assertEqual(logger.records_lost, 0)
         del config['log']['traceback_level']
         logger.reload_config(config)
+
+    def test_queue_handler_lost_records(self):
+        handler = QueueHandler()
+        record = logging.LogRecord(__name__, logging.INFO, __file__, 0, 'test', (), None)
+        with patch.object(record, 'getMessage', side_effect=ValueError):
+            handler.emit(record)
+        self.assertEqual(handler.records_lost, 1)
+
+        handler.queue.maxsize = 1
+        handler.emit(record)
+        self.assertEqual(handler.records_lost, 1)
+        self.assertIs(handler.queue.get_nowait(), record)
+
+        handler.queue.maxsize = 2
+        handler.emit(record)
+        self.assertEqual(handler.records_lost, 0)
+        self.assertIs(handler.queue.get_nowait(), record)
+        self.assertEqual(handler.queue.get_nowait().getMessage(), 'QueueHandler has lost 1 log records')
 
     def test_traceback_is_formatted_in_logger_thread(self):
         """The caller thread must not format the traceback.
