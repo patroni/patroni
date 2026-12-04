@@ -1138,7 +1138,8 @@ class Ha(object):
         if picked and allow_promote != picked:
             # Wait for PostgreSQL to enable synchronous mode and see if we can immediately set sync_standby
             time.sleep(2)
-            allow_promote = self.state_handler.sync_handler.current_state(self.cluster).sync_confirmed
+            cluster = Cluster(*self.cluster[0:6], sync, *self.cluster[7:])  # the /sync key might have been updated
+            allow_promote = self.state_handler.sync_handler.current_state(cluster).sync_confirmed
 
         if allow_promote and allow_promote != sync_common:
             if self.dcs.write_sync_state(self.state_handler.name, allow_promote, 0, version=sync.version):
