@@ -445,6 +445,32 @@ class TestSync(BaseTestPostgresql):
                                                              CaseInsensitiveSet([remote.name, diffremote.name,
                                                                                  anotherlocal.name, local.name])))
 
+        # prefer_local must not use a replica without a site as a fallback
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'prefer_local',
+                                   'synchronous_node_count': 5}, 1)
+        cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote, anotherlocal, diffremote, nosite],
+                          None, SyncState(0, me.name, None, 0, SyncCrossSiteMode.PREFER_LOCAL), None, None, None)
+        global_config.update(cluster)
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster), ('off', 0, CaseInsensitiveSet(), CaseInsensitiveSet(),
+                                                             CaseInsensitiveSet([anotherlocal.name, local.name,
+                                                                                 remote.name, diffremote.name])))
+
+        # prefer_remote must not treat a replica without a site as remote
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'prefer_remote',
+                                   'synchronous_node_count': 5}, 1)
+        cluster = Cluster(True, config, leader, Status.empty(), [me, local, remote, anotherlocal, diffremote, nosite],
+                          None, SyncState(0, me.name, None, 0, SyncCrossSiteMode.PREFER_REMOTE), None, None, None)
+        global_config.update(cluster)
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]):
+            self.assertEqual(self.s.current_state(cluster), ('off', 0, CaseInsensitiveSet(), CaseInsensitiveSet(),
+                                                             CaseInsensitiveSet([remote.name, diffremote.name,
+                                                                                 anotherlocal.name, local.name])))
+
         # any
         config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'any',
                                    'synchronous_node_count': 2}, 1)
