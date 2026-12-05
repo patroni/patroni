@@ -21,6 +21,7 @@ from ..psycopg import parse_conninfo
 from ..utils import compare_values, get_postgres_version, getaddrinfo, is_subpath, \
     maybe_convert_from_base_unit, parse_bool, parse_int, split_host_port, uri, validate_directory
 from ..validator import EnumValidator, IntValidator
+from .connection import KEEPALIVE_PARAMETERS
 from .misc import fsync_dir, get_major_from_minor_version, postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .sync import SYNC_STRICT_PLACEHOLDER
 from .validator import recovery_parameters, transform_postgresql_parameter_value, transform_recovery_parameter_value
@@ -747,7 +748,7 @@ class ConfigHandler(object):
         keywords = ('dbname', 'user', 'passfile' if params.get('passfile') else 'password', 'host', 'port',
                     'sslmode', 'sslcompression', 'sslcert', 'sslkey', 'sslpassword', 'sslrootcert', 'sslcrl',
                     'sslcrldir', 'application_name', 'krbsrvname', 'gssencmode', 'channel_binding',
-                    'target_session_attrs', 'sslnegotiation')
+                    'target_session_attrs', 'sslnegotiation') + KEEPALIVE_PARAMETERS
 
         def escape(value: Any) -> str:
             return re.sub(r'([\'\\ ])', r'\\\1', str(value))
@@ -930,6 +931,12 @@ class ConfigHandler(object):
         if not wanted_primary_conninfo:
             return not primary_conninfo
         elif not primary_conninfo:
+            return False
+
+        # Removed keepalive options must be dropped from the configured DSN.
+        # Check it before switching to the running WAL receiver's conninfo.
+        if any(param in primary_conninfo and wanted_primary_conninfo.get(param) is None
+               for param in KEEPALIVE_PARAMETERS):
             return False
 
         if self._postgresql.major_version < 170000:

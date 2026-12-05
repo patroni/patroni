@@ -30,6 +30,13 @@ class TestConfig(unittest.TestCase):
             'parameters': {'cluster_name': 1, 'hot_standby': 1, 'wal_keep_size': 1,
                            'track_commit_timestamp': 1, 'wal_level': 1, 'max_connections': '100'}}}))
 
+    def test_invalid_keepalive_is_rejected_at_startup(self):
+        os.environ[Config.PATRONI_CONFIG_VARIABLE] = (
+            'postgresql: {data_dir: foo, authentication: {replication: {keepalives_idle: 10.5}}}'
+        )
+        with self.assertRaisesRegex(ConfigParseError, r'postgresql\.authentication\.replication\.keepalives_idle'):
+            Config(None)
+
     def test_reload_local_configuration(self):
         os.environ.update({
             'PATRONI_NAME': 'postgres0',
@@ -85,12 +92,20 @@ class TestConfig(unittest.TestCase):
             'PATRONI_SUPERUSER_PASSWORD': 'patroni',
             'PATRONI_REPLICATION_USERNAME': 'replicator',
             'PATRONI_REPLICATION_PASSWORD': 'rep-pass',
+            'PATRONI_SUPERUSER_KEEPALIVES_IDLE': '10',
+            'PATRONI_REPLICATION_KEEPALIVES_INTERVAL': '5',
+            'PATRONI_REWIND_USERNAME': 'rewind_user',
+            'PATRONI_REWIND_KEEPALIVES_COUNT': '2',
             'PATRONI_admin_PASSWORD': 'admin',
             'PATRONI_admin_OPTIONS': 'createrole,createdb',
             'PATRONI_POSTGRESQL_BIN_POSTGRES': 'sergtsop'
         })
         config = Config('postgres0.yml')
         self.assertEqual(config.local_configuration['log']['mode'], 0o123)
+        auth = config['postgresql']['authentication']
+        self.assertEqual(auth['superuser']['keepalives_idle'], '10')
+        self.assertEqual(auth['replication']['keepalives_interval'], '5')
+        self.assertEqual(auth['rewind']['keepalives_count'], '2')
         raft = config.local_configuration.get('raft', {})
         self.assertEqual(raft.get('min_timeout'), 5.0)
         self.assertEqual(raft.get('max_timeout'), 10.0)

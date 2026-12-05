@@ -443,6 +443,12 @@ class TestPostgresql(BaseTestPostgresql):
                     'primary_slot_name', '', '', 'string', 'postmaster', self.p.config._postgresql_conf]
                 self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
 
+    @patch.object(Postgresql, 'primary_conninfo', Mock(return_value='host=1 keepalives_idle=10'))
+    def test_primary_conninfo_removes_keepalives(self):
+        applied = {'host': '1', 'keepalives_idle': '10'}
+        self.assertFalse(self.p.config._check_primary_conninfo(applied, {'host': '1'}))
+        self.assertTrue(self.p.config._check_primary_conninfo(applied, {'host': '1', 'keepalives_idle': 10}))
+
     @patch('patroni.postgresql.config.mtime', mock_mtime)
     @patch('patroni.postgresql.config.ConfigHandler._get_pg_settings')
     def test_recovery_params_match(self, mock_get_pg_settings):

@@ -16,6 +16,7 @@ from .collections import CaseInsensitiveSet, EMPTY_DICT
 from .dcs import dcs_modules
 from .exceptions import ConfigParseError, PatroniAssertionError
 from .log import type_logformat
+from .postgresql.connection import is_valid_keepalive, KEEPALIVE_PARAMETERS
 from .postgresql.sync import SYNC_STRICT_PLACEHOLDER
 from .utils import data_directory_is_empty, get_major_version, \
     getaddrinfo, parse_bool, parse_int, parse_real, split_host_port
@@ -1176,7 +1177,17 @@ class RealValidator(object):
         return ret
 
 
+def validate_keepalive(value: Any) -> None:
+    """Require a nonnegative decimal libpq integer without rounding or units."""
+    assert_(is_valid_keepalive(value),
+            'must be a nonnegative decimal integer no greater than 2147483647')
+
+
 userattributes = {"username": "", Optional("password"): ""}
+postgresql_userattributes = {
+    **userattributes,
+    **{Optional(key): validate_keepalive for key in KEEPALIVE_PARAMETERS},
+}
 available_dcs = [m.split(".")[-1] for m in dcs_modules()]
 setattr(validate_host_port_list, 'expected_type', list)
 setattr(comma_separated_host_port, 'expected_type', str)
@@ -1390,9 +1401,9 @@ schema = Schema({
         "connect_address": validate_connect_address,
         Optional("proxy_address"): validate_connect_address,
         "authentication": {
-            "replication": userattributes,
-            "superuser": userattributes,
-            Optional("rewind"): userattributes
+            "replication": postgresql_userattributes,
+            "superuser": postgresql_userattributes,
+            Optional("rewind"): postgresql_userattributes
         },
         "data_dir": validate_data_dir,
         Optional("bin_name"): {

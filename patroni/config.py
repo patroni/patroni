@@ -18,6 +18,7 @@ from .dcs import ClusterConfig
 from .exceptions import ConfigParseError
 from .file_perm import pg_perm
 from .postgresql.config import ConfigHandler
+from .postgresql.connection import is_valid_keepalive, KEEPALIVE_PARAMETERS
 from .postgresql.misc import PostgresqlRole
 from .utils import deep_compare, parse_bool, parse_int, parse_real, patch_config
 from .validator import IntValidator, validate_name
@@ -37,7 +38,7 @@ _AUTH_ALLOWED_PARAMETERS = (
     'gssencmode',
     'channel_binding',
     'sslnegotiation'
-)
+) + KEEPALIVE_PARAMETERS
 
 ROLE_CONFIG_SUFFIX_MAP: Dict[PostgresqlRole, PostgresqlRole] = {
     PostgresqlRole.PRIMARY: PostgresqlRole.PRIMARY,
@@ -762,6 +763,10 @@ class Config(object):
         # handle setting additional connection parameters that may be available
         # in the configuration file, such as SSL connection parameters
         for name, value in pg_config['authentication'].items():
+            for key in KEEPALIVE_PARAMETERS:
+                if key in value and not is_valid_keepalive(value[key]):
+                    raise ConfigParseError(f'postgresql.authentication.{name}.{key} '
+                                           'must be a nonnegative decimal integer no greater than 2147483647')
             pg_config['authentication'][name] = {n: v for n, v in value.items() if n in _AUTH_ALLOWED_PARAMETERS}
 
         # no 'name' in config

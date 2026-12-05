@@ -209,6 +209,15 @@ class TestValidator(unittest.TestCase):
         output = "\n".join(errors)
         self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
 
+    def test_keepalive_values_must_be_libpq_integers(self, mock_out, mock_err):
+        setting = 'postgresql.authentication.replication.keepalives_idle'
+        for value, valid in [(0, True), ('10', True), (10.5, False), ('10.5', False),
+                             ('1e1', False), ('1_0', False), (-1, False), (2147483648, False)]:
+            with self.subTest(value=value):
+                c = copy.deepcopy(config)
+                c['postgresql']['authentication']['replication']['keepalives_idle'] = value
+                self.assertEqual(setting not in parse_output('\n'.join(schema(c))), valid)
+
     def test_bin_dir_is_file(self, mock_out, mock_err):
         files.append(config["postgresql"]["data_dir"])
         files.append(config["postgresql"]["bin_dir"])
