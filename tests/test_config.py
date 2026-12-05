@@ -30,6 +30,13 @@ class TestConfig(unittest.TestCase):
             'parameters': {'cluster_name': 1, 'hot_standby': 1, 'wal_keep_size': 1,
                            'track_commit_timestamp': 1, 'wal_level': 1, 'max_connections': '100'}}}))
 
+    def test_invalid_keepalive_is_rejected_at_startup(self):
+        os.environ[Config.PATRONI_CONFIG_VARIABLE] = (
+            'postgresql: {data_dir: foo, authentication: {replication: {keepalives_idle: 10.5}}}'
+        )
+        with self.assertRaisesRegex(ConfigParseError, r'postgresql\.authentication\.replication\.keepalives_idle'):
+            Config(None)
+
     def test_reload_local_configuration(self):
         os.environ.update({
             'PATRONI_NAME': 'postgres0',
@@ -108,6 +115,66 @@ class TestConfig(unittest.TestCase):
                 config.reload_local_configuration()
             self.assertTrue(config.reload_local_configuration())
             self.assertIsNone(config.reload_local_configuration())
+
+    def test_etcd_auth_from_environment_without_other_etcd_settings(self):
+        """Credentials-only PATRONI_ETCD(3)_USERNAME/PASSWORD must reach the config."""
+        for dcs in ('etcd', 'etcd3'):
+            with patch.dict('os.environ', {
+                'PATRONI_{0}_USERNAME'.format(dcs.upper()): 'etcd-user',
+                'PATRONI_{0}_PASSWORD'.format(dcs.upper()): 'etcd-pass',
+            }, clear=True):
+                env_config = Config._build_environment_configuration()
+            self.assertEqual(env_config, {dcs: {'username': 'etcd-user', 'password': 'etcd-pass'}})
+
+        with patch.dict('os.environ', {}, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertNotIn('etcd', env_config)
+        self.assertNotIn('etcd3', env_config)
+
+        # Role credentials are consumed before the generic suffix loop, so they
+        # stay under postgresql.authentication and do not open their own section.
+        with patch.dict('os.environ', {
+            'PATRONI_REPLICATION_USERNAME': 'replicator',
+            'PATRONI_REPLICATION_PASSWORD': 'rep-pass',
+            'PATRONI_ETCD_USERNAME': 'etcd-user',
+            'PATRONI_RAFT_PASSWORD': 'raft-secret',
+        }, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config['etcd'], {'username': 'etcd-user'})
+        self.assertEqual(env_config['raft'], {'password': 'raft-secret'})
+        self.assertNotIn('replication', env_config)
+        self.assertEqual(env_config['postgresql']['authentication']['replication'], {
+            'username': 'replicator',
+            'password': 'rep-pass',
+        })
+
+        def open_mock(fname, *args, **kwargs):
+            return io.StringIO('name: postgres0\netcd3:\n  hosts: 127.0.0.1:2379\n')
+
+        with patch.dict('os.environ', {
+            'PATRONI_ETCD3_USERNAME': 'etcd-user',
+            'PATRONI_ETCD3_PASSWORD': 'etcd-pass',
+        }, clear=True):
+            with patch('os.path.exists', Mock(return_value=True)):
+                with patch('os.path.isfile', Mock(side_effect=lambda fname: fname == 'postgres0.yml')):
+                    with patch('builtins.open', MagicMock(side_effect=open_mock)):
+                        config = Config('postgres0.yml')
+        self.assertEqual(config.local_configuration['etcd3'], {
+            'hosts': '127.0.0.1:2379',
+            'username': 'etcd-user',
+            'password': 'etcd-pass',
+        })
+
+    def test_restapi_thread_pool_size_from_environment(self):
+        with patch.dict('os.environ', {'PATRONI_RESTAPI_THREAD_POOL_SIZE': '10'}, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config, {'restapi': {'thread_pool_size': 10}})
+
+    def test_consul_scheme_from_environment(self):
+        with patch.dict('os.environ', {'PATRONI_CONSUL_HOST': '127.0.0.1:8501',
+                                       'PATRONI_CONSUL_SCHEME': 'https'}, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config, {'consul': {'host': '127.0.0.1:8501', 'scheme': 'https'}})
 
     @patch('tempfile.mkstemp', Mock(return_value=[3000, 'blabla']))
     @patch('os.path.exists', Mock(return_value=True))

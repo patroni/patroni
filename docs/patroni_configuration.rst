@@ -225,6 +225,11 @@ Other rules applied for the values definition:
 
 Other parameters defined using :ref:`Environment configuration <environment>` are also included into the configuration.
 
+.. note::
+    ``postgresql.pg_hba``, ``postgresql.pg_ident`` and ``postgresql.pg_hosts`` are written into the local ``postgresql`` section on purpose, and not into ``bootstrap.dcs``.
+    ``postgresql.pg_hba``, ``postgresql.pg_ident`` and ``postgresql.pg_hosts`` are intentionally placed in the local ``postgresql`` section rather than in ``bootstrap.dcs``.
+    Therefore, these settings are kept in the local configuration file. The local configuration takes precedence over the :ref:`dynamic configuration <dynamic_configuration>`, so changes to the base ``pg_hba``, ``pg_ident`` or ``pg_hosts`` settings in DCS ``/config`` do not override the local values. Role-specific variants (for example ``pg_hba_primary``, ``pg_hba_replica`` or ``pg_hba_standby_leader``) can be set dynamically and override the corresponding base setting on nodes with that role. To change the base settings, edit the local configuration file and reload Patroni.
+
 Parameters
 """"""""""
 

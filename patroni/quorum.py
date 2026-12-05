@@ -37,6 +37,34 @@ class QuorumError(PatroniException):
     """Exception indicating that the quorum state is broken."""
 
 
+def quorum_catchup_required(numsync: int, sync: CaseInsensitiveSet,
+                            new_numsync: int, new_sync: CaseInsensitiveSet) -> bool:
+    """Check whether a commit acknowledged under the old ``synchronous_standby_names`` might not satisfy the new one.
+
+    :param numsync: the old number of synchronous nodes.
+    :param sync: the old set of synchronous node names.
+    :param new_numsync: the new number of synchronous nodes.
+    :param new_sync: the new set of synchronous node names.
+
+    :returns: ``True`` if *numsync* nodes from *sync* could include less than *new_numsync* nodes from *new_sync*.
+
+    :Example:
+
+        >>> quorum_catchup_required(2, CaseInsensitiveSet('abcd'), 2, CaseInsensitiveSet('cd'))
+        True
+
+        >>> quorum_catchup_required(1, CaseInsensitiveSet('abc'), 2, CaseInsensitiveSet('abc'))
+        True
+
+        >>> quorum_catchup_required(4, CaseInsensitiveSet('abcd'), 2, CaseInsensitiveSet('cd'))
+        False
+
+        >>> quorum_catchup_required(2, CaseInsensitiveSet('cd'), 2, CaseInsensitiveSet('cde'))
+        False
+    """
+    return max(numsync - len(sync - new_sync), 0) < new_numsync
+
+
 class QuorumStateResolver:
     """Calculates a list of state transitions and yields them as :class:`Transition` named tuples.
 
@@ -106,11 +134,14 @@ class QuorumStateResolver:
                   and are eligible to be listed in ``synchronous_standby_names``.
     :ivar sync_wanted: desired number of synchronous nodes (``synchronous_node_count`` from the global configuration).
     :ivar leader_wanted: the desired leader (could be different from the :attr:`leader` right after a failover).
+    :ivar quorum_catchup_pending: ``True`` if ``synchronous_standby_names`` became stricter and the ``/sync`` key
+                                  doesn't reflect it yet, see :func:`quorum_catchup_required`.
     """
 
     def __init__(self, leader: str, quorum: int, voters: Collection[str],
                  numsync: int, sync: Collection[str], numsync_confirmed: int,
-                 active: Collection[str], sync_wanted: int, leader_wanted: str) -> None:
+                 active: Collection[str], sync_wanted: int, leader_wanted: str,
+                 quorum_catchup_pending: bool = False) -> None:
         """Instantiate :class:``QuorumStateResolver`` based on input parameters.
 
         :param leader: name of the leader, according to the ``/sync`` key.
@@ -127,6 +158,10 @@ class QuorumStateResolver:
         :param sync_wanted: desired number of synchronous nodes
                             (``synchronous_node_count`` from the global configuration).
         :param leader_wanted: the desired leader (could be different from the *leader* right after a failover).
+        :param quorum_catchup_pending: ``True`` if ``synchronous_standby_names`` became stricter and the ``/sync`` key
+                                       doesn't reflect it yet. Until *numsync* nodes caught up, the ``/sync`` key
+                                       could only become stricter, because nodes might not have all transactions
+                                       acknowledged under the previous value.
 
         """
         self.leader = leader
@@ -138,6 +173,8 @@ class QuorumStateResolver:
         self.active = CaseInsensitiveSet(active)
         self.sync_wanted = sync_wanted
         self.leader_wanted = leader_wanted
+        self.quorum_catchup_pending = quorum_catchup_pending
+        self._stricter_sync = False  # synchronous_standby_names was made stricter, see quorum_catchup_required()
 
     def check_invariants(self) -> None:
         """Checks invariant of ``synchronous_standby_names`` and ``/sync`` key in DCS.
@@ -175,7 +212,8 @@ class QuorumStateResolver:
         :param adjust_quorum: if set to ``True`` the quorum requirement will be increased by the
                               difference between :attr:`numsync` and :attr:`numsync_confirmed`.
 
-        :yields: the new state of the ``/sync`` key as a :class:`Transition` object.
+        :yields: the new state of the ``/sync`` key as a :class:`Transition` object, preceded by ``restart`` if
+                 ``synchronous_standby_names`` was made stricter before, see :func:`quorum_catchup_required`.
 
         :raises:
             :exc:`QuorumError` in case of invalid data or if the invariant after transition could not be satisfied.
@@ -204,6 +242,9 @@ class QuorumStateResolver:
             # the caller to fetch the new state from the database and restart QuorumStateResolver.
             yield Transition('restart', self.leader, self.quorum, self.voters)
 
+        if self._stricter_sync:  # nodes have to confirm the stricter synchronous_standby_names first
+            yield Transition('restart', self.leader, self.quorum, self.voters)
+
         self.quorum = quorum
         self.voters = voters
         self.check_invariants()
@@ -226,6 +267,8 @@ class QuorumStateResolver:
         if numsync > len(sync):
             raise QuorumError(f'Sync {numsync} > N of ({sync})')
 
+        if self.sync and quorum_catchup_required(self.numsync, self.sync, numsync, sync):
+            self._stricter_sync = True
         self.numsync = numsync
         self.sync = sync
         self.check_invariants()
@@ -252,6 +295,32 @@ class QuorumStateResolver:
             if cur_transition.transition_type == 'restart':
                 break
 
+    def __handle_quorum_catchup(self) -> Iterator[Transition]:
+        """Handle the quorum catch-up after ``synchronous_standby_names`` became stricter.
+
+        Until nodes catch up, any quorum of the new voters must contain a quorum of the old voters, or only the
+        recorded leader's vote counts. ``synchronous_standby_names`` lists active nodes, numsync is reduced if
+        requested or not enough of them.
+
+        :yields: transitions as :class:`Transition` objects.
+        """
+        sync = CaseInsensitiveSet(self.active)
+        voters, quorum = self.voters, self.quorum
+        if quorum < len(voters):
+            voters = CaseInsensitiveSet(voters | self.sync | sync)
+            quorum += len(voters - self.voters)
+        elif voters and not sync <= voters:  # the quorum is too high to add voters
+            # then only the recorded leader's vote counts, safe while it retains and accurately reports its WAL
+            voters, quorum = CaseInsensitiveSet(), 0
+        numsync = min(self.numsync, self.sync_wanted, len(sync))
+        quorum = max(quorum, len(voters) - numsync)
+        if (quorum, voters) != (self.quorum, self.voters):
+            yield from self.quorum_update(quorum, voters, adjust_quorum=False)
+        if (numsync, sync) != (self.numsync, self.sync):
+            yield from self.sync_update(numsync, sync)
+        if not voters:  # like quorum_update() with empty voters, let the caller retry before the next HA cycle
+            yield Transition('restart', self.leader, self.quorum, self.voters)
+
     def __handle_non_steady_cases(self) -> Iterator[Transition]:
         """Handle cases when set of transitions produced on previous run was interrupted.
 
@@ -274,13 +343,15 @@ class QuorumStateResolver:
         elif self.sync > self.voters:
             logger.debug("Case 2: synchronous_standby_names %s is a superset of DCS state %s", self.sync, self.voters)
             # Case 2: sync is superset of voters nodes. In the middle of changing replication factor (sync).
-            # Add to voters nodes that are already synced and active
-            remove_from_sync = self.sync - self.active
+            # Remove from sync dead nodes that are not in voters.
+            # Dead voters are not removed here, otherwise sync and voters would not be subsets of each other.
+            # They will be removed later by __remove_gone_nodes().
+            remove_from_sync = self.sync - self.voters - self.active
             sync = CaseInsensitiveSet(self.sync - remove_from_sync)
             # If sync will not become empty after removing dead nodes - remove them.
-            # However, do it carefully, between sync and voters should remain common nodes!
-            if remove_from_sync and sync and (not self.voters or sync & self.voters):
-                yield from self.sync_update(min(self.numsync, len(self.sync) - len(remove_from_sync)), sync)
+            if remove_from_sync and sync:
+                yield from self.sync_update(min(self.numsync, len(sync)), sync)
+            # Add to voters nodes that are already synced and active
             add_to_voters = (self.sync - self.voters) & self.active
             if add_to_voters:
                 voters = CaseInsensitiveSet(self.voters | add_to_voters)
@@ -364,7 +435,7 @@ class QuorumStateResolver:
                     add = to_add  # and it is safe to add all nodes at once if sync is empty
                 yield from self.sync_update(self.numsync + increase_numsync_by, CaseInsensitiveSet(self.sync | add))
                 voters = CaseInsensitiveSet(self.voters | add)
-                yield from self.quorum_update(len(voters) - sync_wanted, voters)
+                yield from self.quorum_update(len(voters) - self.numsync, voters)
                 to_add -= self.sync
             if to_add:
                 voters = CaseInsensitiveSet(self.voters | to_add)
@@ -387,8 +458,11 @@ class QuorumStateResolver:
         elif sync_increase < 0:
             # Reduce replication factor
             logger.debug("Reducing replication factor to %s", self.numsync + sync_increase)
-            if self.quorum - sync_increase < len(self.voters):
-                yield from self.quorum_update(len(self.voters) - self.numsync - sync_increase, self.voters,
+            quorum = len(self.voters) - self.numsync - sync_increase
+            # The current quorum could be already increased due to not yet confirmed sync nodes,
+            # but it still might be not enough for the reduced replication factor.
+            if self.quorum - sync_increase < len(self.voters) or self.quorum < quorum:
+                yield from self.quorum_update(quorum, self.voters,
                                               adjust_quorum=self.sync_wanted > self.numsync_confirmed)
             yield from self.sync_update(self.numsync + sync_increase, self.sync)
 
@@ -420,6 +494,10 @@ class QuorumStateResolver:
             yield from self.quorum_update(len(self.sync) - self.numsync, self.sync)
 
         assert self.leader == self.leader_wanted
+
+        if self.quorum_catchup_pending and self.numsync_confirmed < self.numsync and self.active:
+            yield from self.__handle_quorum_catchup()
+            return
 
         # numsync_confirmed could be 0 after restart/failover, we will calculate it from quorum
         if self.numsync_confirmed == 0 and self.sync & self.active:

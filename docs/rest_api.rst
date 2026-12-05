@@ -5,6 +5,15 @@ Patroni REST API
 
 Patroni has a rich REST API, which is used by Patroni itself during the leader race, by the :ref:`patronictl` tool in order to perform failovers/switchovers/reinitialize/restarts/reloads, by HAProxy or any other kind of load balancer to perform HTTP health checks, and of course could also be used for monitoring. Below you will find the list of Patroni REST API endpoints.
 
+Receiving ``SIGTERM`` does not immediately stop the REST API. When the HA loop exits and REST API shutdown begins,
+Patroni stops accepting connections and interrupts pending request reads, blocked response writes, and TLS handshakes.
+New connections may time out rather than be refused immediately. Patroni runs HA shutdown before waiting for active
+REST handlers to finish.
+
+A connection can close without a response if the server still needs to read the request, even if the client has
+sent it in full. If a handler detects the interruption after parsing the headers but before dispatch, it attempts
+to send HTTP status code **503**. Any response write that would block after interruption is abandoned.
+
 Health check endpoints
 ----------------------
 For all health check ``GET`` requests Patroni returns a JSON document with the status of the node, along with the HTTP status code. If you don't want or don't need the JSON document, you might consider using the ``HEAD`` or ``OPTIONS`` method instead of ``GET``.
@@ -482,6 +491,7 @@ Cluster status endpoints
       }
     }
 
+  The ``role`` of a member is one of ``leader``, ``promoted``, ``standby_leader``, ``sync_standby``, ``quorum_standby``, or ``replica``. The ``promoted`` role is reported for a member that already holds the leader lock while PostgreSQL promotion has not completed yet, i.e. PostgreSQL is still running in recovery and therefore is read-only.
 
 - The ``GET /history`` endpoint provides a view on the history of cluster switchovers/failovers. The format is very similar to the content of history files in the ``pg_wal`` directory. The only difference is the timestamp field showing when the new timeline was created.
 
@@ -784,6 +794,9 @@ Restart endpoint
 - ``DELETE /restart``: delete the scheduled restart
 
 ``POST /restart`` and ``DELETE /restart`` endpoints are used by :ref:`patronictl_restart` and :ref:`patronictl flush cluster-name restart <patronictl_flush_parameters>` respectively.
+
+If Patroni rejects a restart or a change to the restart schedule because it has received ``SIGTERM``, the handler
+attempts to send HTTP status code **503**.
 
 .. _reload_endpoint:
 

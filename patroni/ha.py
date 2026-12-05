@@ -7,6 +7,8 @@ import sys
 import time
 import uuid
 
+from contextlib import suppress
+from enum import Enum
 from threading import RLock
 from typing import Any, Callable, cast, Collection, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 
@@ -68,6 +70,12 @@ class _MemberStatus(Tags, NamedTuple('_MemberStatus',
     def timeline(self) -> int:
         """Timeline value from JSON."""
         return self.data.get('timeline', 0)
+
+    @property
+    def replay_lsn(self) -> int:
+        """Value of ``replayed_location`` from JSON, ``0`` if unknown."""
+        wal: Dict[str, Any] = self.data.get('wal') or self.data.get('xlog') or {}
+        return wal.get('replayed_location') or 0
 
     @property
     def watchdog_failed(self) -> bool:
@@ -221,9 +229,21 @@ class Failsafe(object):
                 self._last_update = value
 
 
+class _RecoveryAction(Enum):
+    CHECK_START = 'check startup result'
+    FOLLOW_OFFLINE = 'follow after offline demotion'
+
+
 class Ha(object):
 
+    _RESTART_ACTIONS = ('restart', 'starting primary after failure')
+    _START_AS_REPLICA = 'restarting after failure'
+
     def __init__(self, patroni: Patroni):
+        """Set up the high-availability loop for this member.
+
+        :param patroni: daemon providing the PostgreSQL handler, DCS client, watchdog, and shutdown state.
+        """
         self.patroni = patroni
         self.state_handler = patroni.postgresql
         self._rewind = Rewind(self.state_handler)
@@ -236,11 +256,12 @@ class Ha(object):
         self._was_paused = False
         self._synchronous_strict_mode_activated = False
         self._leader_timeline = None
-        self.recovering = False
+        self._recovering: Optional[_RecoveryAction] = None
         self._async_response = CriticalTask()
         self._crash_recovery_started = float('-inf')
         self._start_timeout = None
-        self._async_executor = AsyncExecutor(self.state_handler.cancellable, self.wakeup)
+        self._async_executor = AsyncExecutor(self.state_handler.cancellable, self.wakeup,
+                                             lambda: self.patroni.received_sigterm)
         self.watchdog = patroni.watchdog
 
         # Each member publishes various pieces of information to the DCS using touch_member. This lock protects
@@ -322,6 +343,19 @@ class Ha(object):
         """
         return self.is_quorum_commit_mode() and not self.cluster.sync.is_empty
 
+    def _sync_quorum_is_active(self) -> bool:
+        """Check whether the ``quorum`` from the ``/sync`` key must be respected in the leader race.
+
+        A non-zero ``quorum`` is written to the ``/sync`` key only in quorum commit mode. After ``synchronous_mode``
+        is switched from ``quorum`` to ``on`` the key keeps it until the primary processes the change, while
+        ``synchronous_standby_names`` still uses ``ANY`` semantics, therefore a single voter might not have all
+        transactions that were already acknowledged to clients.
+
+        :returns: ``True`` if quorum commit mode is active or if synchronous mode is active and the ``/sync`` key
+                  has a non-zero ``quorum``.
+        """
+        return self.quorum_commit_mode_is_active() or self.sync_mode_is_active() and self.cluster.sync.quorum > 0
+
     def _get_failover_action_name(self) -> str:
         """Return the currently requested manual failover action name or the default ``failover``.
 
@@ -355,6 +389,13 @@ class Ha(object):
         self._leader_timeline = cluster.leader.timeline if cluster.leader else None
 
     def acquire_lock(self) -> bool:
+        """Try to acquire the leader key and record the result before acting on a concurrent shutdown request.
+
+        :returns: ``True`` if the leader key was acquired, otherwise ``False``.
+        :raises DCSError: if the DCS cannot establish the result of the operation.
+        :raises SystemExit: if shutdown was requested.
+        """
+        self.patroni.check_shutdown()
         try:
             ret = self.dcs.acquire_leader_lock()
         except DCSError:
@@ -362,7 +403,14 @@ class Ha(object):
         except Exception:
             logger.exception('Unexpected exception raised from acquire_leader_lock, please report it as a BUG')
             ret = False
+        # SIGTERM may arrive during the DCS call. Record a successful acquisition before leaving the HA cycle.
         self.set_is_leader(ret)
+        self.patroni.check_shutdown()
+        # The watchdog is still armed if we were running as a primary while the leader key was missing. Don't call
+        # keepalive() otherwise, it would apply deferred config changes ignoring activation failures. A device left
+        # armed with an unsafe timeout would make enforce_primary_role() skip the activation and promote.
+        if ret and self.watchdog.is_running:
+            self.watchdog.keepalive()
         return ret
 
     def _failsafe_config(self) -> Optional[Dict[str, str]]:
@@ -382,8 +430,8 @@ class Ha(object):
             The ``/status`` key contains the last known LSN on the leader node and the last known state
             of permanent replication slots including permanent physical replication slot for the leader.
 
-            Last, but not least, this method calls a :meth:`Watchdog.keepalive` method after the leader key
-            was successfully updated.
+            Record the renewal result before checking for shutdown. Feed the watchdog only if renewal succeeds
+            and the HA loop continues.
 
         :param update_status: ``True`` if we also need to update the ``/status`` key in DCS, otherwise ``False``.
 
@@ -397,6 +445,7 @@ class Ha(object):
                 slots = self.cluster.maybe_filter_permanent_slots(self.state_handler, self.state_handler.slots())
             except Exception:
                 logger.exception('Exception when called state_handler.last_operation()')
+        self.patroni.check_shutdown()
         try:
             ret = self.dcs.update_leader(self.cluster, last_lsn, slots, self._failsafe_config())
         except DCSError:
@@ -405,9 +454,43 @@ class Ha(object):
             logger.exception('Unexpected exception raised from update_leader, please report it as a BUG')
             ret = False
         self.set_is_leader(ret)
+        self.patroni.check_shutdown()
         if ret:
             self.watchdog.keepalive()
         return ret
+
+    def _disable_watchdog_unless_primary(self) -> None:
+        """Disable the watchdog unless PostgreSQL is running as a primary or is being promoted.
+
+        .. note::
+            Only the leader key holder feeds the watchdog. Without the leader key the watchdog is needed only to
+            fence a primary, otherwise it would eventually reset a healthy replica.
+
+            The ``demoted`` role is treated as a primary, because :meth:`demote` sets it even if it failed to stop
+            PostgreSQL, while :meth:`Postgresql.is_primary` falls back to the cached role if it can't connect.
+        """
+        if self.watchdog.is_running and self._async_executor.scheduled_action != 'promote' \
+                and self.state_handler.role not in (PostgresqlRole.PRIMARY, PostgresqlRole.PROMOTED,
+                                                    PostgresqlRole.DEMOTED) \
+                and not self.state_handler.is_primary():
+            self.watchdog.disable()
+
+    def _cancel_promotion(self) -> bool:
+        """Cancel the promotion running in the background, unless it is too late.
+
+        :returns: ``True`` if the promotion was cancelled, ``False`` if none was scheduled or it is too late to cancel.
+        """
+        if self._async_executor.scheduled_action == 'promote':
+            with self._async_response:
+                cancel = self._async_response.cancel()
+            if cancel:
+                self.state_handler.cancellable.cancel()
+                # The cancelled task won't promote PostgreSQL, and nobody will feed the watchdog anymore.
+                # Keep it armed only if PostgreSQL is a primary anyway, e.g. it was promoted manually.
+                if not self.state_handler.is_primary():
+                    self.watchdog.disable()
+                return True
+        return False
 
     def has_lock(self, info: bool = True) -> bool:
         lock_owner = self.cluster.leader and self.cluster.leader.name
@@ -541,6 +624,12 @@ class Ha(object):
             self.state_handler.remove_data_directory()
 
     def bootstrap(self) -> str:
+        """Schedule cluster initialization or replica creation when a bootstrap source is available.
+
+        :returns: a message describing the scheduled action or why this member must wait.
+        :raises SystemExit: if shutdown was requested before bootstrap.
+        """
+        self.patroni.check_shutdown()
         # no initialize key and node is allowed to be primary and has 'bootstrap' section in a configuration file
         if self.cluster.is_unlocked() and self.cluster.initialize is None\
                 and not self.patroni.nofailover and 'bootstrap' in self.patroni.config:
@@ -656,6 +745,7 @@ class Ha(object):
             timeout = None
 
         data = self.state_handler.controldata()
+        self.patroni.check_shutdown()
         logger.info('pg_controldata:\n%s\n', '\n'.join('  {0}: {1}'.format(k, v) for k, v in data.items()))
 
         # timeout > 0 indicates that we still have the leader lock, and it was just updated
@@ -669,7 +759,7 @@ class Ha(object):
             msg = 'starting primary after failure'
             if self._async_executor.try_run_async(msg, self.state_handler.start,
                                                   args=(timeout, self._async_executor.critical_task)) is None:
-                self.recovering = True
+                self._recovering = _RecoveryAction.CHECK_START
                 return msg
 
         # Postgres is not running, and we will restart in standby mode. Watchdog is not needed until we promote.
@@ -712,9 +802,9 @@ class Ha(object):
             if self.is_synchronous_mode():
                 self.state_handler.sync_handler.set_synchronous_standby_names(CaseInsensitiveSet())
 
-        if self._async_executor.try_run_async('restarting after failure', self.state_handler.follow,
+        if self._async_executor.try_run_async(self._START_AS_REPLICA, self.state_handler.follow,
                                               args=(node_to_follow, role, timeout)) is None:
-            self.recovering = True
+            self._recovering = self._recovering or _RecoveryAction.CHECK_START
         return msg
 
     def _get_node_to_follow(self, cluster: Cluster) -> Union[Leader, Member, None]:
@@ -800,7 +890,7 @@ class Ha(object):
             change_required, restart_required = self.state_handler.config.check_recovery_conf(node_to_follow)
             if change_required:
                 if restart_required:
-                    self._async_executor.try_run_async('changing primary_conninfo and restarting',
+                    self._async_executor.try_run_async('changing replication-related parameters and restarting',
                                                        self.state_handler.follow, args=(node_to_follow, role))
                 else:
                     self.state_handler.follow(node_to_follow, role, do_reload=True)
@@ -943,7 +1033,9 @@ class Ha(object):
 
         while True:
             transition = 'break'  # we need define transition value if `QuorumStateResolver` produced no changes
+            ssn_updated = False  # synchronous_standby_names was set in this iteration
             sync_state = self.state_handler.sync_handler.current_state(self.cluster)
+            quorum_catchup_pending = self.state_handler.sync_handler.quorum_catchup_pending
 
             if leader == self.state_handler.name and \
                     self._handle_synchronous_strict_mode(sync, sync_state):
@@ -957,7 +1049,8 @@ class Ha(object):
                                                                       numsync_confirmed=len(sync_state.sync_confirmed),
                                                                       active=sync_state.active,
                                                                       sync_wanted=global_config.synchronous_node_count,
-                                                                      leader_wanted=self.state_handler.name):
+                                                                      leader_wanted=self.state_handler.name,
+                                                                      quorum_catchup_pending=quorum_catchup_pending):
                 if _check_timeout():
                     return
 
@@ -968,8 +1061,9 @@ class Ha(object):
                         return logger.info('Synchronous replication key updated by someone else.')
                 elif transition == 'sync':
                     self.state_handler.sync_handler.set_synchronous_standby_names(nodes, num)
+                    ssn_updated = True
 
-            if transition == 'break' and sync_state.sync_type != 'quorum':
+            if transition in ('break', 'restart') and not ssn_updated and sync_state.sync_type != 'quorum':
                 # FIRST -> ANY
                 self.state_handler.sync_handler.set_synchronous_standby_names(sync_state.sync, sync_state.numsync)
 
@@ -978,7 +1072,7 @@ class Ha(object):
                 if transition == 'break':
                     self.state_handler.slots_handler.handle_manage_sync_slots_toggle(sync_state.active)
                 return
-            # synchronous_standby_names was transitioned from empty to non-empty and it may take
+            # synchronous_standby_names was transitioned from empty to non-empty or made stricter and it may take
             # some time for nodes to become synchronous. In this case we want to restart state machine
             # hoping that we can update /sync key earlier than in loop_wait seconds.
             time.sleep(1)
@@ -1210,6 +1304,9 @@ class Ha(object):
                     self.demote('immediate')
                     return 'Demoting self because watchdog could not be activated'
                 else:
+                    # A failed activation might leave the device armed with a too long timeout. Then the next leader
+                    # race would skip the activation because the watchdog is running, and promote.
+                    self.watchdog.disable()
                     self.release_leader_key_voluntarily()
                     return 'Not promoting self because watchdog could not be activated'
 
@@ -1218,6 +1315,10 @@ class Ha(object):
                     logger.warning("Releasing the leader key voluntarily because the pre-promote script failed")
                     self._released_leader_key_timestamp = time.monotonic()
                     self.release_leader_key_voluntarily()
+                    if not self.state_handler.is_primary():
+                        # the leader key is gone and nobody will feed the watchdog anymore,
+                        # disarm it to avoid a reset while the node is in the backoff as a replica
+                        self.watchdog.disable()
                     # discard the result of the failed pre-promote script to be able to re-try promote
                     self._async_response.reset()
                     return 'Promotion cancelled because the pre-promote script failed'
@@ -1401,7 +1502,14 @@ class Ha(object):
             logger.info('My wal position exceeds maximum replication lag')
             return False  # Too far behind last reported wal position on primary
 
-        if not self.is_standby_cluster() and self.check_timeline():
+        check_timeline = not self.is_standby_cluster() and self.check_timeline()
+        switchpoints: Dict[int, int] = {}
+        if check_timeline and self.cluster.history and self.cluster.history.lines:
+            try:
+                switchpoints = {int(line[0]): int(line[1]) for line in self.cluster.history.lines}
+            except Exception:
+                pass
+        if check_timeline:
             if my_timeline is None:
                 logger.info('Can not figure out my timeline')
                 return False
@@ -1409,7 +1517,8 @@ class Ha(object):
                 logger.info('My timeline %s is behind last known cluster timeline %s', my_timeline, cluster_timeline)
                 return False
 
-        if self.quorum_commit_mode_is_active():
+        quorum_active = self._sync_quorum_is_active()
+        if quorum_active:
             quorum = self.cluster.sync.quorum
             voting_set = CaseInsensitiveSet(self.cluster.sync.members)
         else:
@@ -1443,7 +1552,23 @@ class Ha(object):
                 if st.in_recovery is False:
                     logger.warning('Primary (%s) is still alive', st.member.name)
                     return False
+                timeline_ok = not check_timeline or bool(st.timeline) and st.timeline >= cluster_timeline
+                # A member on an older timeline that replayed WAL beyond the point where its timeline ended has
+                # diverged from the cluster history. Otherwise it might still be catching up and we wait for it.
+                # If the switchpoint is unknown we compare with our position, which is beyond it, because we
+                # passed the timeline check.
+                diverged = not timeline_ok and (not st.timeline
+                                                or st.replay_lsn > switchpoints.get(st.timeline, my_wal_position))
                 if my_wal_position < st.wal_position:
+                    if diverged:
+                        logger.info('Ignoring %s being ahead of us: its timeline %s is behind '
+                                    'last known cluster timeline %s', st.member.name, st.timeline, cluster_timeline)
+                        # it can't have acknowledged anything past the switchpoint, so its quorum vote is valid
+                        if st.timeline in switchpoints and st.member.name in voting_set:
+                            logger.info('Got quorum vote from %s', st.member.name)
+                            quorum_votes += 1
+
+                        continue
                     nodes_ahead += 1
                     logger.info('Wal position of %s is ahead of my wal position', st.member.name)
                     # In synchronous mode the former leader might be still accessible and even be ahead of us.
@@ -1456,7 +1581,7 @@ class Ha(object):
                     if quorum_vote:
                         logger.info('Got quorum vote from %s', st.member.name)
                         quorum_votes += 1
-                    if my_wal_position == st.wal_position:
+                    if my_wal_position == st.wal_position and not diverged:
                         eligible_members.append(st)
 
         action = self._get_failover_action_name()
@@ -1498,7 +1623,7 @@ class Ha(object):
                             leader_name, st.failover_priority, self.patroni.failover_priority)
                 low_priority = False
 
-            if low_priority and (not self.quorum_commit_mode_is_active() or st.member.name in voting_set):
+            if low_priority and (not quorum_active or st.member.name in voting_set):
                 # There's a higher priority non-lagging replica
                 logger.info(
                     '%s has equally tolerable WAL position and priority %s, while this node has priority %s',
@@ -1508,7 +1633,7 @@ class Ha(object):
         # When not in quorum commit we just want to return `True`.
         # In quorum commit the former leader is special and counted healthy even when there are no other nodes.
         # Otherwise check that the number of votes exceeds the quorum field from the /sync key.
-        return not self.quorum_commit_mode_is_active() or quorum_votes >= quorum\
+        return not quorum_active or quorum_votes >= quorum\
             or nodes_ahead == 0 and self.cluster.sync.leader == self.state_handler.name
 
     def is_failover_possible(self, *, cluster_lsn: int = 0,
@@ -1664,7 +1789,13 @@ class Ha(object):
             return True
 
         if self.is_paused():
-            return False
+            # In a standby cluster the former standby leader is allowed to (re)acquire the leader lock in pause
+            # (for example, after the leader key expired or DCS was wiped). We identify it by checking that Postgres
+            # is already configured to replicate from the remote member, i.e. becoming a standby leader is a no-op.
+            # Nodes with the nostream tag are excluded, because their recovery parameters might be identical.
+            return self.is_standby_cluster() and not self.patroni.nostream \
+                and (not self.cluster.initialize or self.state_handler.sysid == self.cluster.initialize) \
+                and self.state_handler.config.recovery_params_match(self.get_remote_member())
 
         if self.patroni.nofailover:  # nofailover tag makes node always unhealthy
             return False
@@ -1707,6 +1838,12 @@ class Ha(object):
         return self._is_healthiest_node(members.values(), leader=self.old_cluster.leader)
 
     def _delete_leader(self, last_lsn: Optional[int] = None) -> None:
+        """Clear local leadership and delete the leader key in the DCS.
+
+        :param last_lsn: optional WAL position to publish when releasing the leader key.
+        :raises SystemExit: if shutdown was requested before the release.
+        """
+        self.patroni.check_shutdown()
         self.set_is_leader(False)
         self.dcs.delete_leader(self.cluster.leader, last_lsn)
         self.dcs.reset_cluster()
@@ -1719,7 +1856,9 @@ class Ha(object):
     def demote(self, mode: str) -> Optional[bool]:
         """Demote PostgreSQL running as primary.
 
-        :param mode: One of offline, graceful, immediate or immediate-nolock.
+        Once daemon shutdown is requested, leave any outstanding leader-key release to :meth:`shutdown`.
+
+        :param mode: One of ``offline``, ``graceful``, ``immediate``, ``immediate-nolock``, or ``demote-cluster``.
                      ``offline`` is used when connection to DCS is not available.
                      ``graceful`` is used when failing over to another node due to user request. May only be called
                      running async.
@@ -1728,6 +1867,10 @@ class Ha(object):
                      ``immediate-nolock`` is used when find out that we have lost the lock to be primary. Need to bring
                      down PostgreSQL as quickly as possible without regard for data durability. May only be called
                      synchronously.
+                     ``demote-cluster`` is used when converting this cluster to a standby cluster.
+
+        :returns: the result of following the new upstream, ``None`` if an asynchronous follow was requested,
+                  or ``False`` if shutdown, other work, or a required rewind prevents starting the standby now.
         """
         mode_control = {
             'offline':          dict(stop='fast',      checkpoint=False, release=False, offline=True,  async_req=False),  # noqa: E241,E501
@@ -1739,6 +1882,13 @@ class Ha(object):
         }[mode]
 
         logger.info('Demoting self (%s)', mode)
+
+        if mode in ('offline', 'immediate-nolock') and self._async_executor.scheduled_action in self._RESTART_ACTIONS:
+            # The worker may be between stopping the old primary and publishing the new postmaster. Cancel its
+            # start under the same lock it uses to publish the result, or stop that process even without a PID file.
+            with self._async_executor.critical_task as task:
+                if not task.cancel() and isinstance(task.result, PostmasterProcess):
+                    self.state_handler.terminate_starting_postmaster(postmaster=task.result)
 
         self._rewind.trigger_check_diverged_lsn()
 
@@ -1755,6 +1905,13 @@ class Ha(object):
             mode_control['release'] = False
 
         def on_shutdown(checkpoint_location: int, prev_location: int) -> None:
+            """Release the leader key if a failover candidate received the shutdown checkpoint.
+
+            :param checkpoint_location: shutdown checkpoint LSN used to check failover eligibility.
+            :param prev_location: preceding WAL switch LSN, or the checkpoint LSN if no switch was identified.
+            """
+            if self.patroni.received_sigterm:
+                return
             # Postmaster is still running, but pg_control already reports clean "shut down".
             # It could happen if Postgres is still archiving the backlog of WAL files.
             # If we know that there are replicas that received the shutdown checkpoint
@@ -1766,6 +1923,8 @@ class Ha(object):
                 # not the prev one
                 last_lsn = checkpoint_location if mode == 'demote-cluster' else prev_location
                 with self._async_executor:
+                    if self.patroni.received_sigterm:
+                        return
                     self.release_leader_key_voluntarily(last_lsn)
                     status['released'] = True
 
@@ -1791,12 +1950,14 @@ class Ha(object):
             with self._async_executor:
                 self.dcs.update_leader(self.cluster, checkpoint_lsn, None, self._failsafe_config())
             mode_control['release'] = False
-        else:
+        elif not mode_control['release']:
             self.set_is_leader(False)
 
         if mode_control['release']:
             if not status['released']:
                 with self._async_executor:
+                    if self.patroni.received_sigterm:
+                        return False
                     self.release_leader_key_voluntarily(prev_lsn)
             time.sleep(2)  # Give a time to somebody to take the leader lock
 
@@ -1805,6 +1966,10 @@ class Ha(object):
                 self._rewind.archive_shutdown_checkpoint_wal(cast(str, archive_cmd))
             else:
                 logger.info('Not archiving latest checkpoint WAL file. Archiving is not configured.')
+
+        if self.patroni.received_sigterm:
+            # A normal demotion now follows another member and can restart PostgreSQL. A daemon exiting must not.
+            return False
 
         if mode_control['offline']:
             node_to_follow, leader = None, None
@@ -1819,12 +1984,13 @@ class Ha(object):
             self.state_handler.sync_handler.set_synchronous_standby_names(CaseInsensitiveSet())
 
         role = PostgresqlRole.STANDBY_LEADER if is_standby_leader else PostgresqlRole.REPLICA
-        # FIXME: with mode offline called from DCS exception handler and handle_long_action_in_progress
-        # there could be an async action already running, calling follow from here will lead
-        # to racy state handler state updates.
         if mode_control['async_req']:
             self._async_executor.try_run_async('starting after demotion', self.state_handler.follow,
                                                (node_to_follow, role,))
+        elif mode_control['offline'] and self._async_executor.busy:
+            # Stop the primary now, but don't start a replica alongside the worker, even if DCS stays offline.
+            self._recovering = _RecoveryAction.FOLLOW_OFFLINE
+            return False
         else:
             if self._rewind.rewind_or_reinitialize_needed_and_possible(leader):
                 return False  # do not start postgres, but run pg_rewind on the next iteration
@@ -1907,11 +2073,14 @@ class Ha(object):
 
     def process_unhealthy_cluster(self) -> str:
         """Cluster has no leader key"""
-        # First, we want to handle primary_race_backoff. Do it only for non-standby cluster,
-        # not in maintenance mode and when there is no manual failover/switchover to a candidate in progress.
+        # First, we want to handle primary_race_backoff. Do it only on replicas of a non-standby cluster, not in
+        # maintenance mode and when there is no manual failover/switchover to a candidate in progress. The primary
+        # takes the leader key back right away: replicas postpone the race for it, and its watchdog is fed only
+        # while it holds the leader key.
         if not self.is_paused() and not self.is_standby_cluster() and \
                 not (self.cluster.failover and self.cluster.failover.candidate) and \
-                global_config.primary_race_backoff > 0 and self._prev_wal_lsn is not None:
+                global_config.primary_race_backoff > 0 and self._prev_wal_lsn is not None and \
+                not self.state_handler.is_primary():
             if self._primary_race_backoff_timestamp == float('-inf'):
                 self._primary_race_backoff_timestamp = time.monotonic()
             time_left = self._primary_race_backoff_timestamp + global_config.primary_race_backoff - time.monotonic()
@@ -2007,6 +2176,7 @@ class Ha(object):
                     self.demote('immediate-nolock')
                     return 'demoted self because failed to update leader lock in DCS'
                 else:
+                    self._disable_watchdog_unless_primary()
                     return 'not promoting because failed to update leader lock in DCS'
         else:
             logger.debug('does not have lock')
@@ -2065,18 +2235,24 @@ class Ha(object):
         return False
 
     def schedule_future_restart(self, restart_data: Dict[str, Any]) -> bool:
+        if self.patroni.received_sigterm:
+            return False
         with self._async_executor:
+            if self.patroni.received_sigterm:
+                return False
             restart_data['postmaster_start_time'] = self.state_handler.postmaster_start_time()
-            if not self.patroni.scheduled_restart:
+            if not self.patroni.scheduled_restart and not self.patroni.received_sigterm:
                 self.patroni.scheduled_restart = restart_data
                 self.touch_member()
                 return True
         return False
 
     def delete_future_restart(self) -> bool:
+        if self.patroni.received_sigterm:
+            return False
         ret = False
         with self._async_executor:
-            if self.patroni.scheduled_restart:
+            if self.patroni.scheduled_restart and not self.patroni.received_sigterm:
                 self.patroni.scheduled_restart = {}
                 self.touch_member()
                 ret = True
@@ -2092,25 +2268,28 @@ class Ha(object):
         """ conditional and unconditional restart """
         assert isinstance(restart_data, dict)
 
+        if self.patroni.received_sigterm:
+            return (False, 'shutdown already in progress')
+
         if (not self.restart_matches(restart_data.get('role'),
                                      restart_data.get('postgres_version'),
                                      ('restart_pending' in restart_data))):
             return (False, "restart conditions are not satisfied")
 
         with self._async_executor:
-            prev = self._async_executor.schedule('restart')
-            if prev is not None:
-                return (False, prev + ' already in progress')
+            if self._recovering is _RecoveryAction.FOLLOW_OFFLINE:
+                return (False, 'offline demotion in progress')
+            action = self._async_executor.schedule('restart')
+            if isinstance(action, str):
+                return (False, action + ' already in progress')
 
             # Make the main loop to think that we were recovering dead postgres. If we fail
             # to start postgres after a specified timeout (see below), we need to remove
             # leader key (if it belong to us) rather than trying to start postgres once again.
-            self.recovering = True
+            self._recovering = _RecoveryAction.CHECK_START
 
-        # Now that restart is scheduled we can set timeout for startup, it will get reset
-        # once async executor runs and main loop notices PostgreSQL as up.
-        timeout = restart_data.get('timeout', global_config.primary_start_timeout)
-        self.set_start_timeout(timeout)
+            timeout = restart_data.get('timeout', global_config.primary_start_timeout)
+            self.set_start_timeout(timeout)
 
         def before_shutdown() -> None:
             self.notify_mpp_coordinator('before_demote')
@@ -2126,10 +2305,10 @@ class Ha(object):
             do_restart = functools.partial(self.while_not_sync_standby, do_restart)
 
         if run_async:
-            self._async_executor.run_async(do_restart)
+            self._async_executor.run_async(action, do_restart)
             return (True, 'restart initiated')
         else:
-            res = self._async_executor.run(do_restart)
+            res = self._async_executor.run(action, do_restart)
             if res:
                 return (True, 'restarted successfully')
             elif res is None:
@@ -2152,7 +2331,11 @@ class Ha(object):
             return self.clone(clone_member, "from {0} '{1}'".format(member_role, clone_member.name), from_leader)
 
     def reinitialize(self, force: bool = False, from_leader: bool = False) -> Optional[str]:
+        if self.patroni.received_sigterm:
+            return 'shutdown already in progress'
         with self._async_executor:
+            if self.patroni.received_sigterm:
+                return 'shutdown already in progress'
             self.load_cluster_from_dcs()
 
             if self.cluster.is_unlocked():
@@ -2161,17 +2344,20 @@ class Ha(object):
             if self.has_lock(False):
                 return 'I am the leader, can not reinitialize'
 
-            cluster = self.cluster
+            previous = self._async_executor.current_action
+            if previous is not None and previous.name == 'promote':
+                return 'promote already in progress'
 
-        if force:
-            self._async_executor.cancel()
+            if not force or previous is None:
+                action = self._async_executor.schedule('reinitialize')
+                if isinstance(action, str):
+                    return '{0} already in progress'.format(action)
+                self._async_executor.run_async(action, self._do_reinitialize, args=(self.cluster, from_leader))
+                return None
 
-        with self._async_executor:
-            action = self._async_executor.schedule('reinitialize')
-            if action is not None:
-                return '{0} already in progress'.format(action)
-
-        self._async_executor.run_async(self._do_reinitialize, args=(cluster, from_leader))
+        # An election or another job may have won the race while we waited. Recheck without cancelling again.
+        self._async_executor.cancel(previous)
+        return self.reinitialize(from_leader=from_leader)
 
     def handle_long_action_in_progress(self) -> str:
         """Figure out what to do with the task AsyncExecutor is performing."""
@@ -2187,23 +2373,16 @@ class Ha(object):
             return 'updated leader lock during {0}'.format(self._async_executor.scheduled_action)
         elif not self.state_handler.bootstrapping and not self.is_paused():
             # Don't have lock, make sure we are not promoting or starting up a primary in the background
-            if self._async_executor.scheduled_action == 'promote':
-                with self._async_response:
-                    cancel = self._async_response.cancel()
-                if cancel:
-                    self.state_handler.cancellable.cancel()
-                    return 'lost leader before promote'
+            if self._cancel_promotion():
+                return 'lost leader before promote'
 
             if self.state_handler.role == PostgresqlRole.PRIMARY:
                 logger.info('Demoting primary during %s', self._async_executor.scheduled_action)
-                if self._async_executor.scheduled_action in ('restart', 'starting primary after failure'):
-                    # Restart needs a special interlocking cancel because postmaster may be just started in a
-                    # background thread and has not even written a pid file yet.
-                    with self._async_executor.critical_task as task:
-                        if not task.cancel() and isinstance(task.result, PostmasterProcess):
-                            self.state_handler.terminate_starting_postmaster(postmaster=task.result)
                 self.demote('immediate-nolock')
                 return 'lost leader lock during {0}'.format(self._async_executor.scheduled_action)
+            # The task might have been started before we noticed that the leader key was lost, e.g. a forced
+            # reinitialize cancelled the promotion, and _run_cycle() doesn't disable the watchdog while it runs
+            self._disable_watchdog_unless_primary()
         if self.cluster.is_unlocked():
             logger.info('not healthy enough for leader race')
 
@@ -2252,7 +2431,8 @@ class Ha(object):
             return ret or 'running post_bootstrap'
 
         self.state_handler.bootstrapping = False
-        if not self.watchdog.activate():
+        # A standby leader isn't a primary, enforce_follow_remote_member() doesn't activate the watchdog either
+        if not self.is_standby_cluster() and not self.watchdog.activate():
             logger.error('Cancelling bootstrap because watchdog activation failed')
             self.cancel_initialization()
 
@@ -2315,14 +2495,22 @@ class Ha(object):
         self._start_timeout = value
 
     def _run_cycle(self) -> str:
+        """Run one HA iteration using the cluster state from the DCS and the state of local PostgreSQL.
+
+        :returns: a status message describing the action taken, work in progress, or why no action was taken.
+        :raises SystemExit: if shutdown was requested at a safe point in the cycle.
+        """
         self._prev_wal_lsn = self._last_wal_lsn
         dcs_failed = False
+        busy = self._async_executor.busy
         try:
             try:
                 self.load_cluster_from_dcs()
                 global_config.update(self.cluster)
+                self.patroni.check_shutdown()
                 self.state_handler.reset_cluster_info_state(self.cluster, self.patroni)
             except Exception as exc1:
+                self.patroni.check_shutdown()
                 self.state_handler.reset_cluster_info_state(None)
                 if self.is_failsafe_mode():
                     # If DCS is not accessible we want to get the latest value of received/replayed LSN
@@ -2355,7 +2543,7 @@ class Ha(object):
                 self.dcs.set_config_value(json.dumps(self.patroni.config.dynamic_configuration, separators=(',', ':')))
                 self.cluster = self.dcs.get_cluster()
 
-            if self._async_executor.busy:
+            if busy:
                 return self.handle_long_action_in_progress()
 
             msg = self.handle_starting_instance()
@@ -2366,9 +2554,14 @@ class Ha(object):
             if self.state_handler.bootstrapping:
                 return self.post_bootstrap()
 
-            if self.recovering:
-                self.recovering = False
+            if self._recovering is _RecoveryAction.FOLLOW_OFFLINE and self.state_handler.is_running():
+                self._recovering = _RecoveryAction.CHECK_START
+            check_start = self._recovering is _RecoveryAction.CHECK_START
+            if check_start:
+                self._recovering = None
 
+            # A cancelled primary restart must still release its leader key if it survived the DCS outage.
+            if check_start or self._recovering is _RecoveryAction.FOLLOW_OFFLINE and self.has_lock(False):
                 if not self._rewind.is_needed:
                     # Check if we tried to recover from postgres crash and failed
                     msg = self.post_recover()
@@ -2461,6 +2654,10 @@ class Ha(object):
                 # try to start dead postgres
                 return self.recover()
 
+            # The watchdog might be still armed after losing the leader key before PostgreSQL was promoted
+            if not self.has_lock(False):
+                self._disable_watchdog_unless_primary()
+
             if self.cluster.is_unlocked():
                 ret = self.process_unhealthy_cluster()
             else:
@@ -2490,30 +2687,59 @@ class Ha(object):
             return ret
         except DCSError:
             dcs_failed = True
+            self.patroni.check_shutdown()
             logger.error('Error communicating with DCS')
             return self._handle_dcs_error()
         except (psycopg.Error, PostgresConnectionException):
             return 'Error communicating with PostgreSQL. Will try again later'
         finally:
-            if not dcs_failed:
+            # A safe-point exit still runs this block. Skip the routine heartbeat during shutdown; the normal
+            # shutdown path can publish the final member state after it has verified the stop.
+            if not dcs_failed and not self.patroni.received_sigterm:
+                if not busy and self._recovering is _RecoveryAction.FOLLOW_OFFLINE:
+                    # Releasing the old key or queuing follow does not configure a replica. Drop the offline fallback
+                    # only if DCS chose different work (e.g. rewind) instead.
+                    if self._async_executor.scheduled_action not in (None, self._START_AS_REPLICA):
+                        self._recovering = None
                 if self.is_leader():
                     self._failsafe.set_is_active(float('-inf'))
                 self.touch_member()
 
     def _handle_dcs_error(self) -> str:
-        if not self.is_paused() and self.state_handler.is_running():
-            if self.state_handler.is_primary():
-                if self.is_failsafe_mode() and self.check_failsafe_topology():
-                    self.set_is_leader(True)
-                    self._failsafe.set_is_active(time.monotonic())
-                    self.watchdog.keepalive()
-                    self._sync_replication_slots(True)
-                    return 'continue to run as a leader because failsafe mode is enabled and all members are accessible'
+        """Decide whether this member can keep its role while the DCS is unreachable.
+
+        :returns: a status message describing the failsafe decision, recovery action, or loss of DCS access.
+        """
+        if not self.is_paused():
+            running = self.state_handler.is_running()
+            if self._recovering is _RecoveryAction.FOLLOW_OFFLINE and not self._async_executor.busy:
+                if not running and not self.state_handler.follow(None, PostgresqlRole.REPLICA) \
+                        and not self.state_handler.config.recovery_conf_exists():
+                    return 'failed to configure a secondary after offline demotion'
+                self._recovering = _RecoveryAction.CHECK_START
+                if not running:
+                    return 'starting as a secondary after offline demotion'
+            primary = running and self.state_handler.is_primary()
+            if primary and self.is_failsafe_mode() and self.check_failsafe_topology():
+                self.set_is_leader(True)
+                self.patroni.check_shutdown()
+                self._failsafe.set_is_active(time.monotonic())
+                self.watchdog.keepalive()
+                self._sync_replication_slots(True)
+                return 'continue to run as a leader because failsafe mode is enabled and all members are accessible'
+            # A restart can still launch a primary after the old postmaster has stopped.
+            if primary or self.state_handler.role == PostgresqlRole.PRIMARY \
+                    and self._async_executor.scheduled_action in self._RESTART_ACTIONS:
                 self._failsafe.set_is_active(float('-inf'))
                 logger.info('demoting self because DCS is not accessible and I was a leader')
                 self.demote('offline')
                 return 'demoted self because DCS is not accessible and I was a leader'
-            else:
+            if running:
+                # We can't renew the leader key, and without failsafe mode we would demote right after the promotion.
+                # Cancel it while still possible, otherwise the armed watchdog resets the node if it takes too long.
+                if not self.is_failsafe_mode() and self._cancel_promotion():
+                    return 'cancelled promotion because DCS is not accessible'
+                self._disable_watchdog_unless_primary()
                 self._sync_replication_slots(True)
         return 'DCS is not accessible'
 
@@ -2552,11 +2778,35 @@ class Ha(object):
                 logger.exception('Unexpected exception')
                 return 'Unexpected exception raised, please report it as a BUG'
 
+    def shutdown_fence(self) -> None:
+        """Finish emergency shutdown without HA locks or DCS writes.
+
+        Try to release the watchdog once after PostgreSQL stops, even if it may remain armed.
+        A paused node keeps PostgreSQL running; an aborted join leaves both alone.
+        """
+        if self._join_aborted:
+            return
+        if not self.is_paused():
+            self.state_handler.shutdown_fence(self.primary_stop_timeout())
+        with suppress(Exception):
+            self.watchdog.try_disable()
+
     def shutdown(self) -> None:
+        """Cancel background work and stop PostgreSQL if HA claims the normal shutdown.
+
+        Leave the leader key alone if the guard claimed the stop. Paused members keep PostgreSQL running;
+        an aborted join does not stop PostgreSQL or release the watchdog.
+        """
+        guard = self.patroni.shutdown_guard
+        # A running job may still be starting or promoting PostgreSQL. cancel() waits for it, so leave the
+        # guard armed here just as we do while waiting for REST shutdown.
         self._async_executor.cancel()
+        if guard.owns_stop():
+            return
         if self.is_paused():
             logger.info('Leader key is not deleted and Postgresql is not stopped due paused state')
-            self.watchdog.disable()
+            if guard.claim_normal():
+                self.watchdog.disable()
         elif not self._join_aborted:
             # FIXME: If stop doesn't reach safepoint quickly enough keepalive is triggered. If shutdown checkpoint
             # takes longer than ttl, then leader key is lost and replication might not have sent out all WAL.
@@ -2584,10 +2834,25 @@ class Ha(object):
 
             on_shutdown = _on_shutdown if self.is_leader() else None
             before_shutdown = _before_shutdown if self.is_leader() else None
-            self.while_not_sync_standby(lambda: self.state_handler.stop(checkpoint=False, on_safepoint=disable_wd,
-                                                                        on_shutdown=on_shutdown,
-                                                                        before_shutdown=before_shutdown,
-                                                                        stop_timeout=self.primary_stop_timeout()))
+            if not self.is_leader() and self.is_synchronous_mode() and not self.patroni.nosync:
+                # Allow the primary to replace this synchronous standby before stopping it. That may take two
+                # HA cycles and DCS retries before we enter stop().
+                guard.extend_grace(2 * self.dcs.loop_wait + 2 * self.patroni.config['retry_timeout'] + 2)
+
+            def stop() -> bool:
+                """Attempt the normal stop after the synchronous standby check.
+
+                :returns: ``True`` if HA claimed and attempted the stop, not necessarily if PostgreSQL exited;
+                          ``False`` if the guard owns the stop.
+                """
+                if not guard.claim_normal():
+                    return False
+                self.state_handler.stop(checkpoint=False, on_safepoint=disable_wd, on_shutdown=on_shutdown,
+                                        before_shutdown=before_shutdown, stop_timeout=self.primary_stop_timeout())
+                return True
+
+            if not self.while_not_sync_standby(stop):
+                return
             if not self.state_handler.is_running():
                 if self.is_leader() and not status['deleted']:
                     _, prev_location = self.state_handler.latest_checkpoint_locations()
@@ -2599,6 +2864,8 @@ class Ha(object):
                 # system due to a bad config.
                 logger.error("PostgreSQL shutdown failed, leader key not removed.%s",
                              (" Leaving watchdog running." if self.watchdog.is_running else ""))
+        else:
+            guard.claim_normal()
 
     def watch(self, timeout: float) -> bool:
         # watch on leader key changes if the postgres is running and leader is known and current node is not lock owner
@@ -2616,10 +2883,8 @@ class Ha(object):
         return self.dcs.watch(leader_version, timeout)
 
     def wakeup(self) -> None:
-        """Trigger the next run of HA loop if there is no "active" leader watch request in progress.
-
-        This usually happens on the leader or if the node is running async action"""
-        self.dcs.event.set()
+        """Trigger the next run of HA loop, see :func:`~patroni.dcs.AbstractDCS.wakeup`."""
+        self.dcs.wakeup()
 
     def get_remote_member(self, member: Union[Leader, Member, None] = None) -> RemoteMember:
         """Get remote member node to stream from.
