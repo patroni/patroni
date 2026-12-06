@@ -470,7 +470,9 @@ END;$$""")
         sync_node_maxlag = global_config.maximum_lag_on_syncnode
 
         # Prefer members without nofailover tag. We are relying on the fact that sorts are guaranteed to be stable.
-        sorted_replicas = sorted(replica_list, key=lambda x: x.nofailover)
+        # Lagging replicas are skipped before the site-based ordering, otherwise balanced could skip a healthy site.
+        sorted_replicas = [node for node in sorted(replica_list, key=lambda x: x.nofailover)
+                           if sync_node_maxlag <= 0 or replica_list.max_lsn - node.lsn <= sync_node_maxlag]
         current_site_replicas: List[_Replica] = [r for r in sorted_replicas if r.site == self._postgresql.site]
         remote_replicas: List[_Replica] = [r for r in sorted_replicas if r.site and r.site != self._postgresql.site]
         additional_replicas: List[_Replica] = []
@@ -490,10 +492,6 @@ END;$$""")
             if cross_site_mode == SyncCrossSiteMode.PREFER_LOCAL:
                 additional_replicas = remote_replicas
 
-        selection_order = [node for node in selection_order
-                           if sync_node_maxlag <= 0 or replica_list.max_lsn - node.lsn <= sync_node_maxlag]
-        additional_replicas = [node for node in additional_replicas
-                               if sync_node_maxlag <= 0 or replica_list.max_lsn - node.lsn <= sync_node_maxlag]
         # Replicas from the other sites only make up for missing promotable replicas.
         additional_count = max(0, sync_node_count - sum(not node.nofailover for node in selection_order))
         # Promotable replicas first, the site-based order is kept otherwise.

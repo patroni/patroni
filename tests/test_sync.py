@@ -659,3 +659,25 @@ class TestSync(BaseTestPostgresql):
         with patch.object(Postgresql, "_cluster_info_state_get",
                           side_effect=['', 'remote_apply', pg_stat_replication]):
             self.assertEqual(self.s.current_state(cluster).active, CaseInsensitiveSet([b_dc3.name]))
+
+        # balanced replaces a lagging synchronous standby with a healthy replica of the same site
+        b1 = Member(0, 'b1', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc2'})
+        b2 = Member(0, 'b2', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc2'})
+        c1 = Member(0, 'c1', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc3'})
+        c2 = Member(0, 'c2', 28, {'state': PostgresqlState.RUNNING, 'site': 'dc3'})
+        config = ClusterConfig(1, {'synchronous_mode': True, 'synchronous_cross_site': 'balanced',
+                                   'synchronous_node_count': 2}, 1)
+        cluster = Cluster(True, config, Leader(-1, 28, leader), Status.empty(), [leader, b1, b2, c1, c2], None,
+                          SyncState(0, leader.name, None, 0), None, None, None)
+        global_config.update(cluster)
+        # without the lag check the round-robin order would be b1, c1, b2, c2
+        pg_stat_replication = [
+            {'pid': 105, 'application_name': b1.name, 'sync_state': 'sync', 'flush_lsn': 10, 'replay_lsn': 10},
+            {'pid': 106, 'application_name': c1.name, 'sync_state': 'sync', 'flush_lsn': 1, 'replay_lsn': 1},
+            {'pid': 107, 'application_name': b2.name, 'sync_state': 'async', 'flush_lsn': 10, 'replay_lsn': 10},
+            {'pid': 108, 'application_name': c2.name, 'sync_state': 'async', 'flush_lsn': 10, 'replay_lsn': 10}]
+
+        with patch.object(Postgresql, "_cluster_info_state_get",
+                          side_effect=['', 'remote_apply', pg_stat_replication]), \
+                patch.object(global_config.__class__, 'maximum_lag_on_syncnode', PropertyMock(return_value=5)):
+            self.assertEqual(self.s.current_state(cluster).active, CaseInsensitiveSet([b1.name, c2.name]))

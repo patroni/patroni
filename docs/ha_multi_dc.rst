@@ -206,8 +206,8 @@ On every HA loop iteration, the primary selects the synchronous standbys in the 
 1. **Build the eligible set.** Patroni reads ``pg_stat_replication`` on the primary, joins each row with the corresponding member from DCS, and excludes cascading replicas, ``nosync`` members, and the primary itself.
 2. **Sort by sync_priority.** The eligible set is sorted in descending order by ``sync_priority`` (higher is preferred), then by ``sync_state`` (``sync`` before ``async``), then by the relevant LSN column (``write``, ``flush``, or ``replay``, depending on the ``synchronous_commit`` setting).
 3. **Stable sort by nofailover.** A second stable sort puts replicas without the ``nofailover`` tag *before* replicas with it, without disturbing the priority order from step 2.
-4. **Apply synchronous_cross_site.** The sorted list is partitioned by site and reordered according to the configured mode. The mode decides **which sites contribute replicas and in which order**; the order from steps 2–3 is preserved *within each site*. With ``prefer_local`` and ``prefer_remote``, the replicas of the other sites are kept as a reserve.
-5. **Apply maximum_lag_on_syncnode.** Replicas whose LSN lag exceeds the configured threshold are skipped.
+4. **Apply maximum_lag_on_syncnode.** Replicas whose LSN lag exceeds the configured threshold are skipped.
+5. **Apply synchronous_cross_site.** The remaining replicas are partitioned by site and reordered according to the configured mode. The mode decides **which sites contribute replicas and in which order**; the order from steps 2–3 is preserved *within each site*. With ``prefer_local`` and ``prefer_remote``, the replicas of the other sites are kept as a reserve.
 6. **Pick the synchronous standbys.** With ``prefer_local`` and ``prefer_remote``, if the preferred sites have fewer than ``synchronous_node_count`` replicas without the ``nofailover`` tag, the top replicas from the reserve are appended to make up the difference. The resulting list is stable-sorted again, so that replicas without the ``nofailover`` tag come first. With ``synchronous_mode: on``, Patroni picks the first ``synchronous_node_count`` replicas from this list. With ``synchronous_mode: quorum``, it picks all replicas without the ``nofailover`` tag from this list, and adds replicas with the tag only while fewer than ``synchronous_node_count`` replicas are picked.
 
 .. _site_awareness_limitations:
@@ -240,18 +240,38 @@ Automatic promotion is not possible because an independent DCS in DC2 cannot det
 Planned switch to another data center
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-To move the primary from DC1 to DC2, first convert the DC1 cluster into a standby cluster with :ref:`patronictl demote-cluster <patronictl_demote_cluster>`:
+To move the primary from DC1 to DC2 without losing transactions, DC2 must have received all WAL written in DC1 before it is promoted. :ref:`patronictl demote-cluster <patronictl_demote_cluster>` only waits until the DC1 cluster runs as a standby cluster. It doesn't check whether DC2 has caught up, which might not be the case if DC2 replicates through a cascading replica or with ``restore_command``, or wasn't connected when DC1 was demoted. Use the following steps:
 
-.. code:: bash
+1. Stop the applications writing to DC1, so that nothing commits after the recorded position, and record the last flushed WAL position of the DC1 primary:
 
-    $ patronictl -c postgres0.yml demote-cluster batman \
-        --host 192.0.2.20 --port 5432 --primary-slot-name batman
+   .. code:: bash
 
-Only after the DC1 cluster has been demoted, promote the DC2 cluster with :ref:`patronictl promote-cluster <patronictl_promote_cluster>`:
+       $ patronictl -c postgres0.yml query batman -U postgres -c "SELECT pg_current_wal_flush_lsn()"
+       pg_current_wal_flush_lsn
+       0/5000060
 
-.. code:: bash
+2. Convert the DC1 cluster into a standby cluster:
 
-    $ patronictl -c postgres1.yml promote-cluster batman
+   .. code:: bash
+
+       $ patronictl -c postgres0.yml demote-cluster batman \
+           --host 192.0.2.20 --port 5432 --primary-slot-name batman
+
+3. Wait until the standby leader of DC2 has replayed WAL up to the recorded position, that is, until this query returns ``True``:
+
+   .. code:: bash
+
+       $ patronictl -c postgres1.yml query batman -U postgres -c "SELECT pg_last_wal_replay_lsn() >= '0/5000060'"
+       ?column?
+       True
+
+4. Promote the DC2 cluster with :ref:`patronictl promote-cluster <patronictl_promote_cluster>`:
+
+   .. code:: bash
+
+       $ patronictl -c postgres1.yml promote-cluster batman
+
+If DC2 doesn't reach the recorded position, don't promote it. Fix the replication first, or make DC1 writable again with ``patronictl promote-cluster``.
 
 .. warning::
     Do not promote the target cluster before demoting the source cluster. Both clusters can otherwise be writable, creating a split-brain.
