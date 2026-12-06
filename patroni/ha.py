@@ -994,14 +994,17 @@ class Ha(object):
             elif current_cross_site_mode == SyncCrossSiteMode.REMOTE_ONLY:
                 invalid_voters = [voter for voter, site in voter_sites.items() if not site or site == current_site]
             if invalid_voters:
-                removed = self.dcs.write_sync_state(dcs_state.leader, CaseInsensitiveSet(), 0,
-                                                    version=dcs_state.version)
+                # Every voter has every commit only in priority mode, not with a quorum left over from quorum mode.
+                keep = CaseInsensitiveSet([voter for voter in voters if voter not in invalid_voters]) \
+                    if sync_type == 'priority' and not dcs_state.quorum else CaseInsensitiveSet()
+                removed = self.dcs.write_sync_state(dcs_state.leader, keep, 0, version=dcs_state.version)
                 logger.warning("Synchronous standbys %s don't satisfy synchronous_cross_site=%s, %s %s from /sync",
                                sorted(invalid_voters), current_cross_site_mode.value,
-                               'removed' if removed else 'failed to remove', sorted(voters))
+                               'removed' if removed else 'failed to remove', sorted(voters - keep))
                 # The placeholder blocks commits even if /sync wasn't updated, the next cycle retries.
-                self.state_handler.sync_handler.set_synchronous_standby_names(CaseInsensitiveSet(),
-                                                                              global_config.min_synchronous_nodes)
+                keep = keep if removed else CaseInsensitiveSet()
+                self.state_handler.sync_handler.set_synchronous_standby_names(
+                    keep, max(global_config.min_synchronous_nodes, len(keep)))
                 site_msg = 'that satisfy current synchronous_cross_site configuration '
             elif voters != replication_state.sync or \
                     numsync != replication_state.numsync or \

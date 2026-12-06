@@ -2274,6 +2274,41 @@ class TestHa(PostgresInit):
         self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
         mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
 
+        # in priority mode every voter has every commit, so only the one from another site is removed
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other,remote'))
+        self.ha.cluster.members.append(Member(0, 'remote', 28, {'site': 'dc2'}))
+        self.p.sync_handler.current_state = Mock(return_value=_SyncState('priority', 2,
+                                                                         CaseInsensitiveSet(['other', 'remote']),
+                                                                         CaseInsensitiveSet(),
+                                                                         CaseInsensitiveSet()))
+        self.ha.dcs.write_sync_state.reset_mock()
+        mock_set_sync.reset_mock()
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)), \
+             patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)):
+            self.ha.run_cycle()
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(['other']), 0, version=0)
+            mock_set_sync.assert_called_once_with(CaseInsensitiveSet(['other']), 1)
+
+            # but not with a quorum left over from quorum mode, a commit might exist only on the removed one
+            self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other,remote', 1))
+            self.ha.cluster.members.append(Member(0, 'remote', 28, {'site': 'dc2'}))
+            self.ha.dcs.write_sync_state.reset_mock()
+            mock_set_sync.reset_mock()
+            self.ha.run_cycle()
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
+            mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+
+            # and if /sync can't be updated, only the placeholder is safe
+            self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other,remote'))
+            self.ha.cluster.members.append(Member(0, 'remote', 28, {'site': 'dc2'}))
+            self.ha.dcs.write_sync_state = Mock(return_value=None)
+            mock_set_sync.reset_mock()
+            self.ha.run_cycle()
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(['other']), 0, version=0)
+            mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+        self.ha.dcs.write_sync_state = Mock(return_value=SyncState.empty())
+
         # Test the value configured by the user for synchronous_standby_names is used when synchronous mode is disabled
         self.ha.is_synchronous_mode = false
 
