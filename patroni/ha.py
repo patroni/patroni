@@ -1327,6 +1327,11 @@ class Ha(object):
             # Inform the state handler about its primary role.
             # It may be unaware of it if postgres is promoted manually.
             self.state_handler.set_role(PostgresqlRole.PRIMARY)
+            if self._last_state and self._last_state[1] in (PostgresqlRole.REPLICA, PostgresqlRole.PROMOTED) \
+                    and not self.state_handler.mpp_handler.is_worker():
+                # Let followers check the new timeline while this cycle confirms synchronous standbys.
+                self.patroni.check_shutdown()
+                self.touch_member()
             self.process_sync_replication()
             self.update_cluster_history()
             self.state_handler.mpp_handler.sync_meta_data(self.cluster)

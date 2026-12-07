@@ -606,6 +606,27 @@ class TestHa(PostgresInit):
         self.p.is_primary = false
         self.assertEqual(self.ha.run_cycle(), 'promoted self to leader because I had the session lock')
 
+    def test_publish_primary_before_sync_standby_confirmation(self):
+        self.ha._last_state = (PostgresqlState.RUNNING, PostgresqlRole.PROMOTED)
+        self.p.set_role(PostgresqlRole.PROMOTED)
+        self.p.is_primary = false
+        with patch.object(self.ha, 'touch_member') as publish, \
+                patch.object(self.ha, 'process_sync_replication') as process_sync:
+            self.ha.enforce_primary_role('leader', 'promoting')
+            publish.assert_not_called()
+            process_sync.reset_mock()
+
+            self.p.set_role(PostgresqlRole.PRIMARY)
+            self.p.is_primary = true
+
+            def check_publication():
+                self.assertEqual(self.p.role, PostgresqlRole.PRIMARY)
+                publish.assert_called_once_with()
+
+            process_sync.side_effect = check_publication
+            self.assertEqual(self.ha.enforce_primary_role('leader', 'promoting'), 'leader')
+            process_sync.assert_called_once_with()
+
     def test_promote_without_watchdog(self):
         self.ha.has_lock = true
         self.p.is_primary = true
