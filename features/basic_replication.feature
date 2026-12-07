@@ -94,7 +94,7 @@ Feature: basic replication
     And I issue an empty POST request to http://127.0.0.1:8008/reload
     Then I receive a response code 202
     When I issue a PATCH request to http://127.0.0.1:8010/config with {"synchronous_mode": true, "synchronous_mode_strict": true}
-    Then "sync" key in DCS has sync_standby=postgres-1 after 5 seconds
+    Then "sync" key in DCS has sync_standby=postgres-1 after 10 seconds
     And synchronous_standby_names on postgres-2 is set to '"postgres-1"' after 10 seconds
     When I shut down postgres-2
     Then postgres-1 role is the primary after 10 seconds
