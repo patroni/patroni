@@ -238,6 +238,8 @@ class Ha(object):
 
     _RESTART_ACTIONS = ('restart', 'starting primary after failure')
     _START_AS_REPLICA = 'restarting after failure'
+    _FOLLOW_WAIT = 2.0
+    _FOLLOW_POLL_INTERVAL = 0.2
 
     def __init__(self, patroni: Patroni):
         """Set up the high-availability loop for this member.
@@ -256,6 +258,7 @@ class Ha(object):
         self._was_paused = False
         self._synchronous_strict_mode_activated = False
         self._leader_timeline = None
+        self._rewind_retry_at: Optional[float] = None
         self._recovering: Optional[_RecoveryAction] = None
         self._async_response = CriticalTask()
         self._crash_recovery_started = float('-inf')
@@ -2132,7 +2135,16 @@ class Ha(object):
             if self.cluster.failover and self.cluster.failover.candidate or \
                     self.patroni.nofailover and not self.is_paused():
                 self._rewind.trigger_check_diverged_lsn()
-                time.sleep(2)  # Give a time to somebody to take the leader lock
+                retry_at = time.monotonic() + self._FOLLOW_WAIT
+                self._rewind_retry_at = None
+                for _ in polling_loop(self._FOLLOW_WAIT, self._FOLLOW_POLL_INTERVAL):
+                    self.patroni.check_shutdown()
+                    try:
+                        if not self.dcs.get_cluster().is_unlocked():
+                            self._rewind_retry_at = retry_at
+                            break
+                    except DCSError:
+                        continue
 
             if self.patroni.nofailover:
                 return self.follow('demoting self because I am not allowed to become primary',
@@ -2873,6 +2885,17 @@ class Ha(object):
             guard.claim_normal()
 
     def watch(self, timeout: float) -> bool:
+        if self._rewind_retry_at is not None:
+            if not self._rewind.is_needed or self.cluster.is_unlocked() or self.has_lock(False):
+                self._rewind_retry_at = None
+            elif not self._async_executor.busy:
+                time_left = self._rewind_retry_at - time.monotonic()
+                if time_left <= timeout:
+                    # Retry through a normal HA cycle at the end of the original follower wait.
+                    if time_left <= 0 or not self.dcs.watch(None, time_left):
+                        self._rewind_retry_at = None
+                    return True
+
         # watch on leader key changes if the postgres is running and leader is known and current node is not lock owner
         if not self._async_executor.busy and (not self.cluster or self.cluster.is_unlocked()):
             leader_version = None

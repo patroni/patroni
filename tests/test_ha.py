@@ -2438,6 +2438,61 @@ class TestHa(PostgresInit):
             self.assertTrue(self.ha.run_cycle().startswith('My (postgresql0) wal position moved'))
             self.ha.watch(10)
 
+    @patch('time.monotonic', Mock(return_value=100.0))
+    def test_early_follow_retries_dcs_and_schedules_rewind_at_original_deadline(self):
+        self.ha.is_healthiest_node = false
+        unlocked = get_cluster_initialized_without_leader(failover=Failover(0, 'old', 'new', None, None))
+        self.ha.cluster = unlocked
+        locked = get_cluster_initialized_with_leader()
+        with patch('patroni.ha.polling_loop', return_value=iter(range(3))) as polling, \
+                patch.object(self.ha.dcs, 'get_cluster',
+                             side_effect=(DCSError('unavailable'), unlocked, locked)) as get_cluster, \
+                patch.object(Rewind, 'trigger_check_diverged_lsn') as trigger, \
+                patch.object(self.ha, 'follow', return_value='following') as follow:
+            self.assertEqual(self.ha.process_unhealthy_cluster(), 'following')
+            self.assertEqual(get_cluster.call_count, 3)
+            self.assertEqual(self.ha._rewind_retry_at, 102.0)
+            polling.assert_called_once_with(2.0, 0.2)
+            trigger.assert_called_once_with()
+            follow.assert_called_once()
+
+    def test_early_follow_times_out_and_keeps_the_normal_rewind_retry(self):
+        self.ha.is_healthiest_node = false
+        self.ha.cluster = unlocked = get_cluster_initialized_without_leader(
+            failover=Failover(0, 'old', 'new', None, None))
+        with patch('patroni.ha.polling_loop', return_value=iter(range(2))), \
+                patch.object(self.ha.dcs, 'get_cluster', return_value=unlocked), \
+                patch.object(self.ha, 'follow', return_value='following'):
+            self.assertEqual(self.ha.process_unhealthy_cluster(), 'following')
+            self.assertIsNone(self.ha._rewind_retry_at)
+
+    @patch('time.monotonic', Mock(return_value=100.0))
+    def test_pending_rewind_shortens_one_ha_wait(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.ha._rewind_retry_at = 101.5
+        with patch.object(Rewind, 'is_needed', PropertyMock(return_value=True)), \
+                patch.object(self.ha.dcs, 'watch', side_effect=(True, False, False)) as watch:
+            self.assertTrue(self.ha.watch(10))
+            self.assertEqual(self.ha._rewind_retry_at, 101.5)
+            watch.assert_called_with(None, 1.5)
+
+            self.assertTrue(self.ha.watch(10))
+            self.assertIsNone(self.ha._rewind_retry_at)
+            watch.assert_called_with(None, 1.5)
+
+            self.assertFalse(self.ha.watch(10))
+            watch.assert_called_with(self.ha.cluster.leader.version, 10)
+
+    @patch('time.monotonic', Mock(return_value=100.0))
+    def test_completed_rewind_clears_early_retry(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.ha._rewind_retry_at = 102.0
+        with patch.object(Rewind, 'is_needed', PropertyMock(return_value=False)), \
+                patch.object(self.ha.dcs, 'watch', return_value=False) as watch:
+            self.assertFalse(self.ha.watch(10))
+            self.assertIsNone(self.ha._rewind_retry_at)
+            watch.assert_called_once_with(self.ha.cluster.leader.version, 10)
+
     def test_watch(self):
         self.ha.cluster = get_cluster_initialized_with_leader()
         self.ha.watch(0)
