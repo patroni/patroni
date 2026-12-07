@@ -56,6 +56,10 @@ are available. As a downside, the primary is not available for writes
 blocking all client write requests until at least one synchronous replica comes
 up.
 
+During a switchover with a named candidate, replicas can start following the
+new leader as soon as it acquires the leader lock. This can shorten write
+downtime in strict mode by letting an eligible replica connect during promotion.
+
 When ``synchronous_mode_strict`` is enabled and no active replication
 connections satisfy the minimum replication factor, Patroni determines
 the value of ``synchronous_standby_names`` as follows:
