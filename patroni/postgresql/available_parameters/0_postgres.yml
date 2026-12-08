@@ -314,11 +314,11 @@ parameters:
   compute_query_id:
   - type: EnumBool
     version_from: 140000
-    version_till: 150000
+    version_till: 140003
     possible_values:
     - auto
   - type: EnumBool
-    version_from: 150000
+    version_from: 140003
     possible_values:
     - auto
     - regress
