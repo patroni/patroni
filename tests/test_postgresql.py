@@ -1196,6 +1196,7 @@ class TestPostgresql(BaseTestPostgresql):
             ("allow_in_place_tablespaces", 'true', 130008),
             ("restrict_nonsystem_relation_kind", 'view', 160005),
             ('fork_specific_param', 'no_validation_file', 170001),
+            ('compute_query_id', 'regress', 140003),
         )
         for i in not_none_values:
             self.assertIsNotNone(
@@ -1206,6 +1207,7 @@ class TestPostgresql(BaseTestPostgresql):
             ("archive_cleanup_command", 'foo', 160003, False),  # name, value, version, unexpected param
             ("allow_in_place_tablespaces", 'true', 130005, True),
             ("restrict_nonsystem_relation_kind", 'view', 160001, True),
+            ('compute_query_id', 'regress', 140002, False),
         )
         for i in none_values:
             self.assertIsNone(
