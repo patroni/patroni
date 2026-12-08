@@ -813,7 +813,8 @@ The reload endpoint is used by :ref:`patronictl_reload`.
 Wakeup endpoint
 ---------------
 
-Patroni sends ``POST /wakeup`` to its peers after ``pg_ctl promote -W`` succeeds.
+After ``pg_ctl promote -W`` succeeds, Patroni sends ``POST /wakeup`` to peers
+that can stream directly from it.
 The request has an empty body and follows the :ref:`REST API access policy <security>`
 for write requests. HTTP status ``200`` acknowledges receipt. PostgreSQL can
 still be promoting at that point.

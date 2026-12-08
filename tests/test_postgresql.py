@@ -767,9 +767,9 @@ class TestPostgresql(BaseTestPostgresql):
 
         with patch.object(self.p, 'pg_ctl', side_effect=(False, True)), \
                 patch.object(self.p, '_wait_promote', side_effect=confirm_promotion):
-            self.assertFalse(self.p.promote(0, CriticalTask(), on_promote_requested=notify))
+            self.assertFalse(self.p.promote(0, CriticalTask(), after_promote=notify))
             notify.assert_not_called()
-            self.assertTrue(self.p.promote(0, CriticalTask(), on_promote_requested=notify))
+            self.assertTrue(self.p.promote(0, CriticalTask(), after_promote=notify))
 
     def test_timeline_wal_position(self):
         self.assertEqual(self.p.timeline_wal_position(), (1, 2, 1, 1, 1))

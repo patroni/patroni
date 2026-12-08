@@ -2481,16 +2481,25 @@ class TestHa(PostgresInit):
         self.p.name = 'leader'
         self.ha.cluster.members.append(Member(0, 'no-api', 0, {}))
         peer = self.ha.cluster.members[1]
+        for name, tags in (
+            ('archive-only', {'nostream': True}),
+            ('cascading', {'replicatefrom': peer.name}),
+            ('explicit-leader', {'replicatefrom': self.p.name}),
+            ('missing-upstream', {'replicatefrom': 'missing'}),
+            ('self-upstream', {'replicatefrom': 'self-upstream'}),
+        ):
+            self.ha.cluster.members.append(Member(0, name, 0, {'api_url': peer.api_url, 'tags': tags}))
+
         with patch('patroni.thread_pool.get_executor') as executor, \
                 patch.object(self.ha.patroni, 'request') as request:
             self.ha._notify_new_leader()
-            submit = executor.return_value.submit
-            submit.assert_called_once()
-            send, member = submit.call_args[0]
-            self.assertIs(member, peer)
+            wakeups = [args for args, _ in executor.return_value.submit.call_args_list]
+            self.assertCountEqual([member.name for _, member in wakeups],
+                                  [peer.name, 'explicit-leader', 'missing-upstream', 'self-upstream'])
             request.assert_not_called()
-            send(member)
-            request.assert_called_once_with(member, 'POST', 'wakeup', timeout=2, retries=0)
+            for send, member in wakeups:
+                send(member)
+                request.assert_called_with(member, 'POST', 'wakeup', timeout=2, retries=0)
 
     @patch('time.monotonic', Mock(return_value=100.0))
     def test_pending_rewind_shortens_one_ha_wait(self):

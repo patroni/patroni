@@ -1371,10 +1371,17 @@ class Ha(object):
             except Exception as e:
                 logger.debug('Failed to wake %s after requesting promotion: %r', member.name, e)
 
+        cluster = self.cluster
+        name = self.state_handler.name
         try:
-            for member in self.cluster.members:
-                if member.name != self.state_handler.name and member.api_url:
-                    thread_pool.get_executor().submit(wake_member, member)
+            for member in cluster.members:
+                if member.name == name or not member.api_url or member.nostream:
+                    continue
+                replicatefrom = member.replicatefrom
+                # A missing upstream falls back to the leader.
+                if replicatefrom and replicatefrom not in (name, member.name) and cluster.has_member(replicatefrom):
+                    continue
+                thread_pool.get_executor().submit(wake_member, member)
         except RuntimeError as e:
             logger.debug('Could not schedule peer wakeups: %r', e)
 

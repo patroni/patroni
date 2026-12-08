@@ -58,9 +58,9 @@ up.
 
 During a switchover with a named candidate, the new leader acquires the leader
 lock, requests PostgreSQL promotion, and sends :ref:`POST /wakeup <wakeup_endpoint>`
-to its peers. This lets an eligible replica start following during promotion
-and can shorten write downtime in strict mode. Peers already waiting for the
-new leader continue after two seconds if they miss the notification.
+to peers that can stream directly from it. This lets replicas start following
+during promotion and can shorten write downtime in strict mode. Peers already
+waiting for the new leader continue after two seconds if they miss the notification.
 
 If a replica follows early and its timeline check is still pending, Patroni
 schedules an early HA cycle for the original two-second deadline. The check can
