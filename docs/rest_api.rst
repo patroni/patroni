@@ -808,6 +808,22 @@ The ``POST /reload`` call will order Patroni to re-read and apply the configurat
 The reload endpoint is used by :ref:`patronictl_reload`.
 
 
+.. _wakeup_endpoint:
+
+Wakeup endpoint
+---------------
+
+Patroni sends ``POST /wakeup`` to its peers after ``pg_ctl promote -W`` succeeds.
+The request has an empty body and follows the :ref:`REST API access policy <security>`
+for write requests. HTTP status ``200`` acknowledges receipt. PostgreSQL can
+still be promoting at that point.
+
+The notification interrupts the two-second wait inside an HA cycle used by
+nodes that have released the leader lock or are waiting for another node to
+take it. It also wakes peers waiting between cycles in ``Ha.watch()``. Each
+peer reads DCS to determine which node holds the leader lock.
+
+
 Reinitialize endpoint
 ---------------------
 

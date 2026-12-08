@@ -9,7 +9,7 @@ import uuid
 
 from contextlib import suppress
 from enum import Enum
-from threading import RLock
+from threading import Event, RLock
 from typing import Any, Callable, cast, Collection, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 
 from . import global_config, psycopg, thread_pool
@@ -239,7 +239,6 @@ class Ha(object):
     _RESTART_ACTIONS = ('restart', 'starting primary after failure')
     _START_AS_REPLICA = 'restarting after failure'
     _FOLLOW_WAIT = 2.0
-    _FOLLOW_POLL_INTERVAL = 0.2
 
     def __init__(self, patroni: Patroni):
         """Set up the high-availability loop for this member.
@@ -258,6 +257,7 @@ class Ha(object):
         self._was_paused = False
         self._synchronous_strict_mode_activated = False
         self._leader_timeline = None
+        self._new_leader_wakeup = Event()
         self._rewind_retry_at: Optional[float] = None
         self._recovering: Optional[_RecoveryAction] = None
         self._async_response = CriticalTask()
@@ -1359,9 +1359,24 @@ class Ha(object):
                 with self._async_response:
                     self._async_response.reset()
 
-                self._async_executor.try_run_async('promote', self.state_handler.promote,
-                                                   args=(self.dcs.loop_wait, self._async_response, before_promote))
+                self._async_executor.try_run_async(
+                    'promote', self.state_handler.promote,
+                    args=(self.dcs.loop_wait, self._async_response, before_promote, self._notify_new_leader))
             return promote_message
+
+    def _notify_new_leader(self) -> None:
+        def wake_member(member: Member) -> None:
+            try:
+                self.patroni.request(member, 'POST', 'wakeup', timeout=2, retries=0)
+            except Exception as e:
+                logger.debug('Failed to wake %s after requesting promotion: %r', member.name, e)
+
+        try:
+            for member in self.cluster.members:
+                if member.name != self.state_handler.name and member.api_url:
+                    thread_pool.get_executor().submit(wake_member, member)
+        except RuntimeError as e:
+            logger.debug('Could not schedule peer wakeups: %r', e)
 
     def fetch_node_status(self, member: Member) -> _MemberStatus:
         """Perform http get request on member.api_url to fetch its status.
@@ -1967,7 +1982,7 @@ class Ha(object):
                     if self.patroni.received_sigterm:
                         return False
                     self.release_leader_key_voluntarily(prev_lsn)
-            time.sleep(2)  # Give a time to somebody to take the leader lock
+            self._wait_for_new_leader()
 
         if mode == 'demote-cluster':
             if demote_cluster_with_archive:
@@ -2135,16 +2150,8 @@ class Ha(object):
             if self.cluster.failover and self.cluster.failover.candidate or \
                     self.patroni.nofailover and not self.is_paused():
                 self._rewind.trigger_check_diverged_lsn()
-                retry_at = time.monotonic() + self._FOLLOW_WAIT
-                self._rewind_retry_at = None
-                for _ in polling_loop(self._FOLLOW_WAIT, self._FOLLOW_POLL_INTERVAL):
-                    self.patroni.check_shutdown()
-                    try:
-                        if not self.dcs.get_cluster().is_unlocked():
-                            self._rewind_retry_at = retry_at
-                            break
-                    except DCSError:
-                        continue
+                self._rewind_retry_at = self._wait_for_new_leader()
+                self.patroni.check_shutdown()
 
             if self.patroni.nofailover:
                 return self.follow('demoting self because I am not allowed to become primary',
@@ -2913,6 +2920,29 @@ class Ha(object):
     def wakeup(self) -> None:
         """Trigger the next run of HA loop, see :func:`~patroni.dcs.AbstractDCS.wakeup`."""
         self.dcs.wakeup()
+
+    def new_leader_wakeup(self) -> None:
+        """Wake a node waiting for promotion or for its next HA cycle."""
+        self._new_leader_wakeup.set()
+        self.wakeup()
+
+    def _wait_for_new_leader(self) -> Optional[float]:
+        """Wait for a promotion request and return the original deadline on early wakeup."""
+        deadline = time.monotonic() + self._FOLLOW_WAIT
+        while True:
+            time_left = deadline - time.monotonic()
+            if time_left <= 0 or not self._new_leader_wakeup.wait(time_left):
+                return None
+            self._new_leader_wakeup.clear()
+            if self.patroni.received_sigterm:
+                return None
+            # A notification can outlive the election that sent it.
+            try:
+                leader = self.dcs.get_cluster().leader_name
+                if leader and leader != self.state_handler.name:
+                    return deadline
+            except DCSError:
+                continue
 
     def get_remote_member(self, member: Union[Leader, Member, None] = None) -> RemoteMember:
         """Get remote member node to stream from.

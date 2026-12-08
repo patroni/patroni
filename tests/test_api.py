@@ -510,6 +510,18 @@ class TestRestApiHandler(unittest.TestCase):
     def test_do_POST_reload(self):
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'POST /reload HTTP/1.0' + self._authorization))
 
+    def test_do_POST_wakeup(self):
+        request = 'POST /wakeup HTTP/1.0'
+        with patch.object(MockHa, 'new_leader_wakeup', create=True) as wakeup, \
+                patch.object(RestApiHandler, 'write_response', return_value=None) as respond:
+            MockRestApiServer(RestApiHandler, request)
+            wakeup.assert_not_called()
+            self.assertEqual(respond.call_args[0][0], 401)
+
+            MockRestApiServer(RestApiHandler, request + self._authorization)
+            wakeup.assert_called_once_with()
+            respond.assert_called_with(200, 'OK')
+
     @patch('os.environ', {'BEHAVE_DEBUG': 'true'})
     @patch('os.name', 'nt')
     def test_do_POST_sigterm(self):

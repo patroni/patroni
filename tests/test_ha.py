@@ -2439,32 +2439,58 @@ class TestHa(PostgresInit):
             self.ha.watch(10)
 
     @patch('time.monotonic', Mock(return_value=100.0))
-    def test_early_follow_retries_dcs_and_schedules_rewind_at_original_deadline(self):
+    def test_early_follow_schedules_rewind_at_original_deadline(self):
         self.ha.is_healthiest_node = false
-        unlocked = get_cluster_initialized_without_leader(failover=Failover(0, 'old', 'new', None, None))
-        self.ha.cluster = unlocked
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'old', 'new', None, None))
         locked = get_cluster_initialized_with_leader()
-        with patch('patroni.ha.polling_loop', return_value=iter(range(3))) as polling, \
-                patch.object(self.ha.dcs, 'get_cluster',
-                             side_effect=(DCSError('unavailable'), unlocked, locked)) as get_cluster, \
+        self.ha.new_leader_wakeup()
+        with patch.object(self.ha.dcs, 'get_cluster', return_value=locked) as get_cluster, \
                 patch.object(Rewind, 'trigger_check_diverged_lsn') as trigger, \
                 patch.object(self.ha, 'follow', return_value='following') as follow:
             self.assertEqual(self.ha.process_unhealthy_cluster(), 'following')
-            self.assertEqual(get_cluster.call_count, 3)
+            get_cluster.assert_called_once_with()
             self.assertEqual(self.ha._rewind_retry_at, 102.0)
-            polling.assert_called_once_with(2.0, 0.2)
             trigger.assert_called_once_with()
             follow.assert_called_once()
+            self.assertFalse(self.ha._new_leader_wakeup.is_set())
 
+    @patch('time.monotonic', Mock(return_value=100.0))
     def test_early_follow_times_out_and_keeps_the_normal_rewind_retry(self):
         self.ha.is_healthiest_node = false
-        self.ha.cluster = unlocked = get_cluster_initialized_without_leader(
-            failover=Failover(0, 'old', 'new', None, None))
-        with patch('patroni.ha.polling_loop', return_value=iter(range(2))), \
-                patch.object(self.ha.dcs, 'get_cluster', return_value=unlocked), \
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'old', 'new', None, None))
+        with patch.object(self.ha._new_leader_wakeup, 'wait', return_value=False) as wait, \
+                patch.object(self.ha.dcs, 'get_cluster') as get_cluster, \
                 patch.object(self.ha, 'follow', return_value='following'):
             self.assertEqual(self.ha.process_unhealthy_cluster(), 'following')
             self.assertIsNone(self.ha._rewind_retry_at)
+            wait.assert_called_once_with(2.0)
+            get_cluster.assert_not_called()
+
+    def test_stale_wakeup_keeps_waiting(self):
+        for result in (get_cluster_initialized_without_leader(), DCSError('unavailable')):
+            with self.subTest(result=result), \
+                    patch('time.monotonic', side_effect=(100.0, 100.0, 100.5)), \
+                    patch.object(self.ha._new_leader_wakeup, 'wait', side_effect=(True, False)) as wait, \
+                    patch.object(self.ha.dcs, 'get_cluster', side_effect=(result,)) as get_cluster:
+                self.assertIsNone(self.ha._wait_for_new_leader())
+                get_cluster.assert_called_once_with()
+                self.assertEqual([args[0] for args, _ in wait.call_args_list], [2.0, 1.5])
+
+    def test_notify_new_leader(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.p.name = 'leader'
+        self.ha.cluster.members.append(Member(0, 'no-api', 0, {}))
+        peer = self.ha.cluster.members[1]
+        with patch('patroni.thread_pool.get_executor') as executor, \
+                patch.object(self.ha.patroni, 'request') as request:
+            self.ha._notify_new_leader()
+            submit = executor.return_value.submit
+            submit.assert_called_once()
+            send, member = submit.call_args[0]
+            self.assertIs(member, peer)
+            request.assert_not_called()
+            send(member)
+            request.assert_called_once_with(member, 'POST', 'wakeup', timeout=2, retries=0)
 
     @patch('time.monotonic', Mock(return_value=100.0))
     def test_pending_rewind_shortens_one_ha_wait(self):
@@ -2500,7 +2526,9 @@ class TestHa(PostgresInit):
             self.ha.watch(0)
 
     def test_wakeup(self):
-        self.ha.wakeup()
+        self.ha.new_leader_wakeup()
+        self.assertTrue(self.ha._new_leader_wakeup.is_set())
+        self.assertTrue(self.e.event.is_set())
 
     def test_shutdown_leaves_paused_or_aborted_node_alone(self):
         self.p.stop = self.p.shutdown_fence = self.ha.watchdog.disable = Mock(side_effect=AssertionError)

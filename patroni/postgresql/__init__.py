@@ -1381,13 +1381,15 @@ class Postgresql(ClusterSite):
             logger.error('Exception when calling `%s`: %r', cmd, e)
 
     def promote(self, wait_seconds: int, task: CriticalTask,
-                before_promote: Optional[Callable[..., Any]] = None) -> Optional[bool]:
+                before_promote: Optional[Callable[..., Any]] = None,
+                on_promote_requested: Optional[Callable[[], None]] = None) -> Optional[bool]:
         """Request promotion and wait for PostgreSQL to leave recovery.
 
         :param wait_seconds: seconds to wait for confirmation after ``pg_ctl promote`` succeeds.
         :param task: critical task used to check cancellation and record the result of the ``pre_promote`` hook.
         :param before_promote: optional callback invoked without arguments after the hook succeeds and before issuing
                        the promotion command.
+        :param on_promote_requested: optional callback invoked once PostgreSQL accepts the promotion command.
         :returns: ``True`` if already promoted or promotion is confirmed, ``False`` if refused, cancelled, or failed,
               or ``None`` if promotion was requested but not confirmed in time.
         """
@@ -1422,6 +1424,8 @@ class Postgresql(ClusterSite):
         ret = not self.stopping() and self.pg_ctl('promote', '-W')
         if ret:
             self.set_role(PostgresqlRole.PROMOTED)
+            if on_promote_requested is not None:
+                on_promote_requested()
             self.call_nowait(CallbackAction.ON_ROLE_CHANGE)
             ret = self._wait_promote(wait_seconds)
         return ret
