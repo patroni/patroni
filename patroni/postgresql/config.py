@@ -831,6 +831,8 @@ class ConfigHandler(object):
             return None, False
 
         try:
+            if not postmaster_ctime:  # Postgres isn't running, the query would only fail after retries
+                raise PostgresConnectionException('postgres is not running')
             values = self._get_pg_settings(self._recovery_parameters_to_compare).values()
             values = CaseInsensitiveDict({p[0]: [p[1], p[4] == 'postmaster', p[5]] for p in values})
             self._postgresql_conf_mtime = pg_conf_mtime
@@ -935,7 +937,15 @@ class ConfigHandler(object):
     def check_recovery_conf(self, member: Union[Leader, Member, None]) -> Tuple[bool, bool]:
         """Returns a tuple. The first boolean element indicates that recovery params don't match
            and the second is set to `True` if the restart is required in order to apply new values"""
+        changed = self._check_recovery_conf(member)
+        # Postgres could have been stopped since the is_healthy() check, maybe while we were reading recovery params.
+        # Reporting a change would make follow() start it, but in pause it must stay stopped, and otherwise recover()
+        # will start it on the next cycle.
+        if not self._postgresql.is_running():
+            return False, False
+        return changed
 
+    def _check_recovery_conf(self, member: Union[Leader, Member, None]) -> Tuple[bool, bool]:
         # TODO: recovery.conf could be stale, would be nice to detect that.
         if self._postgresql.major_version >= 120000:
             if not os.path.exists(self._standby_signal):
