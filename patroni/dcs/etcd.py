@@ -405,7 +405,7 @@ class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
 
     @abc.abstractmethod
     def _prepare_request(self, kwargs: Dict[str, Any], params: Optional[Dict[str, Any]] = None,
-                         method: Optional[str] = None) -> Callable[..., urllib3.response.HTTPResponse]:
+                         method: Optional[str] = None, path: str = '') -> Callable[..., urllib3.response.HTTPResponse]:
         """returns: request_executor"""
 
     def api_execute(self, path: str, method: str, params: Optional[Dict[str, Any]] = None,
@@ -427,7 +427,7 @@ class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
         etcd_nodes = len(machines_cache)
 
         kwargs = self._prepare_common_parameters(etcd_nodes, timeout)
-        request_executor = self._prepare_request(kwargs, params, method)
+        request_executor = self._prepare_request(kwargs, params, method, path)
 
         while True:
             try:
@@ -629,7 +629,7 @@ class EtcdClient(AbstractEtcdClientWithFailover):
         return [m.strip() for m in data.split(',') if m.strip()]
 
     def _prepare_request(self, kwargs: Dict[str, Any], params: Optional[Dict[str, Any]] = None,
-                         method: Optional[str] = None) -> Callable[..., urllib3.response.HTTPResponse]:
+                         method: Optional[str] = None, path: str = '') -> Callable[..., urllib3.response.HTTPResponse]:
         kwargs['fields'] = params
         if method in (self._MPOST, self._MPUT):
             kwargs['encode_multipart'] = False
@@ -637,6 +637,10 @@ class EtcdClient(AbstractEtcdClientWithFailover):
 
 
 class AbstractEtcd(AbstractDCS):
+
+    # Unlike a version/value/index mismatch, these errors don't mean that the leader key was changed by another member.
+    # They are reported as DCSError, which enables failsafe.
+    _DCS_FAILURE_EXCEPTIONS: Tuple[Type[Exception], ...] = (RetryFailedError, etcd.EtcdConnectionFailed)
 
     def __init__(self, config: Dict[str, Any], mpp: AbstractMPP, client_cls: Type[AbstractEtcdClientWithFailover],
                  retry_errors_cls: Union[Type[Exception], Tuple[Type[Exception], ...]]) -> None:
@@ -689,7 +693,7 @@ class AbstractEtcd(AbstractDCS):
         retry = kwargs.pop('retry', self.retry)
         try:
             return retry(method, *args, **kwargs) if retry else method(*args, **kwargs)
-        except (RetryFailedError, etcd.EtcdConnectionFailed) as e:
+        except self._DCS_FAILURE_EXCEPTIONS as e:
             raise self._client.ERROR_CLS(e)
         except etcd.EtcdException as e:
             self._handle_exception(e)
