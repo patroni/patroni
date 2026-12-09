@@ -393,6 +393,8 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertIsNone(self.p.checkpoint())
         self.assertEqual(self.p.checkpoint(timeout=10), 'not accessible or not healthy')
 
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
+    @patch.object(MockPostmaster, 'create_time', Mock(return_value=1234567), create=True)
     @patch('patroni.postgresql.config.mtime', mock_mtime)
     @patch('patroni.postgresql.config.ConfigHandler._get_pg_settings')
     def test_check_recovery_conf(self, mock_get_pg_settings):
@@ -444,6 +446,8 @@ class TestPostgresql(BaseTestPostgresql):
                 self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
 
     @patch('patroni.postgresql.config.mtime', mock_mtime)
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
+    @patch.object(MockPostmaster, 'create_time', Mock(return_value=1234567), create=True)
     @patch('patroni.postgresql.config.ConfigHandler._get_pg_settings')
     def test_recovery_params_match(self, mock_get_pg_settings):
         mock_get_pg_settings.return_value = {
@@ -478,6 +482,21 @@ class TestPostgresql(BaseTestPostgresql):
         mock_get_pg_settings.side_effect = PostgresConnectionException('')
         with patch('patroni.postgresql.config.mtime', mock_mtime):
             self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
+            with patch.object(Postgresql, 'is_running', Mock(return_value=MockPostmaster())) as mock_is_running:
+                # Postgres was stopped while we were querying it, it must not be started
+                def stop_postgres(*args):
+                    mock_is_running.return_value = None
+                    raise PostgresConnectionException('')
+
+                mock_get_pg_settings.side_effect = stop_postgres
+                self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+                # Postgres is already stopped, we don't even try to query it
+                mock_get_pg_settings.reset_mock()
+                self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+                mock_get_pg_settings.assert_not_called()
+                # Config files changed, therefore current values are unknown
+                self.assertFalse(self.p.config.recovery_params_match(None))
+            mock_get_pg_settings.side_effect = PostgresConnectionException('')
 
         # Config files didn't change, but postgres crashed or in crash recovery
         with patch.object(MockPostmaster, 'create_time', Mock(return_value=1234568), create=True):
@@ -491,6 +510,7 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
 
     @patch.object(Postgresql, 'major_version', PropertyMock(return_value=100000))
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
     @patch.object(Postgresql, 'primary_conninfo', Mock(return_value='host=1'))
     def test__read_recovery_params_pre_v12(self):
         self.p.config.write_recovery_conf({'standby_mode': 'off', 'primary_conninfo': {'password': 'foo'}})
