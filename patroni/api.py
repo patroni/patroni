@@ -1450,7 +1450,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
                     "FROM (SELECT (SELECT rolname FROM pg_catalog.pg_authid WHERE oid = usesysid) AS usename,"
                     " application_name, client_addr, w.state, sync_state, sync_priority"
                     " FROM pg_catalog.pg_stat_get_wal_senders() w, pg_catalog.pg_stat_get_activity(pid)) AS ri)") +\
-                (" FROM pg_catalog.pg_stat_get_wal_receiver() AS wr" if postgresql.major_version >= 90600 else "")
+                (", rc.last_replayed_tli" if postgresql.major_version >= 190000 else ", NULL") +\
+                (" FROM pg_catalog.pg_stat_get_wal_receiver() AS wr" if postgresql.major_version >= 90600 else "") +\
+                (", pg_catalog.pg_stat_get_recovery() AS rc" if postgresql.major_version >= 190000 else "")
 
             row = self.query(stmt.format(postgresql.wal_name, postgresql.lsn_name,
                                          postgresql.wal_flush), retry=retry)[0]
@@ -1477,6 +1479,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
 
             if row[1] > 0:
                 result['timeline'] = row[1]
+            elif postgresql.major_version >= 190000:  # don't wait for the heartbeat connection
+                result['timeline'] = row[12]
             else:
                 leader_timeline = None\
                     if not cluster or cluster.is_unlocked() or not cluster.leader else cluster.leader.timeline

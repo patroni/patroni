@@ -1277,6 +1277,10 @@ class TestPostgresql(BaseTestPostgresql):
 
     def test_replica_cached_timeline(self):
         self.assertEqual(self.p.replica_cached_timeline(2), 3)
+        self.p._major_version = 190000
+        with patch.object(Postgresql, '_query', Mock(side_effect=[[(4,)], PostgresConnectionException('')])):
+            self.assertEqual(self.p.replica_cached_timeline(2), 4)
+            self.assertIsNone(self.p.replica_cached_timeline(2))
 
     def test_get_primary_timeline(self):
         self.assertEqual(self.p.get_primary_timeline(), 1)
@@ -1635,6 +1639,11 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertNotIn('WHERE NOT temporary', self.p.cluster_info_query)
         self.p._major_version = 180000
         self.assertIn('WHERE NOT temporary AND (NOT failover OR NOT synced)', self.p.cluster_info_query)
+        self.p.set_role(PostgresqlRole.STANDBY_LEADER)
+        self.assertIn('_replay_paused(), timeline_id, CASE', self.p.cluster_info_query)
+        self.p._major_version = 190000
+        self.assertIn('_replay_paused(), last_replayed_tli, CASE', self.p.cluster_info_query)
+        self.assertTrue(self.p.cluster_info_query.endswith('_wal_receiver(), pg_catalog.pg_stat_get_recovery()'))
 
     @patch.object(Postgresql, 'is_primary', Mock(return_value=False))
     @patch.object(Postgresql, '_query', Mock(return_value=[('primary_conninfo', 'host=a port=5433 passfile=/blabla')]))

@@ -575,13 +575,14 @@ class Ha(object):
                         if timeline:
                             self._last_timeline = timeline
                     if not timeline:
-                        # So far the only way to get the current timeline on the standby is from
-                        # the replication connection. In order to avoid opening the replication
-                        # connection on every iteration of HA loop we will do it only when noticed
+                        # Before v19 the only way to get the current timeline on the standby is from
+                        # the replication connection, v19+ provides it in pg_stat_recovery. In order to
+                        # avoid querying it on every iteration of HA loop we will do it only when noticed
                         # that the timeline on the primary has changed.
-                        # Unfortunately such optimization isn't possible on the standby_leader,
-                        # therefore we will get the timeline from pg_control, either by calling
-                        # pg_control_checkpoint() on 9.6+ or by parsing the output of pg_controldata.
+                        # Unfortunately such optimization isn't possible on the standby_leader, therefore
+                        # the monitoring query gets the timeline from pg_stat_recovery on v19+, otherwise
+                        # we will get it from pg_control, either by calling pg_control_checkpoint() on 9.6+
+                        # or by parsing the output of pg_controldata.
                         if self.state_handler.role == PostgresqlRole.STANDBY_LEADER:
                             timeline = pg_control_timeline or self.state_handler.pg_control_timeline()
                         else:
