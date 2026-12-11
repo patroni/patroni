@@ -410,6 +410,24 @@ class TestRestApiHandler(unittest.TestCase):
     def test_do_GET_patroni(self):
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /patroni'))
 
+    @patch.object(MockPostgresql, 'major_version', 190000)
+    @patch.object(MockPatroni, 'dcs')
+    def test_do_GET_patroni_standby_timeline(self, mock_dcs):
+        mock_dcs.cluster = get_cluster_initialized_without_leader()
+        connections = {'heartbeat': Mock(), 'restapi': Mock()}
+        connections['restapi'].query.return_value = [
+            (postmaster_start_time, 0, '', 0, '', False, postmaster_start_time, 1, 'streaming', None, 0, None, 3)]
+        with patch.object(MockConnectionPool, 'get', Mock(side_effect=connections.get)), \
+                patch.object(MockPostgresql, 'replica_cached_timeline') as mock_timeline, \
+                patch.object(RestApiHandler, '_write_status_response') as mock_response:
+            MockRestApiServer(RestApiHandler, 'GET /patroni')
+        self.assertEqual(mock_response.call_args[0][1]['timeline'], 3)
+        self.assertTrue(connections['restapi'].query.call_args[0][0].endswith(
+            'AS ri), rc.last_replayed_tli FROM pg_catalog.pg_stat_get_wal_receiver() AS wr,'
+            ' pg_catalog.pg_stat_get_recovery() AS rc'))
+        mock_timeline.assert_not_called()
+        connections['heartbeat'].query.assert_not_called()
+
     def test_basicauth(self):
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'POST /restart HTTP/1.0'))
         MockRestApiServer(RestApiHandler, 'POST /restart HTTP/1.0\nAuthorization:')
