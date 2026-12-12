@@ -1,4 +1,5 @@
 import logging
+import re
 
 from contextlib import contextmanager
 from threading import Lock
@@ -15,6 +16,18 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONNECT_TIMEOUT = 3
 DEFAULT_CONNECTION_OPTIONS = '-c statement_timeout=2000'
+KEEPALIVE_PARAMETERS = ('keepalives_idle', 'keepalives_interval', 'keepalives_count')
+
+
+def is_valid_keepalive(value: Any) -> bool:
+    """Check a libpq keepalive option without rounding or accepting units."""
+    text = str(value)
+    if not re.fullmatch(r'\+?[0-9]+', text):
+        return False
+    try:
+        return int(text) <= 2147483647
+    except ValueError:
+        return False
 
 
 class NamedConnection:
