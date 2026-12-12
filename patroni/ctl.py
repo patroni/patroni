@@ -1708,9 +1708,9 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
         title = 'Cluster'
         title_details = f' ({initialize})'
 
-    site = next(iter(cluster_sites)) if len(cluster_sites) == 1 else ''
-    site = f'Site: {site}, ' if site else ''
-    title = f' {site}{title}: {name}{title_details} '
+    cluster_site = next(iter(cluster_sites)) if len(cluster_sites) == 1 else None
+    site_prefix = f'Site: {cluster_site}, ' if cluster_site else ''
+    title = f' {site_prefix}{title}: {name}{title_details} '
     if fmt in ('pretty', 'topology'):
         columns[columns.index('Replay Lag')] = columns[columns.index('Receive Lag')] = 'Lag'
     print_output(columns, rows,

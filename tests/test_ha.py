@@ -27,7 +27,7 @@ from patroni.postgresql.rewind import Rewind, REWIND_STATUS
 from patroni.postgresql.slots import SlotsHandler
 from patroni.postgresql.sync import _SyncState
 from patroni.thread_pool import PatroniThreadPoolExecutor
-from patroni.utils import tzutc
+from patroni.utils import SyncCrossSiteMode, tzutc
 from patroni.watchdog import Watchdog
 
 from . import MockPostmaster, PostgresInit, psycopg_connect, requests_get
@@ -1648,13 +1648,13 @@ class TestHa(PostgresInit):
             # no eligible local memebers (local node is nofailover)
             self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
             self.assertEqual(mock_info.call_args_list[0][0],
-                             ('No members in the curent site. Performing cross-site %s', 'failover'))
+                             ('No members in the current site. Performing cross-site %s', 'failover'))
             mock_info.reset_mock()
             # local node is behind some remote node (me), lag is tolerable
             self.ha.fetch_node_status = get_node_status(wal_position=10)
             self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
             self.assertEqual(mock_info.call_args_list[0][0],
-                             ('No members in the curent site. Performing cross-site %s', 'failover'))
+                             ('No members in the current site. Performing cross-site %s', 'failover'))
             mock_info.reset_mock()
             # local failover possible (although my failover priority is higher)
             self.ha.patroni.failover_priority = 2
@@ -2253,6 +2253,63 @@ class TestHa(PostgresInit):
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0][0], CaseInsensitiveSet(['foo']))
 
+        # strict mode, no nodes available, switching to local_only keeps the sync standby from the same site
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other'))
+        self.p.sync_handler.current_state = Mock(return_value=_SyncState('priority', 1,
+                                                                         CaseInsensitiveSet(['other']),
+                                                                         CaseInsensitiveSet(),
+                                                                         CaseInsensitiveSet()))
+        self.ha.dcs.write_sync_state.reset_mock()
+        mock_set_sync.reset_mock()
+        self.p._site = 'dc1'
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)), \
+             patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)):
+            self.ha.run_cycle()
+            self.ha.dcs.write_sync_state.assert_not_called()
+            mock_set_sync.assert_not_called()
+
+            # and removes it when it is in another site
+            self.ha.cluster.members[1].data['site'] = 'dc2'
+            self.ha.run_cycle()
+        self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
+        mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+
+        # in priority mode every voter has every commit, so only the one from another site is removed
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other,remote'))
+        self.ha.cluster.members.append(Member(0, 'remote', 28, {'site': 'dc2'}))
+        self.p.sync_handler.current_state = Mock(return_value=_SyncState('priority', 2,
+                                                                         CaseInsensitiveSet(['other', 'remote']),
+                                                                         CaseInsensitiveSet(),
+                                                                         CaseInsensitiveSet()))
+        self.ha.dcs.write_sync_state.reset_mock()
+        mock_set_sync.reset_mock()
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)), \
+             patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)):
+            self.ha.run_cycle()
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(['other']), 0, version=0)
+            mock_set_sync.assert_called_once_with(CaseInsensitiveSet(['other']), 1)
+
+            # but not with a quorum left over from quorum mode, a commit might exist only on the removed one
+            self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other,remote', 1))
+            self.ha.cluster.members.append(Member(0, 'remote', 28, {'site': 'dc2'}))
+            self.ha.dcs.write_sync_state.reset_mock()
+            mock_set_sync.reset_mock()
+            self.ha.run_cycle()
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
+            mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+
+            # and if /sync can't be updated, only the placeholder is safe
+            self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other,remote'))
+            self.ha.cluster.members.append(Member(0, 'remote', 28, {'site': 'dc2'}))
+            self.ha.dcs.write_sync_state = Mock(return_value=None)
+            mock_set_sync.reset_mock()
+            self.ha.run_cycle()
+            self.ha.dcs.write_sync_state.assert_called_once_with('leader', CaseInsensitiveSet(['other']), 0, version=0)
+            mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+        self.ha.dcs.write_sync_state = Mock(return_value=SyncState.empty())
+
         # Test the value configured by the user for synchronous_standby_names is used when synchronous mode is disabled
         self.ha.is_synchronous_mode = false
 
@@ -2813,12 +2870,132 @@ class TestHa(PostgresInit):
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (foo)',))
 
+        # strict mode, no nodes available, switching to local_only keeps the voter from the same site
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'other'))
+        self.p.sync_handler.current_state = Mock(return_value=_SyncState('quorum', 1,
+                                                                         CaseInsensitiveSet(['other']),
+                                                                         CaseInsensitiveSet(),
+                                                                         CaseInsensitiveSet()))
+        mock_write_sync.reset_mock()
+        mock_set_sync.reset_mock()
+        self.p._site = 'dc1'
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)), \
+             patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)), \
+             patch.object(Postgresql, 'synchronous_standby_names', Mock(return_value='ANY 1 (other)')):
+            self.ha.run_cycle()
+            mock_write_sync.assert_not_called()
+            mock_set_sync.assert_not_called()
+
+            # and removes it when it is in another site
+            self.ha.cluster.members[1].data['site'] = 'dc2'
+            self.ha.run_cycle()
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
+        mock_set_sync.assert_called_once_with('ANY 1 (__patroni_strict_sync_replica_placeholder__)')
+
+        # A voter that becomes local after failover no longer satisfies remote_only.
+        self.p.name = 'leader'
+        self.p._site = 'dc2'
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'local_replica,old_primary,other', 1))
+        self.ha.cluster.members[0].data['site'] = 'dc2'
+        self.ha.cluster.members.extend([
+            Member(0, 'old_primary', 28, {'site': 'dc1'}),
+            Member(0, 'local_replica', 28, {'site': 'dc2'}),
+        ])
+        dcs_state = SyncState(0, 'leader', 'local_replica,old_primary,other', 1)
+        set_sync = self.p.sync_handler.set_synchronous_standby_names = Mock()
+        replication_state = _SyncState('quorum', 1, CaseInsensitiveSet(dcs_state.voters),
+                                       CaseInsensitiveSet(), CaseInsensitiveSet())
+        mock_write_sync.reset_mock()
+
+        with patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.REMOTE_ONLY)), \
+                patch.object(global_config.__class__, 'min_synchronous_nodes', PropertyMock(return_value=1)), \
+                patch.object(self.ha, 'quorum_commit_mode_is_active', Mock(return_value=True)), \
+                patch('patroni.ha.logger.warning') as mock_warning:
+            self.ha._handle_synchronous_strict_mode(dcs_state, replication_state)
+
+        # all voters are removed, so quorum and numsync no longer depend on them
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
+        set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+        mock_warning.assert_any_call(
+            "Synchronous standbys %s don't satisfy synchronous_cross_site=%s, %s %s from /sync",
+            ['local_replica'], 'remote_only', 'removed', ['local_replica', 'old_primary', 'other'])
+
+        # A siteless primary uses the effective any mode, regardless of configuration.
+        self.p._site = None
+        mock_write_sync.reset_mock()
+        dcs_state = SyncState(0, 'leader', 'old_primary', 0)
+        replication_state = _SyncState('quorum', 1, CaseInsensitiveSet(dcs_state.voters),
+                                       CaseInsensitiveSet(), CaseInsensitiveSet())
+        with patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.REMOTE_ONLY)), \
+                patch.object(global_config.__class__, 'min_synchronous_nodes', PropertyMock(return_value=1)), \
+                patch.object(self.ha, 'quorum_commit_mode_is_active', Mock(return_value=True)):
+            self.ha._handle_synchronous_strict_mode(dcs_state, replication_state)
+        mock_write_sync.assert_not_called()
+
+        # A voter whose member key expired is kept by remote_only, its site is unknown.
+        self.p._site = 'dc2'
+        set_sync.reset_mock()
+        dcs_state = SyncState(0, 'leader', 'old_primary,expired', 1)
+        replication_state = _SyncState('quorum', 1, CaseInsensitiveSet(dcs_state.voters),
+                                       CaseInsensitiveSet(), CaseInsensitiveSet())
+        with patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.REMOTE_ONLY)), \
+                patch.object(global_config.__class__, 'min_synchronous_nodes', PropertyMock(return_value=1)), \
+                patch.object(self.ha, 'quorum_commit_mode_is_active', Mock(return_value=True)):
+            self.ha._handle_synchronous_strict_mode(dcs_state, replication_state)
+        mock_write_sync.assert_not_called()
+        set_sync.assert_not_called()
+
+        # The same for local_only.
+        dcs_state = SyncState(0, 'leader', 'local_replica,expired', 1)
+        replication_state = _SyncState('quorum', 1, CaseInsensitiveSet(dcs_state.voters),
+                                       CaseInsensitiveSet(), CaseInsensitiveSet())
+        with patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)), \
+                patch.object(global_config.__class__, 'min_synchronous_nodes', PropertyMock(return_value=1)), \
+                patch.object(self.ha, 'quorum_commit_mode_is_active', Mock(return_value=True)):
+            self.ha._handle_synchronous_strict_mode(dcs_state, replication_state)
+        mock_write_sync.assert_not_called()
+        set_sync.assert_not_called()
+
+        # A voter that is still a member but from another site makes local_only drop all voters.
+        dcs_state = SyncState(0, 'leader', 'old_primary,expired', 1)
+        replication_state = _SyncState('quorum', 1, CaseInsensitiveSet(dcs_state.voters),
+                                       CaseInsensitiveSet(), CaseInsensitiveSet())
+        with patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)), \
+                patch.object(global_config.__class__, 'min_synchronous_nodes', PropertyMock(return_value=1)), \
+                patch.object(self.ha, 'quorum_commit_mode_is_active', Mock(return_value=True)):
+            self.ha._handle_synchronous_strict_mode(dcs_state, replication_state)
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
+        set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+
+        # If /sync can't be updated, the placeholder is still set and the next cycle retries.
+        mock_write_sync.reset_mock()
+        mock_write_sync.return_value = None
+        set_sync.reset_mock()
+        with patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)), \
+                patch.object(global_config.__class__, 'min_synchronous_nodes', PropertyMock(return_value=1)), \
+                patch.object(self.ha, 'quorum_commit_mode_is_active', Mock(return_value=True)), \
+                patch('patroni.ha.logger.warning') as mock_warning:
+            self.ha._handle_synchronous_strict_mode(dcs_state, replication_state)
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
+        set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+        mock_warning.assert_any_call(
+            "Synchronous standbys %s don't satisfy synchronous_cross_site=%s, %s %s from /sync",
+            ['old_primary'], 'local_only', 'failed to remove', ['expired', 'old_primary'])
+
     def _setup_quorum_replication(self, voters, quorum, synchronous_standby_names):
         self.p._major_version = 150000
         self.p.name = 'leader'
         leader = Leader(0, 0, Member(0, 'leader', 28, {'state': PostgresqlState.RUNNING}))
         members = [leader.member] + [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in voters]
-        self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(0, 'leader', ','.join(voters), quorum))
+        self.ha.cluster = get_cluster(SYSID, leader, members, None,
+                                      SyncState(0, 'leader', ','.join(voters), quorum))
         state = {'synchronous_standby_names': synchronous_standby_names, 'synchronous_commit': 'on'}
 
         def set_synchronous_standby_names(value):
