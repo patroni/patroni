@@ -776,6 +776,21 @@ class TestPostgresql(BaseTestPostgresql):
         task.cancel()
         self.assertFalse(self.p.promote(0, task))
 
+    def test_notify_peers_after_requesting_promotion(self):
+        notify = Mock()
+        self.p.set_role(PostgresqlRole.REPLICA)
+
+        def confirm_promotion(_):
+            notify.assert_called_once_with()
+            self.assertEqual(self.p.role, PostgresqlRole.PROMOTED)
+            return True
+
+        with patch.object(self.p, 'pg_ctl', side_effect=(False, True)), \
+                patch.object(self.p, '_wait_promote', side_effect=confirm_promotion):
+            self.assertFalse(self.p.promote(0, CriticalTask(), after_promote=notify))
+            notify.assert_not_called()
+            self.assertTrue(self.p.promote(0, CriticalTask(), after_promote=notify))
+
     def test_timeline_wal_position(self):
         self.assertEqual(self.p.timeline_wal_position(), (1, 2, 1, 1, 1))
         Thread(target=self.p.timeline_wal_position).start()

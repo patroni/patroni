@@ -228,6 +228,7 @@ def run_async(self, action, func, args=()):
 @patch('patroni.thread_pool.get_executor', Mock(return_value=PatroniThreadPoolExecutor(max_workers=3)))
 @patch('subprocess.call', Mock(return_value=0))
 @patch('time.sleep', Mock())
+@patch.object(Ha, '_FOLLOW_WAIT', 0)
 class TestHa(PostgresInit):
 
     @patch('socket.getaddrinfo', socket_getaddrinfo)
@@ -2423,8 +2424,51 @@ class TestHa(PostgresInit):
         with patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=True)):
             self.ha.watch(0)
 
+    def test_notify_new_leader(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.p.name = 'leader'
+        self.ha.cluster.members.append(Member(0, 'no-api', 0, {}))
+        peer = self.ha.cluster.members[1]
+        for name, tags in (
+            ('archive-only', {'nostream': True}),
+            ('cascading', {'replicatefrom': peer.name}),
+            ('explicit-leader', {'replicatefrom': self.p.name}),
+            ('missing-upstream', {'replicatefrom': 'missing'}),
+            ('self-upstream', {'replicatefrom': 'self-upstream'}),
+        ):
+            self.ha.cluster.members.append(Member(0, name, 0, {'api_url': peer.api_url, 'tags': tags}))
+
+        with patch('patroni.thread_pool.get_executor') as executor, \
+                patch.object(self.ha.patroni, 'request') as request:
+            self.ha._notify_new_leader()
+            wakeups = [args for args, _ in executor.return_value.submit.call_args_list]
+            self.assertCountEqual([member.name for _, member in wakeups],
+                                  [peer.name, 'explicit-leader', 'missing-upstream', 'self-upstream'])
+            request.assert_not_called()
+            for send, member in wakeups:
+                send(member)
+                request.assert_called_with(member, 'POST', 'wakeup', timeout=2, retries=0)
+            request.side_effect = Exception('connection refused')
+            send(member)  # errors are only logged
+
     def test_wakeup(self):
         self.ha.wakeup()
+
+    def test_new_leader_wakeup(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.ha.new_leader_wakeup()
+        self.assertTrue(self.e.event.is_set())
+        with patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=True)):
+            self.ha.run_cycle()
+        self.assertTrue(self.ha._new_leader_wakeup.is_set())  # an asynchronous demote could be waiting for it
+
+        self.ha.load_cluster_from_dcs.side_effect = self.ha.new_leader_wakeup
+        self.ha.run_cycle()
+        self.assertTrue(self.ha._new_leader_wakeup.is_set())  # the DCS read could miss the new leader
+
+        self.ha.load_cluster_from_dcs.side_effect = None
+        self.ha.run_cycle()
+        self.assertFalse(self.ha._new_leader_wakeup.is_set())
 
     def test_shutdown_leaves_paused_or_aborted_node_alone(self):
         self.p.stop = self.p.shutdown_fence = self.ha.watchdog.disable = Mock(side_effect=AssertionError)

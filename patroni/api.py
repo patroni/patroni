@@ -868,6 +868,12 @@ class RestApiHandler(BaseHTTPRequestHandler):
         self.server.patroni.sighup_handler()
         self.write_response(202, 'reload scheduled')
 
+    @check_access
+    def do_POST_wakeup(self) -> None:
+        """Handle a ``POST /wakeup`` notification from a member requesting PostgreSQL promotion."""
+        self.server.patroni.ha.new_leader_wakeup()
+        self.write_response(200, 'OK')
+
     def do_GET_failsafe(self) -> None:
         """Handle a ``GET`` request to ``/failsafe`` path.
 
