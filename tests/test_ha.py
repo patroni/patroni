@@ -32,6 +32,7 @@ from patroni.watchdog import Watchdog
 
 from . import MockPostmaster, PostgresInit, psycopg_connect, requests_get
 from .test_etcd import etcd_read, etcd_write, socket_getaddrinfo
+from .test_sync import checkpointer_jobs
 
 SYSID = '12345678901'
 
@@ -226,6 +227,7 @@ def run_async(self, action, func, args=()):
 @patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=False))
 @patch('patroni.async_executor.AsyncExecutor.run_async', run_async)
 @patch('patroni.thread_pool.get_executor', Mock(return_value=PatroniThreadPoolExecutor(max_workers=3)))
+@checkpointer_jobs()  # checkpointer checks succeed at once
 @patch('subprocess.call', Mock(return_value=0))
 @patch('time.sleep', Mock())
 @patch.object(Ha, '_FOLLOW_WAIT', 0)

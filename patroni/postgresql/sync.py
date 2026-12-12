@@ -3,16 +3,20 @@ import re
 import time
 
 from copy import deepcopy
-from typing import Collection, List, NamedTuple, Optional, TYPE_CHECKING
+from typing import Any, Collection, Dict, List, NamedTuple, Optional, TYPE_CHECKING
 
-from .. import global_config
+from .. import global_config, thread_pool
 from ..collections import CaseInsensitiveDict, CaseInsensitiveSet
 from ..dcs import Cluster, Member
+from ..exceptions import PostgresException
 from ..psycopg import quote_ident
 from ..quorum import quorum_catchup_required
+from .connection import get_connection_cursor
 from .misc import PostgresqlState
 
 if TYPE_CHECKING:  # pragma: no cover
+    from concurrent.futures import Future
+
     from . import Postgresql
 
 logger = logging.getLogger(__name__)
@@ -32,6 +36,7 @@ SYNC_REP_PARSER_RE = re.compile(r"""
          | (?P<parenend> \) )
          | (?P<JUNK> . )
         """, re.X)
+CHECKPOINTER_CHECK_TIMEOUT = 300  # seconds that each step of a checkpointer verification may wait for PostgreSQL
 
 
 def quote_standby_name(value: str) -> str:
@@ -292,6 +297,76 @@ class _ReplicaList(List[_Replica]):
         return _ReplicaList._should_cascade(members, replication, member)
 
 
+class _CheckpointerCheck(NamedTuple):
+    """Verification that the checkpointer processed ``synchronous_standby_names``, see
+    :meth:`SyncHandler._checkpointer_applied`.
+
+    :ivar retry_at: :func:`time.monotonic` value ``loop_wait`` seconds after the submission, before which a failed
+                    verification isn't retried.
+    :ivar job: the verification in the thread pool, ``None`` once its success was accepted.
+    :ivar stale: ``True`` after an empty value was requested or noticed. The result doesn't count, but a running job
+                 is still waited for.
+    """
+
+    retry_at: float
+    job: Optional['Future[bool]']
+    stale: bool
+
+
+def _verify_checkpointer(conn_kwargs: Dict[str, Any], expected: str) -> bool:
+    """Check that the checkpointer processed a reload with a non-empty ``synchronous_standby_names``.
+
+    Commits wait for synchronous replication only after the checkpointer processed the reload. The check runs in the
+    thread pool. It requests a reload and two ``CHECKPOINT``. It waits at most :data:`CHECKPOINTER_CHECK_TIMEOUT`
+    seconds until the reload is forwarded, and each statement after that gets a ``statement_timeout`` of the same
+    length. Like Patroni's other queries, it keeps waiting while PostgreSQL doesn't respond at all, and connection
+    timeouts don't cover host name resolution.
+
+    :param conn_kwargs: parameters for new local connections.
+    :param expected: the value that Patroni noticed, for the log.
+
+    :returns: ``True`` if the checkpointer is known to have processed a reload with a non-empty value.
+    """
+    deadline = time.monotonic() + CHECKPOINTER_CHECK_TIMEOUT
+    # psycopg 3 parses timestamptz values only in the ISO format
+    conn_kwargs = {**conn_kwargs, 'options': '{0} -c DateStyle=ISO'.format(conn_kwargs.get('options', ''))}
+    try:
+        with get_connection_cursor(**conn_kwargs) as cur:
+            # pg_reload_conf() is called only if the condition holds, a standby isn't reloaded
+            cur.execute('SELECT pg_catalog.pg_conf_load_time(), pg_catalog.pg_postmaster_start_time(),'
+                        ' pg_catalog.pg_reload_conf() WHERE NOT pg_catalog.pg_is_in_recovery()')
+            loaded, started, requested = cur.fetchone() or (None, None, False)
+            if not requested:
+                raise PostgresException('PostgreSQL is in recovery or failed to request a reload')
+            # The backend of a new connection loads the configuration again only when the postmaster forwards a reload
+            # that started later. The postmaster signals the checkpointer in the same reload.
+            while True:
+                cur.execute('SELECT pg_catalog.pg_conf_load_time() <> %s', (loaded,))
+                if (cur.fetchone() or (False,))[0]:
+                    break
+                if time.monotonic() >= deadline:
+                    raise PostgresException('the reload was not forwarded in time')
+                time.sleep(0.1)
+
+        # each statement gets the full time, a retry would repeat both checkpoints
+        options = '{0} -c statement_timeout={1}s'.format(conn_kwargs.get('options', ''), CHECKPOINTER_CHECK_TIMEOUT)
+        # The postmaster finishes the reload, which signals the checkpointer, before it starts the next backend
+        with get_connection_cursor(**{**conn_kwargs, 'options': options}) as cur:
+            # commits wait for synchronous replication with any non-empty value
+            cur.execute('SELECT pg_catalog.pg_postmaster_start_time() = %s AND NOT pg_catalog.pg_is_in_recovery()'
+                        " AND pg_catalog.current_setting('synchronous_standby_names') <> ''", (started,))
+            if not (cur.fetchone() or (False,))[0]:
+                raise PostgresException('PostgreSQL was restarted or synchronous_standby_names is empty')
+            # The checkpointer processes a reload before it starts a requested checkpoint, but the first request might
+            # arrive just after that. The second one waits for a checkpoint that starts after the first one finished.
+            cur.execute('CHECKPOINT')
+            cur.execute('CHECKPOINT')
+        return True
+    except Exception as e:
+        logger.warning('Failed to verify that checkpointer processed synchronous_standby_names=%s: %s', expected, e)
+        return False
+
+
 class SyncHandler(object):
     """Class responsible for working with the `synchronous_standby_names`.
 
@@ -303,6 +378,7 @@ class SyncHandler(object):
 
     def __init__(self, postgresql: 'Postgresql') -> None:
         self._postgresql = postgresql
+        self._checkpointer_check: Optional[_CheckpointerCheck] = None  # outlives reset_state(), its job might run
         self.reset_state()
 
     def reset_state(self) -> None:
@@ -359,7 +435,10 @@ class SyncHandler(object):
 
         unknown = self._synchronous_standby_names is None
         self._synchronous_standby_names = synchronous_standby_names
-        self._first_admission = self._first_admission or not synchronous_standby_names
+        if not synchronous_standby_names:
+            self._first_admission = True
+            if self._checkpointer_check:  # commits stop waiting once the checkpointer processes it
+                self._checkpointer_check = self._checkpointer_check._replace(stale=True)
         if unknown and not synchronous_standby_names:
             return  # nothing to confirm, and during promotion the WAL marker below would fail in recovery
         ssn_data = self._ssn_data
@@ -419,6 +498,10 @@ END;$$""")
         value that Patroni requested. The first admission completes when the ``/sync`` key lists the required number
         of admitted replicas and its quorum reflects ``synchronous_standby_names``.
 
+        While the ``/sync`` key lists no standby, the position is sampled only after the checkpointer is known to have
+        processed a non-empty value, see :meth:`_checkpointer_applied`. This applies after a restart as well, because
+        Patroni doesn't know whether the value was set just before, see :meth:`current_state`.
+
         :param cluster: current cluster topology from DCS
         :param replica_list: collection of replicas that we want to evaluate.
         """
@@ -434,6 +517,11 @@ END;$$""")
                     and (name not in self._ready_replicas or not cluster.sync.matches(name) or left_by_quorum_commit):
                 self._ready_replicas.pop(name, None)
                 self._replica_targets[name] = (None, 0)
+
+        # a pending check holds back admissions, evidence was still invalidated above
+        if self._ssn_data.members and not cluster.sync.voters and not self._checkpointer_applied():
+            self._ready_replicas.clear()
+            return
 
         applied = self._synchronous_standby_names == (self._postgresql.config.requested_synchronous_standby_names or '')
         wal_position: Optional[int] = None  # read at most once, when the first new target is needed
@@ -472,6 +560,46 @@ END;$$""")
         # the /sync key can't lose commits that reached len(voters) - quorum voters
         return not quorum_catchup_required(len(voters) - cluster.sync.quorum, voters,
                                            min(self._ssn_data.num, len(self._ssn_data.members)), self._ssn_data.members)
+
+    def _checkpointer_applied(self) -> bool:
+        """Check that the checkpointer is known to have processed a non-empty ``synchronous_standby_names``.
+
+        A job in the thread pool verifies it, see :func:`_verify_checkpointer`. It starts only when PostgreSQL runs as a
+        primary. Its result stops counting when Patroni requests an empty value, even if monitoring doesn't notice it,
+        or when monitoring notices one. Other changes keep it, because the checkpointer only tracks whether the value
+        is empty. Only one job runs at a time, and a failed one is retried no earlier than ``loop_wait`` seconds after
+        it was submitted.
+
+        When a success is accepted, admissions and targets are invalidated, so that replicas have to reach a WAL
+        position sampled afterwards.
+
+        :returns: ``True`` if the verification succeeded.
+        """
+        if not self._postgresql.get_primary_timeline():  # still in recovery, e.g. during promotion
+            return False
+        check = self._checkpointer_check
+        if check and not check.stale:
+            if not check.job:
+                return True
+            if check.job.done() and not check.job.result() and time.monotonic() >= check.retry_at:
+                check = None
+        elif check and check.job and not check.job.done():
+            return False
+        else:
+            check = None
+
+        if not check:
+            job = thread_pool.get_executor().submit(_verify_checkpointer, self._postgresql.connection_pool.conn_kwargs,
+                                                    self._synchronous_standby_names or '')
+            self._checkpointer_check = check = _CheckpointerCheck(
+                time.monotonic() + global_config.get_int('loop_wait', 10), job, stale=False)
+        if check.job and check.job.done() and check.job.result():
+            logger.info('Checkpointer processed a non-empty synchronous_standby_names')
+            self._checkpointer_check = check._replace(job=None)
+            self._ready_replicas.clear()
+            self._replica_targets.update({name: (None, 0) for name in self._replica_targets})
+            return True
+        return False
 
     def _process_replica_readiness(self, cluster: Cluster, replica_list: _ReplicaList) -> None:
         """Flags replicas as truly "synchronous" when they have caught up with ``_primary_flush_lsn``.
@@ -534,6 +662,10 @@ END;$$""")
 
         :returns: current synchronous replication state as a :class:`_SyncState` object
         """
+        # The previous value is unknown after a restart. Unless the /sync key lists a standby, the checkpointer might
+        # not have processed a named value yet.
+        if self._synchronous_standby_names is None and not cluster.sync.voters:
+            self._first_admission = True
         self._handle_synchronous_standby_names_change()
 
         replica_list = _ReplicaList(self._postgresql, cluster)
@@ -622,6 +754,8 @@ END;$$""")
         # Update synchronous_standby_names - this will reload if SSN changed,
         # which also applies any pending synchronized_standby_slots change.
         ssn_changed = self._postgresql.config.set_synchronous_standby_names(sync_param)
+        if ssn_changed and not sync_param and self._checkpointer_check:  # unchanged requests keep the retry pacing
+            self._checkpointer_check = self._checkpointer_check._replace(stale=True)
 
         # If only synchronized_standby_slots changed (SSN didn't), trigger a reload to apply it.
         if slots_changed and not ssn_changed and self._postgresql.state == PostgresqlState.RUNNING:
