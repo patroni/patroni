@@ -180,7 +180,8 @@ class TestConfig(unittest.TestCase):
             'standby_cluster': {
                 'create_replica_methods': ['wal_e', 'basebackup'],
                 'host': 'localhost',
-                'port': 5432
+                'port': 5432,
+                'application_name': 'standby_cluster'
             }
         }
         self.config.set_dynamic_configuration(dynamic_configuration)

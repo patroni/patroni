@@ -892,8 +892,11 @@ class TestCtl(unittest.TestCase):
         # success
         with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(side_effect=[original_cluster, original_cluster,
                                                                             standby_cluster])):
-            result = self.runner.invoke(ctl, ['demote-cluster', 'dummy', '--restore-command', 'foo', '--force'])
+            result = self.runner.invoke(ctl, ['demote-cluster', 'dummy', '--restore-command', 'foo',
+                                              '--application-name', 'standby_cluster', '--force'])
             assert result.exit_code == 0
+            mock_patch.assert_called_once_with(m2, 'patch', 'config', {'standby_cluster': {
+                'restore_command': 'foo', 'application_name': 'standby_cluster'}})
 
     @patch('patroni.ctl.polling_loop', Mock(return_value=[0, 0]))
     @patch('patroni.ctl.request_patroni')

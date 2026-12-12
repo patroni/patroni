@@ -1297,6 +1297,7 @@ schema = Schema({
                     "restore_command": str
                 }),
                 Optional("primary_slot_name"): str,
+                Optional("application_name"): str,
                 Optional("create_replica_methods"): [str],
                 Optional("archive_cleanup_command"): str,
                 Optional("recovery_min_apply_delay"): str
