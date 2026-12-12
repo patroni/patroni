@@ -100,6 +100,7 @@ Synopsis
       [ --port PORT ]
       [ --restore-command RESTORE_COMMAND ]
       [ --primary-slot-name PRIMARY_SLOT_NAME ]
+      [ --application-name APPLICATION_NAME ]
       [ --force ]
 
 .. _patronictl_demote_cluster_description:
@@ -135,6 +136,9 @@ Parameters
 ``--primary-slot-name``
     Name of the replication slot on the remote node to use for replication.
 
+``--application-name``
+    Application name used when the standby leader connects to the remote primary.
+
 ``--force``
     Flag to skip confirmation prompts when demoting the cluster.
 
@@ -149,7 +153,7 @@ Demote the cluster to a standby cluster that follows a remote primary endpoint:
 
 .. code:: bash
 
-    $ patronictl -c postgres0.yml demote-cluster batman --host 192.0.2.10 --port 5432 --primary-slot-name batman --force
+    $ patronictl -c postgres0.yml demote-cluster batman --host 192.0.2.10 --port 5432 --primary-slot-name batman --application-name standby_cluster --force
 
 .. _patronictl_dsn:
 

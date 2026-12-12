@@ -2426,8 +2426,10 @@ def change_cluster_role(cluster_name: str, force: bool, standby_config: Optional
 @click.option('--port', help='Port of the remote node', type=int, required=False)
 @click.option('--restore-command', help='Command to restore WAL records from the remote primary', required=False)
 @click.option('--primary-slot-name', help='Name of the slot on the remote node to use for replication', required=False)
+@click.option('--application-name', help='Application name used when connecting to the remote primary', required=False)
 def demote_cluster(cluster_name: str, force: bool, host: Optional[str], port: Optional[int],
-                   restore_command: Optional[str], primary_slot_name: Optional[str]) -> None:
+                   restore_command: Optional[str], primary_slot_name: Optional[str],
+                   application_name: Optional[str]) -> None:
     """Process ``demote-cluster`` command of ``patronictl`` utility.
 
     Demote cluster to a standby cluster.
@@ -2438,6 +2440,7 @@ def demote_cluster(cluster_name: str, force: bool, host: Optional[str], port: Op
     :param port: port of the remote node.
     :param restore_command: command to restore WAL records from the remote primary'.
     :param primary_slot_name: name of the slot on the remote node to use for replication.
+    :param application_name: application name used when connecting to the remote primary.
 
     :raises:
         :class:`PatroniCtlException`: if:
@@ -2452,6 +2455,7 @@ def demote_cluster(cluster_name: str, force: bool, host: Optional[str], port: Op
     data = {k: v for k, v in {'host': host,
                               'port': port,
                               'primary_slot_name': primary_slot_name,
+                              'application_name': application_name,
                               'restore_command': restore_command}.items() if v}
     change_cluster_role(cluster_name, force, data)
 
