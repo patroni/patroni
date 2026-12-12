@@ -190,6 +190,10 @@ class _SyncState(NamedTuple):
     active: CaseInsensitiveSet
 
 
+# pg_stat_replication columns ordered by what they prove: replayed WAL was flushed, and flushed WAL was written
+_LSN_COLUMNS = ('write_lsn', 'flush_lsn', 'replay_lsn')
+
+
 class _Replica(NamedTuple):
     """Class representing a single replica that is eligible to be synchronous.
 
@@ -317,7 +321,8 @@ class SyncHandler(object):
         self._replica_targets = CaseInsensitiveDict({})
         # "sync" replication connections, that were verified to reach self._primary_flush_lsn at some point
         self._ready_replicas = CaseInsensitiveDict({})  # keys: member names, values: connection pids
-        self._ready_lsn_column = ''  # column of pg_stat_replication used to verify self._ready_replicas
+        self._ready_lsn_column = 'write_lsn'  # weakest pg_stat_replication column used to verify self._ready_replicas
+        self._ready_quorum_commit = False  # quorum commit mode was used to verify self._ready_replicas and targets
         # synchronous_standby_names became stricter in quorum commit mode and the /sync key doesn't reflect it yet
         self._quorum_catchup_pending = False
         self._first_admission = False  # synchronous_standby_names was empty, see _process_first_admission()
@@ -375,10 +380,10 @@ class SyncHandler(object):
             if app_name not in self._ssn_data.members:
                 del self._ready_replicas[app_name]
 
-        if (catchup_required if global_config.is_quorum_commit_mode else not self._first_admission):
-            self._replica_targets.clear()
-        for app_name in list(self._replica_targets.keys()):
-            if app_name not in self._ssn_data.members:
+        for app_name, (pid, _) in list(self._replica_targets.items()):
+            # invalidated targets (pid is None) are kept, so that quorum commit doesn't use self._primary_flush_lsn
+            if app_name not in self._ssn_data.members or (catchup_required if global_config.is_quorum_commit_mode
+                                                          else not self._first_admission and pid is not None):
                 del self._replica_targets[app_name]
 
         # Newly connected replicas will be counted as sync only when reached self._primary_flush_lsn
@@ -410,26 +415,33 @@ END;$$""")
 
         PostgreSQL processes might apply a named value at different times, therefore a replica has to reach the WAL
         position sampled after its walsender was seen counting for commits, see :meth:`_participates`. It is not a
-        proof that commits wait for synchronous replication by then. The first admission completes when the ``/sync``
-        key lists the required number of admitted replicas and its quorum reflects ``synchronous_standby_names``.
+        proof that commits wait for synchronous replication by then. Nothing is admitted until monitoring sees the
+        value that Patroni requested. The first admission completes when the ``/sync`` key lists the required number
+        of admitted replicas and its quorum reflects ``synchronous_standby_names``.
 
         :param cluster: current cluster topology from DCS
         :param replica_list: collection of replicas that we want to evaluate.
         """
+        # with a value left by quorum commit, listed replicas didn't have to acknowledge each commit
+        left_by_quorum_commit = not global_config.is_quorum_commit_mode\
+            and self._ssn_data.num < len(self._ssn_data.members)
+
         # Invalidate the evidence of a replica that doesn't count for commits, unless the /sync key lists the admitted
-        # replica. Do it before the WAL position is queried, which might fail.
+        # replica and the value wasn't left by quorum commit. Before the WAL position is queried, which might fail.
         participating = CaseInsensitiveSet([r.application_name for r in replica_list if self._participates(r)])
         for name in list(self._replica_targets.keys()):
-            if name not in participating and (name not in self._ready_replicas or not cluster.sync.matches(name)):
+            if name not in participating\
+                    and (name not in self._ready_replicas or not cluster.sync.matches(name) or left_by_quorum_commit):
                 self._ready_replicas.pop(name, None)
                 self._replica_targets[name] = (None, 0)
 
+        applied = self._synchronous_standby_names == (self._postgresql.config.requested_synchronous_standby_names or '')
         wal_position: Optional[int] = None  # read at most once, when the first new target is needed
         for replica in replica_list:
             name = replica.application_name
             if self._ready_replicas.get(name, replica.pid) != replica.pid:  # a new connection has to be admitted again
                 del self._ready_replicas[name]
-            if name in self._ready_replicas or name not in self._ssn_data.members:
+            if not applied or name in self._ready_replicas or name not in self._ssn_data.members:
                 continue
             pid, lsn = self._replica_targets.get(name, (None, 0))  # a missing target is like an invalidated one
             if pid != replica.pid and name in participating:
@@ -441,9 +453,10 @@ END;$$""")
             if pid == replica.pid and replica.lsn >= lsn:  # the current connection reached its own target
                 self._ready_replicas[name] = replica.pid
 
-        # targets stay authoritative until then, e.g. if updating the /sync key failed and synchronous_commit changed
+        # targets stay authoritative until then, e.g. if updating the /sync key failed and synchronous_commit changed,
+        # and while a value left by quorum commit is in place, because the regular checks trust the /sync key
         numsync = min(self._ssn_data.num, len(self._ssn_data.members))
-        if self._ssn_data.members and self._sync_key_reflects_value(cluster)\
+        if self._ssn_data.members and not left_by_quorum_commit and self._sync_key_reflects_value(cluster)\
                 and len(CaseInsensitiveSet(cluster.sync.voters) & self._ready_replicas.keys()) >= numsync:
             self._first_admission = False
 
@@ -466,9 +479,16 @@ END;$$""")
         :param cluster: current cluster topology from DCS
         :param replica_list: collection of replicas that we want to evaluate.
         """
-        if replica_list.sort_col != self._ready_lsn_column:  # e.g. reaching write_lsn doesn't prove a flush
-            self._ready_lsn_column = replica_list.sort_col
+        # reaching write_lsn doesn't prove a flush, but reaching replay_lsn does
+        if _LSN_COLUMNS.index(replica_list.sort_col) > _LSN_COLUMNS.index(self._ready_lsn_column):
             self._ready_replicas.clear()
+        self._ready_lsn_column = replica_list.sort_col
+        # readiness doesn't carry over: quorum standbys can miss commits, and without quorum commit /sync is trusted
+        if self._ready_quorum_commit != global_config.is_quorum_commit_mode:
+            self._ready_replicas.clear()
+            # invalidated, not removed: without an entry the quorum commit branch would use _primary_flush_lsn
+            self._replica_targets.update({name: (None, 0) for name in self._replica_targets})
+        self._ready_quorum_commit = global_config.is_quorum_commit_mode
         if self._first_admission:
             return self._process_first_admission(cluster, replica_list)
         for replica in replica_list:
@@ -576,6 +596,13 @@ END;$$""")
         if sync_strict:
             sync = [SYNC_STRICT_PLACEHOLDER]
         else:
+            # PostgreSQL applies the requested value even if monitoring never sees it
+            self._first_admission = self._first_admission or not sync
+            if self._first_admission:  # replicas that the value doesn't list lose their evidence
+                listed = CaseInsensitiveSet(sync)
+                for name in [name for name in self._ready_replicas if name not in listed]:
+                    del self._ready_replicas[name]
+                self._replica_targets.update({name: (None, 0) for name in self._replica_targets if name not in listed})
             sync = [quote_standby_name(x) for x in sorted(sync)]
 
         if self._postgresql.supports_multiple_sync and len(sync) > 1:

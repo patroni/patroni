@@ -2782,6 +2782,10 @@ class TestHa(PostgresInit):
             return True
 
         self.p.config.set_synchronous_standby_names = Mock(side_effect=set_synchronous_standby_names)
+        patcher = patch.object(ConfigHandler, 'requested_synchronous_standby_names',
+                               PropertyMock(side_effect=lambda: state['synchronous_standby_names']))
+        self.addCleanup(patcher.stop)
+        patcher.start()
         self.ha.dcs.write_sync_state = Mock(side_effect=lambda leader, voters, quorum, version:
                                             SyncState(1, leader, ','.join(sorted(voters)), quorum))
         return state
@@ -2868,6 +2872,35 @@ class TestHa(PostgresInit):
                 self.assertEqual(self.ha.dcs.write_sync_state.call_args_list,
                                  [(('leader', CaseInsensitiveSet(), 0), {'version': 0}),
                                   (('leader', CaseInsensitiveSet('ab' + standby), 1), {'version': 1})])
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    def test__process_multisync_replication_first_admission_after_quorum(self):
+        # With emulated quorum commit b reached its target as a potential standby, but a acknowledged commits alone.
+        # PostgreSQL applied 1 (b), requested with quorum commit after a was gone, before quorum commit was disabled.
+        state = self._setup_quorum_replication('', 0, '')
+        self.p._major_version = 90600
+        leader = self.ha.cluster.leader
+        members = self.ha.cluster.members + [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'ab']
+        self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(0, 'leader', None, 0))
+        mock_write_sync = self.ha.dcs.write_sync_state = Mock(return_value=None)  # someone else updated it
+        quorum_commit = PropertyMock(return_value=True)
+        with patch.object(global_config.__class__, 'is_quorum_commit_mode', quorum_commit), \
+                patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state.get(name)):
+            state.update(wal_position=100, pg_stat_replication=[
+                {'pid': 97, 'application_name': 'a', 'sync_state': 'sync', 'flush_lsn': 100},
+                {'pid': 98, 'application_name': 'b', 'sync_state': 'potential', 'flush_lsn': 100}])
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_once_with('1 (a,b)')
+
+            # Without quorum commit the sync standby b has to reach a new target
+            quorum_commit.return_value = False
+            state.update(synchronous_standby_names='1 (b)', wal_position=200, pg_stat_replication=[
+                {'pid': 98, 'application_name': 'b', 'sync_state': 'sync', 'flush_lsn': 100}])
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_with('b')
+            state['pg_stat_replication'][0]['flush_lsn'] = 150
+            self.ha.process_sync_replication()
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet('ab'), 1, version=0)
 
     @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
     @patch.object(global_config.__class__, 'synchronous_node_count', PropertyMock(return_value=2))
