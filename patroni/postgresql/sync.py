@@ -203,6 +203,7 @@ class _Replica(NamedTuple):
     :ivar sync_state: possible values are: ``async``, ``potential``, ``quorum``, and ``sync``.
     :ivar lsn: ``write_lsn``, ``flush_lsn``, or ``replay_lsn``, depending on the value of ``synchronous_commit`` GUC.
     :ivar nofailover: whether the corresponding member has ``nofailover`` tag set to ``True``.
+    :ivar site: site of the corresponding member, ``None`` if it is not set.
     """
     pid: int
     application_name: str
@@ -426,13 +427,21 @@ END;$$""")
 
     @staticmethod
     def pick_replicas_site_balanced(current_site: str, replicas: List[_Replica]) -> List[_Replica]:
+        """Order *replicas* round-robin across sites, for the ``balanced`` mode of ``synchronous_cross_site``.
+
+        The first replica of each remote site comes first, then the first replica of *current_site*, then the second
+        replica of each remote site, and so on. Remote sites are ordered by their first replica in *replicas*.
+        Replicas without a site are added at the end.
+
+        :param current_site: site of the primary.
+        :param replicas: replicas sorted by preference.
+
+        :returns: *replicas* in the round-robin order, keeping their order within each site.
+        """
         site_replicas: OrderedDict[str, List[_Replica]] = OrderedDict()
         for replica in replicas:
             site_replicas.setdefault(replica.site or '', []).append(replica)
 
-        # Create selection order: pick one from each remote site, then local, then repeat.
-        # Nodes with site not defined are added at the end.
-        # Remote sites are ordered by their top replica, because *replicas* are sorted by priority.
         remote_lists = [val for site, val in site_replicas.items() if site not in (current_site, '')]
         all_iters = remote_lists + [site_replicas.get(current_site, [])]
         result = [replica for vals in zip_longest(*all_iters) for replica in vals if replica is not None]

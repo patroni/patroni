@@ -2945,6 +2945,21 @@ class TestHa(PostgresInit):
             "Synchronous standbys %s don't satisfy synchronous_cross_site=%s, %s %s from /sync",
             ['old_primary'], 'local_only', 'failed to remove', ['expired', 'old_primary'])
 
+        # With quorum 0 every voter has every commit, so in quorum mode only the voter from another site is removed.
+        mock_write_sync.reset_mock()
+        mock_write_sync.return_value = SyncState(1, 'leader', 'local_replica', 0)
+        set_sync.reset_mock()
+        dcs_state = SyncState(0, 'leader', 'local_replica,old_primary', 0)
+        replication_state = _SyncState('quorum', 2, CaseInsensitiveSet(dcs_state.voters),
+                                       CaseInsensitiveSet(), CaseInsensitiveSet())
+        with patch.object(global_config.__class__, 'sync_cross_site_mode',
+                          PropertyMock(return_value=SyncCrossSiteMode.LOCAL_ONLY)), \
+                patch.object(global_config.__class__, 'min_synchronous_nodes', PropertyMock(return_value=1)), \
+                patch.object(self.ha, 'quorum_commit_mode_is_active', Mock(return_value=True)):
+            self.ha._handle_synchronous_strict_mode(dcs_state, replication_state)
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet(['local_replica']), 0, version=0)
+        set_sync.assert_called_once_with(CaseInsensitiveSet(['local_replica']), 1)
+
     def _setup_quorum_replication(self, voters, quorum, synchronous_standby_names):
         self.p._major_version = 150000
         self.p.name = 'leader'

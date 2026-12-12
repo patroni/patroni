@@ -50,6 +50,20 @@ WHITESPACE_RE = re.compile(r'[ \t\n\r]*', re.VERBOSE | re.MULTILINE | re.DOTALL)
 
 
 class SyncCrossSiteMode(str, Enum):
+    """Possible values of ``synchronous_cross_site``, which controls the sites of synchronous standbys.
+
+    Sites are compared with the site of the primary, see :ref:`site_awareness_synchronous` for details.
+
+    :cvar ANY: replicas from any site.
+    :cvar BALANCED: replicas picked round-robin across sites.
+    :cvar LOCAL_ONLY: only replicas from the site of the primary.
+    :cvar REMOTE_ONLY: only replicas from other sites.
+    :cvar PREFER_LOCAL: replicas from the site of the primary, padded with replicas from other sites if there are
+        not enough.
+    :cvar PREFER_REMOTE: replicas from other sites, padded with replicas from the site of the primary if there are
+        not enough.
+    """
+
     ANY = 'any'
     BALANCED = 'balanced'
     LOCAL_ONLY = 'local_only'

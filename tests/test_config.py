@@ -464,4 +464,14 @@ class TestConfig(unittest.TestCase):
         config = {'synchronous_mode': True, 'synchronous_cross_site': 'invalid'}
         cluster = get_cluster_initialized_with_only_leader(cluster_config=ClusterConfig(1, config, 1))
         test_config = global_config.from_cluster(cluster)
-        self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+        with self.assertLogs('patroni.global_config', level='WARNING') as logs:
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+            # the invalid value is logged again after it was changed
+            config = {'synchronous_mode': True, 'synchronous_cross_site': 'Remote_Only'}
+            test_config.update(get_cluster_initialized_with_only_leader(cluster_config=ClusterConfig(2, config, 2)))
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.REMOTE_ONLY)
+            test_config.update(cluster)
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+        self.assertEqual(logs.output, 2 * ["WARNING:patroni.global_config:"
+                                           "Invalid value of synchronous_cross_site: 'invalid', defaulting to 'any'"])

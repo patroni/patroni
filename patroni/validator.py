@@ -1101,6 +1101,10 @@ def validate_watchdog_mode(value: Any) -> None:
 
 
 def validate_sync_cross_site(value: Any) -> None:
+    """Validate ``synchronous_cross_site`` configuration option.
+
+    :param value: value of ``synchronous_cross_site`` to be validated, compared case-insensitively.
+    """
     assert_(value.lower() in [a.value for a in SyncCrossSiteMode.__members__.values()])
 
 
