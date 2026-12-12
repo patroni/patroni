@@ -719,7 +719,10 @@ class ConfigHandler(object):
         if not member or not member.conn_url or member.name == self._postgresql.name:
             return None
         ret = member.conn_kwargs(self.replication)
-        ret['application_name'] = self._postgresql.name
+        if isinstance(member, RemoteMember):
+            ret['application_name'] = member.application_name or self._postgresql.name
+        else:
+            ret['application_name'] = self._postgresql.name
         ret.setdefault('sslmode', 'prefer')
         if self._postgresql.major_version >= AUTH_ALLOWED_PARAMETERS_VERSIONS['gssencmode']:
             ret.setdefault('gssencmode', 'prefer')

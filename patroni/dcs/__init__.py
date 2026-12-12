@@ -352,6 +352,7 @@ class RemoteMember(Member):
 
     ALLOWED_KEYS: Tuple[str, ...] = (
         'primary_slot_name',
+        'application_name',
         'create_replica_methods',
         'restore_command',
         'archive_cleanup_command',
