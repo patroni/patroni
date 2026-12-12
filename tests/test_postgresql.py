@@ -393,6 +393,8 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertIsNone(self.p.checkpoint())
         self.assertEqual(self.p.checkpoint(timeout=10), 'not accessible or not healthy')
 
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
+    @patch.object(MockPostmaster, 'create_time', Mock(return_value=1234567), create=True)
     @patch('patroni.postgresql.config.mtime', mock_mtime)
     @patch('patroni.postgresql.config.ConfigHandler._get_pg_settings')
     def test_check_recovery_conf(self, mock_get_pg_settings):
@@ -444,6 +446,8 @@ class TestPostgresql(BaseTestPostgresql):
                 self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
 
     @patch('patroni.postgresql.config.mtime', mock_mtime)
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
+    @patch.object(MockPostmaster, 'create_time', Mock(return_value=1234567), create=True)
     @patch('patroni.postgresql.config.ConfigHandler._get_pg_settings')
     def test_recovery_params_match(self, mock_get_pg_settings):
         mock_get_pg_settings.return_value = {
@@ -478,6 +482,21 @@ class TestPostgresql(BaseTestPostgresql):
         mock_get_pg_settings.side_effect = PostgresConnectionException('')
         with patch('patroni.postgresql.config.mtime', mock_mtime):
             self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
+            with patch.object(Postgresql, 'is_running', Mock(return_value=MockPostmaster())) as mock_is_running:
+                # Postgres was stopped while we were querying it, it must not be started
+                def stop_postgres(*args):
+                    mock_is_running.return_value = None
+                    raise PostgresConnectionException('')
+
+                mock_get_pg_settings.side_effect = stop_postgres
+                self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+                # Postgres is already stopped, we don't even try to query it
+                mock_get_pg_settings.reset_mock()
+                self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+                mock_get_pg_settings.assert_not_called()
+                # Config files changed, therefore current values are unknown
+                self.assertFalse(self.p.config.recovery_params_match(None))
+            mock_get_pg_settings.side_effect = PostgresConnectionException('')
 
         # Config files didn't change, but postgres crashed or in crash recovery
         with patch.object(MockPostmaster, 'create_time', Mock(return_value=1234568), create=True):
@@ -491,6 +510,7 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
 
     @patch.object(Postgresql, 'major_version', PropertyMock(return_value=100000))
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
     @patch.object(Postgresql, 'primary_conninfo', Mock(return_value='host=1'))
     def test__read_recovery_params_pre_v12(self):
         self.p.config.write_recovery_conf({'standby_mode': 'off', 'primary_conninfo': {'password': 'foo'}})
@@ -755,6 +775,21 @@ class TestPostgresql(BaseTestPostgresql):
         task.reset()
         task.cancel()
         self.assertFalse(self.p.promote(0, task))
+
+    def test_notify_peers_after_requesting_promotion(self):
+        notify = Mock()
+        self.p.set_role(PostgresqlRole.REPLICA)
+
+        def confirm_promotion(_):
+            notify.assert_called_once_with()
+            self.assertEqual(self.p.role, PostgresqlRole.PROMOTED)
+            return True
+
+        with patch.object(self.p, 'pg_ctl', side_effect=(False, True)), \
+                patch.object(self.p, '_wait_promote', side_effect=confirm_promotion):
+            self.assertFalse(self.p.promote(0, CriticalTask(), after_promote=notify))
+            notify.assert_not_called()
+            self.assertTrue(self.p.promote(0, CriticalTask(), after_promote=notify))
 
     def test_timeline_wal_position(self):
         self.assertEqual(self.p.timeline_wal_position(), (1, 2, 1, 1, 1))
@@ -1257,6 +1292,10 @@ class TestPostgresql(BaseTestPostgresql):
 
     def test_replica_cached_timeline(self):
         self.assertEqual(self.p.replica_cached_timeline(2), 3)
+        self.p._major_version = 190000
+        with patch.object(Postgresql, '_query', Mock(side_effect=[[(4,)], PostgresConnectionException('')])):
+            self.assertEqual(self.p.replica_cached_timeline(2), 4)
+            self.assertIsNone(self.p.replica_cached_timeline(2))
 
     def test_get_primary_timeline(self):
         self.assertEqual(self.p.get_primary_timeline(), 1)
@@ -1328,6 +1367,7 @@ class TestPostgresql(BaseTestPostgresql):
             ("allow_in_place_tablespaces", 'true', 130008),
             ("restrict_nonsystem_relation_kind", 'view', 160005),
             ('fork_specific_param', 'no_validation_file', 170001),
+            ('compute_query_id', 'regress', 140003),
         )
         for i in not_none_values:
             self.assertIsNotNone(
@@ -1338,6 +1378,7 @@ class TestPostgresql(BaseTestPostgresql):
             ("archive_cleanup_command", 'foo', 160003, False),  # name, value, version, unexpected param
             ("allow_in_place_tablespaces", 'true', 130005, True),
             ("restrict_nonsystem_relation_kind", 'view', 160001, True),
+            ('compute_query_id', 'regress', 140002, False),
         )
         for i in none_values:
             self.assertIsNone(
@@ -1613,6 +1654,11 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertNotIn('WHERE NOT temporary', self.p.cluster_info_query)
         self.p._major_version = 180000
         self.assertIn('WHERE NOT temporary AND (NOT failover OR NOT synced)', self.p.cluster_info_query)
+        self.p.set_role(PostgresqlRole.STANDBY_LEADER)
+        self.assertIn('_replay_paused(), timeline_id, CASE', self.p.cluster_info_query)
+        self.p._major_version = 190000
+        self.assertIn('_replay_paused(), last_replayed_tli, CASE', self.p.cluster_info_query)
+        self.assertTrue(self.p.cluster_info_query.endswith('_wal_receiver(), pg_catalog.pg_stat_get_recovery()'))
 
     @patch.object(Postgresql, 'is_primary', Mock(return_value=False))
     @patch.object(Postgresql, '_query', Mock(return_value=[('primary_conninfo', 'host=a port=5433 passfile=/blabla')]))

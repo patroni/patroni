@@ -861,6 +861,8 @@ class ConfigHandler(object):
             return None, False
 
         try:
+            if not postmaster_ctime:  # Postgres isn't running, the query would only fail after retries
+                raise PostgresConnectionException('postgres is not running')
             values = self._get_pg_settings(self._recovery_parameters_to_compare).values()
             values = CaseInsensitiveDict({p[0]: [p[1], p[4] == 'postmaster', p[5]] for p in values})
             self._postgresql_conf_mtime = pg_conf_mtime
@@ -1041,6 +1043,12 @@ class ConfigHandler(object):
         """Returns a tuple. The first boolean element indicates that recovery params don't match
            and the second is set to `True` if the restart is required in order to apply new values"""
         changed = self._get_changed_recovery_params(member)
+        # Postgres could have been stopped since the is_healthy() check, maybe while we were reading recovery params.
+        # Reporting a change would make follow() start it, but in pause it must stay stopped, and otherwise recover()
+        # will start it on the next cycle.
+        if not self._postgresql.is_running():
+            return False, False
+
         if changed is None:
             return True, True
 
@@ -1496,6 +1504,14 @@ class ConfigHandler(object):
         :returns: ``True`` if value was updated, ``None`` otherwise.
         """
         return self._set_server_parameter('synchronous_standby_names', value, reload=True) or None
+
+    @property
+    def requested_synchronous_standby_names(self) -> Optional[str]:
+        """Get ``synchronous_standby_names`` value that Patroni writes to ``postgresql.conf``.
+
+        :returns: the value, if any, otherwise ``None``.
+        """
+        return self._server_parameters.get('synchronous_standby_names')
 
     def set_synchronized_standby_slots(self, value: Optional[str], reload: bool = False) -> bool:
         """Update ``synchronized_standby_slots`` parameter.

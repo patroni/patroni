@@ -243,7 +243,8 @@ class Postgresql(ClusterSite):
         3. for replicas we query pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), and  pg_is_wal_replay_paused()
         4. for v9.6+ we query primary_slot_name and primary_conninfo from pg_stat_get_wal_receiver()
         5. for v11+ with permanent logical slots we query from pg_replication_slots and aggregate the result
-        6. for standby_leader node running v9.6+ we also query pg_control_checkpoint to fetch timeline_id
+        6. for standby_leader node running v9.6+ we also query pg_control_checkpoint to fetch timeline_id,
+           or pg_stat_get_recovery to fetch last_replayed_tli on v19+
         7. if sync replication is enabled we query pg_stat_replication and aggregate the result.
            In addition to that we get current values of synchronous_commit and synchronous_standby_names GUCs.
 
@@ -273,7 +274,10 @@ class Postgresql(ClusterSite):
             extra = (", CASE WHEN latest_end_lsn IS NULL THEN NULL ELSE received_tli END, {0}, slot_name, "
                      "conninfo, status, {1} FROM pg_catalog.pg_stat_get_wal_receiver()").format(written_lsn, extra)
             if self.role == PostgresqlRole.STANDBY_LEADER:
-                extra = "timeline_id" + extra + ", pg_catalog.pg_control_checkpoint()"
+                if self._major_version >= 190000:
+                    extra = "last_replayed_tli" + extra + ", pg_catalog.pg_stat_get_recovery()"
+                else:
+                    extra = "timeline_id" + extra + ", pg_catalog.pg_control_checkpoint()"
             else:
                 extra = "0" + extra
         else:
@@ -1256,6 +1260,11 @@ class Postgresql(ClusterSite):
             yield cur
 
     def get_replica_timeline(self) -> Optional[int]:
+        if self._major_version >= 190000:
+            try:
+                return self._query('SELECT last_replayed_tli FROM pg_catalog.pg_stat_get_recovery()')[0][0]
+            except Exception:
+                return logger.exception('Can not fetch local timeline from pg_stat_recovery')
         try:
             with self.get_replication_connection_cursor(**self.config.local_replication_address) as cur:
                 cur.execute('IDENTIFY_SYSTEM')
@@ -1381,13 +1390,16 @@ class Postgresql(ClusterSite):
             logger.error('Exception when calling `%s`: %r', cmd, e)
 
     def promote(self, wait_seconds: int, task: CriticalTask,
-                before_promote: Optional[Callable[..., Any]] = None) -> Optional[bool]:
+                before_promote: Optional[Callable[..., Any]] = None,
+                after_promote: Optional[Callable[[], None]] = None) -> Optional[bool]:
         """Request promotion and wait for PostgreSQL to leave recovery.
 
         :param wait_seconds: seconds to wait for confirmation after ``pg_ctl promote`` succeeds.
         :param task: critical task used to check cancellation and record the result of the ``pre_promote`` hook.
         :param before_promote: optional callback invoked without arguments after the hook succeeds and before issuing
                        the promotion command.
+        :param after_promote: optional callback invoked after ``pg_ctl promote -W`` succeeds and before waiting for
+                       PostgreSQL to leave recovery.
         :returns: ``True`` if already promoted or promotion is confirmed, ``False`` if refused, cancelled, or failed,
               or ``None`` if promotion was requested but not confirmed in time.
         """
@@ -1422,6 +1434,8 @@ class Postgresql(ClusterSite):
         ret = not self.stopping() and self.pg_ctl('promote', '-W')
         if ret:
             self.set_role(PostgresqlRole.PROMOTED)
+            if after_promote is not None:
+                after_promote()
             self.call_nowait(CallbackAction.ON_ROLE_CHANGE)
             ret = self._wait_promote(wait_seconds)
         return ret
@@ -1436,7 +1450,8 @@ class Postgresql(ClusterSite):
 
         :returns: a tuple composed of 5 integers representing timeline, ``pg_current_wal_lsn()`` position
             on primary/the biggest value among receive and replay LSN on replicas, ``pg_control_checkpoint()``
-            value on a standby leader, receive and replay LSN on replicas (if available).
+            (``pg_stat_get_recovery()`` on v19+) timeline on a standby leader, receive and replay LSN on replicas
+            (if available).
         """
         # This method could be called from different threads (simultaneously with some other `_query` calls).
         # If it is called not from main thread we will create a new cursor to execute statement.

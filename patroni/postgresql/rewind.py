@@ -194,7 +194,7 @@ class Rewind(object):
 
     def _get_local_timeline_lsn(self) -> Tuple[Optional[bool], Optional[int], Optional[int]]:
         in_recovery = timeline = lsn = None
-        if self._postgresql.is_running():  # if postgres is running - get timeline from replication connection
+        if self._postgresql.is_running():  # get timeline from pg_stat_recovery (v19+) or replication connection
             try:
                 timeline = self._postgresql.get_replica_timeline()
                 lsn = self._postgresql.replay_lsn()

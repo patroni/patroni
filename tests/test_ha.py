@@ -25,13 +25,14 @@ from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.postgresql.postmaster import PostmasterProcess
 from patroni.postgresql.rewind import Rewind, REWIND_STATUS
 from patroni.postgresql.slots import SlotsHandler
-from patroni.postgresql.sync import _SyncState
+from patroni.postgresql.sync import _SyncState, parse_sync_standby_names
 from patroni.thread_pool import PatroniThreadPoolExecutor
 from patroni.utils import SyncCrossSiteMode, tzutc
 from patroni.watchdog import Watchdog
 
 from . import MockPostmaster, PostgresInit, psycopg_connect, requests_get
 from .test_etcd import etcd_read, etcd_write, socket_getaddrinfo
+from .test_sync import checkpointer_jobs
 
 SYSID = '12345678901'
 
@@ -226,8 +227,10 @@ def run_async(self, action, func, args=()):
 @patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=False))
 @patch('patroni.async_executor.AsyncExecutor.run_async', run_async)
 @patch('patroni.thread_pool.get_executor', Mock(return_value=PatroniThreadPoolExecutor(max_workers=3)))
+@checkpointer_jobs()  # checkpointer checks succeed at once
 @patch('subprocess.call', Mock(return_value=0))
 @patch('time.sleep', Mock())
+@patch.object(Ha, '_FOLLOW_WAIT', 0)
 class TestHa(PostgresInit):
 
     @patch('socket.getaddrinfo', socket_getaddrinfo)
@@ -2480,8 +2483,51 @@ class TestHa(PostgresInit):
         with patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=True)):
             self.ha.watch(0)
 
+    def test_notify_new_leader(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.p.name = 'leader'
+        self.ha.cluster.members.append(Member(0, 'no-api', 0, {}))
+        peer = self.ha.cluster.members[1]
+        for name, tags in (
+            ('archive-only', {'nostream': True}),
+            ('cascading', {'replicatefrom': peer.name}),
+            ('explicit-leader', {'replicatefrom': self.p.name}),
+            ('missing-upstream', {'replicatefrom': 'missing'}),
+            ('self-upstream', {'replicatefrom': 'self-upstream'}),
+        ):
+            self.ha.cluster.members.append(Member(0, name, 0, {'api_url': peer.api_url, 'tags': tags}))
+
+        with patch('patroni.thread_pool.get_executor') as executor, \
+                patch.object(self.ha.patroni, 'request') as request:
+            self.ha._notify_new_leader()
+            wakeups = [args for args, _ in executor.return_value.submit.call_args_list]
+            self.assertCountEqual([member.name for _, member in wakeups],
+                                  [peer.name, 'explicit-leader', 'missing-upstream', 'self-upstream'])
+            request.assert_not_called()
+            for send, member in wakeups:
+                send(member)
+                request.assert_called_with(member, 'POST', 'wakeup', timeout=2, retries=0)
+            request.side_effect = Exception('connection refused')
+            send(member)  # errors are only logged
+
     def test_wakeup(self):
         self.ha.wakeup()
+
+    def test_new_leader_wakeup(self):
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.ha.new_leader_wakeup()
+        self.assertTrue(self.e.event.is_set())
+        with patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=True)):
+            self.ha.run_cycle()
+        self.assertTrue(self.ha._new_leader_wakeup.is_set())  # an asynchronous demote could be waiting for it
+
+        self.ha.load_cluster_from_dcs.side_effect = self.ha.new_leader_wakeup
+        self.ha.run_cycle()
+        self.assertTrue(self.ha._new_leader_wakeup.is_set())  # the DCS read could miss the new leader
+
+        self.ha.load_cluster_from_dcs.side_effect = None
+        self.ha.run_cycle()
+        self.assertFalse(self.ha._new_leader_wakeup.is_set())
 
     def test_shutdown_leaves_paused_or_aborted_node_alone(self):
         self.p.stop = self.p.shutdown_fence = self.ha.watchdog.disable = Mock(side_effect=AssertionError)
@@ -2974,6 +3020,10 @@ class TestHa(PostgresInit):
             return True
 
         self.p.config.set_synchronous_standby_names = Mock(side_effect=set_synchronous_standby_names)
+        patcher = patch.object(ConfigHandler, 'requested_synchronous_standby_names',
+                               PropertyMock(side_effect=lambda: state['synchronous_standby_names']))
+        self.addCleanup(patcher.stop)
+        patcher.start()
         self.ha.dcs.write_sync_state = Mock(side_effect=lambda leader, voters, quorum, version:
                                             SyncState(1, leader, ','.join(sorted(voters)), quorum))
         return state
@@ -2982,6 +3032,17 @@ class TestHa(PostgresInit):
     def _quorum_replicas(**flush_lsn):
         return [{'pid': ord(name), 'application_name': name, 'sync_state': 'quorum', 'flush_lsn': lsn}
                 for name, lsn in flush_lsn.items()]
+
+    @staticmethod
+    def _walsenders(state):
+        def cluster_info_state_get(name):
+            if name != 'pg_stat_replication':
+                return state.get(name)
+            ssn = parse_sync_standby_names(state['synchronous_standby_names'])  # walsenders apply it at once
+            sync_state = 'quorum' if ssn.sync_type == 'quorum' else 'sync'
+            return [dict(r, sync_state=sync_state if r['application_name'] in ssn.members else 'async')
+                    for r in state['pg_stat_replication']]
+        return patch.object(Postgresql, '_cluster_info_state_get', side_effect=cluster_info_state_get)
 
     @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
     @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
@@ -3049,6 +3110,109 @@ class TestHa(PostgresInit):
                 self.assertEqual(self.ha.dcs.write_sync_state.call_args_list,
                                  [(('leader', CaseInsensitiveSet(), 0), {'version': 0}),
                                   (('leader', CaseInsensitiveSet('ab' + standby), 1), {'version': 1})])
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    def test__process_multisync_replication_first_admission_after_quorum(self):
+        # With emulated quorum commit b reached its target as a potential standby, but a acknowledged commits alone.
+        # PostgreSQL applied 1 (b), requested with quorum commit after a was gone, before quorum commit was disabled.
+        state = self._setup_quorum_replication('', 0, '')
+        self.p._major_version = 90600
+        leader = self.ha.cluster.leader
+        members = self.ha.cluster.members + [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'ab']
+        self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(0, 'leader', None, 0))
+        mock_write_sync = self.ha.dcs.write_sync_state = Mock(return_value=None)  # someone else updated it
+        quorum_commit = PropertyMock(return_value=True)
+        with patch.object(global_config.__class__, 'is_quorum_commit_mode', quorum_commit), \
+                patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state.get(name)):
+            state.update(wal_position=100, pg_stat_replication=[
+                {'pid': 97, 'application_name': 'a', 'sync_state': 'sync', 'flush_lsn': 100},
+                {'pid': 98, 'application_name': 'b', 'sync_state': 'potential', 'flush_lsn': 100}])
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_once_with('1 (a,b)')
+
+            # Without quorum commit the sync standby b has to reach a new target
+            quorum_commit.return_value = False
+            state.update(synchronous_standby_names='1 (b)', wal_position=200, pg_stat_replication=[
+                {'pid': 98, 'application_name': 'b', 'sync_state': 'sync', 'flush_lsn': 100}])
+            self.ha.process_sync_replication()
+            self.p.config.set_synchronous_standby_names.assert_called_with('b')
+            state['pg_stat_replication'][0]['flush_lsn'] = 150
+            self.ha.process_sync_replication()
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet('ab'), 1, version=0)
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'synchronous_node_count', PropertyMock(return_value=2))
+    def test__process_multisync_replication_first_admission_recheck(self):
+        state = self._setup_quorum_replication('', 0, '')
+        state['synchronous_commit'] = 'remote_write'
+        leader = self.ha.cluster.leader
+        members = self.ha.cluster.members + [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'ab']
+        self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(0, 'leader', None, 0))
+        mock_write_sync = self.ha.dcs.write_sync_state
+        a = {'pid': 97, 'application_name': 'a', 'write_lsn': 100, 'flush_lsn': 100}
+        b = {'pid': 98, 'application_name': 'b', 'write_lsn': 100, 'flush_lsn': 100}
+        with self._walsenders(state):
+            state.update(wal_position=100, pg_stat_replication=[a, b])
+            self.ha.process_sync_replication()
+            self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(1, 'leader', 'a,b', 0))
+
+            # b was restored at 200 and is removed from the /sync key. It writes WAL up to its target before the
+            # recheck, but adding it back is rejected, because someone else updated the /sync key.
+            state['wal_position'] = 200
+            a.update(write_lsn=200, flush_lsn=200)
+            b.update(pid=99, write_lsn=150)
+            accept = mock_write_sync.side_effect
+            mock_write_sync.side_effect = [SyncState(2, 'leader', 'a', 0), None]
+            with patch('time.sleep', side_effect=lambda *args: b.update(write_lsn=200)):
+                self.ha.process_sync_replication()
+            mock_write_sync.side_effect = accept
+            self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(2, 'leader', 'a', 0))
+
+            # b has to flush WAL up to its target
+            state.update(synchronous_commit='on', wal_position=210)
+            self.ha.process_sync_replication()
+        self.assertEqual(mock_write_sync.call_args_list,
+                         [(('leader', CaseInsensitiveSet('ab'), 0), {'version': 0}),
+                          (('leader', CaseInsensitiveSet('a'), 0), {'version': 1}),
+                          (('leader', CaseInsensitiveSet('ab'), 0), {'version': 2})])
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'synchronous_node_count', PropertyMock(return_value=4))
+    def test__process_quorum_replication_first_admission_restored(self):
+        state = self._setup_quorum_replication('', 0, '')
+        leader = self.ha.cluster.leader
+        members = self.ha.cluster.members + [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'abcd']
+        self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(0, 'leader', None, 0))
+        mock_write_sync = self.ha.dcs.write_sync_state
+        with self._walsenders(state):
+            state.update(wal_position=100, pg_stat_replication=self._quorum_replicas(a=100, b=90, c=90, d=90))
+            self.ha.process_sync_replication()
+            self.ha.cluster = get_cluster(SYSID, leader, members, None, SyncState(1, 'leader', 'a,b,c,d', 3))
+            state.update(wal_position=110, pg_stat_replication=self._quorum_replicas(b=95, c=95, d=95))
+            self.ha.process_sync_replication()
+
+            # b, c, and d reached their targets, but the /sync key still has the quorum of a single admitted replica
+            accept = mock_write_sync.side_effect
+            mock_write_sync.side_effect = lambda *args, **kwargs: None  # someone else updated the /sync key
+            state.update(wal_position=120, pg_stat_replication=self._quorum_replicas(b=100, c=100, d=100))
+            self.ha.process_sync_replication()
+            mock_write_sync.side_effect = accept
+
+            # d is gone, c was restored and lacks WAL, it must not win the leader race alone
+            replicas = self._quorum_replicas(b=150, c=95)
+            replicas[1]['pid'] = 1
+            state.update(wal_position=150, pg_stat_replication=replicas)
+            self.ha.process_sync_replication()
+            self.assertEqual(mock_write_sync.call_count, 2)
+
+            replicas[1]['flush_lsn'] = 150
+            state['wal_position'] = 160
+            self.ha.process_sync_replication()
+        self.assertEqual(mock_write_sync.call_args_list,
+                         [(('leader', CaseInsensitiveSet('abcd'), 3), {'version': 0}),
+                          (('leader', CaseInsensitiveSet('bcd'), 0), {'version': 1}),
+                          (('leader', CaseInsensitiveSet('bc'), 0), {'version': 1})])
 
     def test_is_failover_possible(self):
         self.p._major_version = 140000  # supports_multiple_sync

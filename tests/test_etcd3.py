@@ -12,7 +12,7 @@ from patroni.dcs import get_dcs
 from patroni.dcs.etcd import DnsCachingResolver
 from patroni.dcs.etcd3 import AuthFailed, AuthOldRevision, base64_encode, Cluster, Etcd3, \
     Etcd3Client, Etcd3ClientError, Etcd3Error, InvalidAuthToken, PatroniEtcd3Client, \
-    RetryFailedError, Unavailable, Unknown, UnsupportedEtcdVersion, UserEmpty
+    PermissionDenied, RetryFailedError, Unavailable, Unknown, UnsupportedEtcdVersion, UserEmpty
 from patroni.interrupt import WatchInterrupted
 from patroni.postgresql.mpp import get_mpp
 
@@ -261,6 +261,22 @@ class TestPatroniEtcd3Client(BaseTestEtcd3):
         mock_urlopen.return_value.content = '{"code":9,"error":"etcdserver: authentication is not enabled"}'
         self.client.authenticate()
 
+    def test_authenticate_keeps_token(self):
+        self.client._token = 'old'
+        self.client._update_machines_cache = True  # the member list is refreshed before the authentication request
+        tokens = {}
+
+        def urlopen(pool, method, url, **kwargs):
+            if method == 'POST':
+                tokens[url.rsplit('/', 1)[1]] = kwargs['headers'].get('authorization')
+            if url.endswith('/auth/authenticate'):
+                tokens['concurrent'] = self.client._get_headers().get('authorization')
+            return mock_urlopen(pool, method, url, **kwargs)
+
+        with patch.object(urllib3.PoolManager, 'urlopen', urlopen):
+            self.assertTrue(self.client.authenticate())
+        self.assertEqual(tokens, {'list': 'old', 'authenticate': None, 'concurrent': 'old'})
+
     def test_start_watcher_registers_before_start(self):
         started = []
         with patch.object(Thread, 'start', lambda cache: started.append(self.client._kv_cache is cache)):
@@ -397,6 +413,10 @@ class TestEtcd3(BaseTestEtcd3):
         self.etcd3._last_lease_refresh = float('-inf')
         with patch.object(PatroniEtcd3Client, 'lease_keepalive', Mock(side_effect=Unknown)):
             self.assertFalse(self.etcd3.update_leader(cluster, '125'))
+        # Etcd refused to execute the request, the same as when Etcd isn't accessible
+        for exc in (InvalidAuthToken, AuthOldRevision, UserEmpty, PermissionDenied, AuthFailed):
+            with patch.object(PatroniEtcd3Client, 'lease_keepalive', Mock(side_effect=exc)):
+                self.assertRaises(Etcd3Error, self.etcd3.update_leader, cluster, '125')
 
     def test_take_leader(self):
         self.assertFalse(self.etcd3.take_leader())

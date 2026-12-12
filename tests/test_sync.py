@@ -1,18 +1,33 @@
 import os
 
+from concurrent.futures import Future
 from unittest.mock import Mock, patch, PropertyMock
 
 from patroni import global_config
 from patroni.collections import CaseInsensitiveSet
 from patroni.dcs import Cluster, ClusterConfig, Leader, Member, Status, SyncState
+from patroni.exceptions import PostgresConnectionException
 from patroni.postgresql import Postgresql, PostgresqlState
 from patroni.postgresql.config import ConfigHandler
 from patroni.postgresql.misc import PostgresqlRole
 from patroni.postgresql.slots import SlotsHandler
+from patroni.postgresql.sync import _verify_checkpointer
 
 from . import BaseTestPostgresql, mock_available_gucs, psycopg_connect
 
 
+def checkpointer_jobs(result=True):
+    def submit(*args):
+        pool.jobs.append(Future())
+        if result is not None:
+            pool.jobs[-1].set_result(result)
+        return pool.jobs[-1]
+    pool = Mock(jobs=[])
+    pool.get_executor.return_value.submit.side_effect = submit
+    return patch('patroni.postgresql.sync.thread_pool', pool)
+
+
+@checkpointer_jobs()  # checkpointer checks succeed at once
 @patch('subprocess.call', Mock(return_value=0))
 @patch('patroni.psycopg.connect', psycopg_connect)
 @patch.object(Postgresql, 'available_gucs', mock_available_gucs)
@@ -134,6 +149,82 @@ class TestSync(BaseTestPostgresql):
             self.assertEqual(self.s.current_state(self.cluster).sync_confirmed, CaseInsensitiveSet())
         mock_query.assert_not_called()
 
+    def test_current_state_lsn_column(self):
+        self.cluster.config.data['synchronous_node_count'] = 2
+        global_config.update(self.cluster)
+        members = [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'ab']
+        cluster = Cluster(True, self.cluster.config, self.leader, Status.empty(), members,
+                          None, SyncState(0, self.p.name, 'c', 0), None, None, None)  # no first admission
+        state = {'synchronous_standby_names': 'a', 'synchronous_commit': 'remote_apply'}
+
+        def confirmed(*replicas):  # (write_lsn, flush_lsn, replay_lsn) of a and b
+            state['pg_stat_replication'] = [{'pid': ord(name), 'application_name': name, 'sync_state': 'sync',
+                                             'write_lsn': lsn[0], 'flush_lsn': lsn[1], 'replay_lsn': lsn[2]}
+                                            for name, lsn in zip('ab', replicas)]
+            return self.s.current_state(cluster).sync_confirmed
+
+        with patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state[name]), \
+                patch.object(Postgresql, 'last_operation', Mock(return_value=100)) as mock_last_operation:
+            self.assertEqual(confirmed((100, 100, 100)), CaseInsensitiveSet('a'))
+
+            # b is added at 200, a replayed WAL and keeps its confirmation when flushing or writing it is enough
+            mock_last_operation.return_value = 200
+            state['synchronous_standby_names'] = '2 (a,b)'
+            for synchronous_commit in ('remote_apply', 'on', 'remote_write'):
+                state['synchronous_commit'] = synchronous_commit
+                self.assertEqual(confirmed((150, 150, 150), (150, 150, 150)), CaseInsensitiveSet('a'))
+
+            # b wrote WAL up to 200, but it has to flush it when synchronous_commit becomes on
+            self.assertEqual(confirmed((200, 200, 200), (200, 180, 180)), CaseInsensitiveSet('ab'))
+            state['synchronous_commit'] = 'on'
+            self.assertEqual(confirmed((200, 200, 200), (200, 180, 180)), CaseInsensitiveSet('a'))
+
+    def test_current_state_back_to_quorum(self):
+        members = [Member(0, 'b', 28, {'state': PostgresqlState.RUNNING})]
+        cluster = Cluster(True, self.cluster.config, self.leader, Status.empty(), members,
+                          None, SyncState(0, self.p.name, 'b', 1), None, None, None)
+        state = {}
+
+        def confirmed(*connections):  # (pid, lsn) of b
+            sync_state = 'quorum' if state['synchronous_standby_names'].startswith('ANY') else 'sync'
+            state['pg_stat_replication'] = [{'pid': pid, 'application_name': 'b', 'sync_state': sync_state,
+                                             'flush_lsn': lsn, 'replay_lsn': lsn} for pid, lsn in connections]
+            return self.s.current_state(cluster).sync_confirmed
+
+        # b acknowledged WAL up to 160 and is gone while quorum commit is disabled. In strict mode PostgreSQL applies
+        # 'b', and the restored b is ready at 150 only because the /sync key lists it. Patroni might restart meanwhile.
+        for restart in (False, True):
+            with self.subTest(restart=restart), \
+                    patch.object(Postgresql, '_cluster_info_state_get', side_effect=lambda name: state[name]), \
+                    patch.object(Postgresql, 'last_operation', Mock(return_value=160)) as mock_last_operation:
+                self.s.reset_state()
+                self.cluster.config.data['synchronous_mode'] = 'quorum'
+                global_config.update(self.cluster)
+                state.update(synchronous_standby_names='ANY 1 (b)', synchronous_commit='remote_apply')
+                self.assertEqual(confirmed((98, 160)), CaseInsensitiveSet('b'))
+
+                self.cluster.config.data['synchronous_mode'] = True
+                global_config.update(self.cluster)
+                self.assertEqual(confirmed(), CaseInsensitiveSet())
+                mock_last_operation.return_value = 205
+                state['synchronous_standby_names'] = 'b'
+                self.assertEqual(confirmed(), CaseInsensitiveSet())
+                if restart:
+                    self.s.reset_state()
+                self.assertEqual(confirmed((99, 150)), CaseInsensitiveSet('b'))
+
+                # b has to reach the position at which quorum commit noticed it, or after a restart that of the value
+                self.cluster.config.data['synchronous_mode'] = 'quorum'
+                global_config.update(self.cluster)
+                state['synchronous_commit'] = 'on'
+                mock_last_operation.return_value = 220
+                self.assertEqual(confirmed((99, 150)), CaseInsensitiveSet())
+                mock_last_operation.return_value = 240
+                state['synchronous_standby_names'] = 'ANY 1 (b)'
+                target = 205 if restart else 220
+                self.assertEqual(confirmed((99, target - 1)), CaseInsensitiveSet())
+                self.assertEqual(confirmed((99, target)), CaseInsensitiveSet('b'))
+
     def test_current_state_quorum_stricter(self):
         self.cluster.config.data['synchronous_mode'] = 'quorum'
         global_config.update(self.cluster)
@@ -212,6 +303,384 @@ class TestSync(BaseTestPostgresql):
             # The placeholder used by synchronous_mode_strict can't be confirmed, there is nothing to wait for
             state['synchronous_standby_names'] = 'ANY 1 (__patroni_strict_sync_replica_placeholder__)'
             self.assertEqual(current_state(), (CaseInsensitiveSet(), False))
+
+    def _first_admission(self, mode, major_version=140000, synchronous_node_count=1):
+        # confirmed() takes pg_stat_replication rows as (name, sync_state, flush_lsn, pid)
+        self.cluster.config.data.update(synchronous_mode=mode, synchronous_node_count=synchronous_node_count)
+        global_config.update(self.cluster)
+        self.p._major_version = major_version
+        members = [Member(0, name, 28, {'state': PostgresqlState.RUNNING}) for name in 'abc']
+        state = {'timeline': 1, 'synchronous_commit': 'on', 'synchronous_standby_names': '', 'wal_position': 90}
+        primary = {'wal_position': 90}  # the next query returns it, cached values might be older
+
+        def reset_cluster_info_state(*args):
+            state['wal_position'] = primary['wal_position']
+
+        for target, side_effect in (('_cluster_info_state_get', lambda name: state.get(name)),
+                                    ('reset_cluster_info_state', reset_cluster_info_state)):
+            patcher = patch.object(Postgresql, target, side_effect=side_effect)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        # Patroni requested the value that PostgreSQL uses, unless state['requested'] differs
+        requested = PropertyMock(side_effect=lambda: state.get('requested', state['synchronous_standby_names']))
+        patcher = patch.object(ConfigHandler, 'requested_synchronous_standby_names', requested)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+
+        def confirmed(*replicas, voters=None, quorum=0, replay_lsn=None):
+            state['pg_stat_replication'] = [{'pid': pid, 'application_name': name, 'sync_state': sync_state,
+                                             'flush_lsn': flush_lsn, 'replay_lsn': replay_lsn or flush_lsn}
+                                            for name, sync_state, flush_lsn, pid in replicas]
+            cluster = Cluster(True, self.cluster.config, self.leader, Status.empty(), members,
+                              None, SyncState(0, self.p.name, voters, quorum), None, None, None)
+            return self.s.current_state(cluster).sync_confirmed
+
+        self.assertEqual(confirmed(), CaseInsensitiveSet())
+        return state, primary, confirmed
+
+    def test_current_state_first_admission(self):
+        for mode, major_version, value, placeholder, participates in (
+                (True, 140000, 'a', '__patroni_strict_sync_replica_placeholder__', 'sync'),
+                ('quorum', 140000, 'ANY 1 (a)', 'ANY 1 (__patroni_strict_sync_replica_placeholder__)', 'quorum'),
+                ('quorum', 90600, '1 (a)', '1 (__patroni_strict_sync_replica_placeholder__)', 'potential')):
+            # the strict placeholder and the legacy '*' keep the first admission armed
+            for previous, sync_state in (('', ''), (placeholder, 'async'), ('*', 'sync')):
+                with self.subTest(mode=mode, major_version=major_version, previous=previous):
+                    self.s.reset_state()
+                    state, primary, confirmed = self._first_admission(mode, major_version)
+                    if previous:
+                        state['synchronous_standby_names'] = previous
+                        self.assertEqual(confirmed(('a', sync_state, 90, 1)), CaseInsensitiveSet())
+
+                    # The named value is noticed at 100, the walsender of a didn't apply it yet
+                    state.update(synchronous_standby_names=value, wal_position=100)
+                    primary['wal_position'] = 100
+                    self.assertEqual(confirmed(('a', 'async', 100, 1)), CaseInsensitiveSet())
+
+                    # a participates at 150 but the cached state was queried before, at 130
+                    state['wal_position'], primary['wal_position'] = 130, 150
+                    self.assertEqual(confirmed(('a', participates, 100, 1), voters='a'), CaseInsensitiveSet())
+                    state['wal_position'] = primary['wal_position'] = 170
+                    self.assertEqual(confirmed(('a', participates, 140, 1), voters='a'), CaseInsensitiveSet())
+
+                    # The target doesn't move with the primary
+                    state['wal_position'] = primary['wal_position'] = 180
+                    self.assertEqual(confirmed(('a', participates, 150, 1)), CaseInsensitiveSet('a'))
+
+                    # Unless the /sync key lists a standby, a restart needs a new target after the checkpointer check
+                    self.s.reset_state()
+                    state['wal_position'], primary['wal_position'] = 200, 210
+                    self.assertEqual(confirmed(('a', participates, 209, 2)), CaseInsensitiveSet())
+                    self.assertEqual(confirmed(('a', participates, 210, 2)), CaseInsensitiveSet('a'))
+
+    def test_current_state_first_admission_evidence(self):
+        state, primary, confirmed = self._first_admission(True)
+        state.update(synchronous_standby_names='a', wal_position=100)
+        primary['wal_position'] = 150
+        self.assertEqual(confirmed(('a', 'sync', 100, 1)), CaseInsensitiveSet())
+
+        # Loss of participation, a disconnect, or a new connection require a new target
+        primary['wal_position'] = 160
+        self.assertEqual(confirmed(('a', 'potential', 155, 1)), CaseInsensitiveSet())
+        primary['wal_position'] = 170
+        self.assertEqual(confirmed(('a', 'sync', 165, 1)), CaseInsensitiveSet())
+        primary['wal_position'] = 180
+        self.assertEqual(confirmed(), CaseInsensitiveSet())
+        primary['wal_position'] = 190
+        self.assertEqual(confirmed(('a', 'sync', 185, 1)), CaseInsensitiveSet())
+        primary['wal_position'] = 200
+        self.assertEqual(confirmed(('a', 'sync', 195, 2)), CaseInsensitiveSet())
+
+        # On the idle primary the target stays reachable, remote_apply compares the replay position
+        state['synchronous_commit'] = 'remote_apply'
+        self.assertEqual(confirmed(('a', 'sync', 200, 2), replay_lsn=195), CaseInsensitiveSet())
+        self.assertEqual(confirmed(('a', 'sync', 200, 2)), CaseInsensitiveSet('a'))
+
+        # Unless the /sync key lists a, a gap invalidates the admission, also on the same connection
+        self.assertEqual(confirmed(), CaseInsensitiveSet())
+        primary['wal_position'] = 210
+        self.assertEqual(confirmed(('a', 'sync', 205, 2)), CaseInsensitiveSet())
+
+        # If the /sync key lists a, a new connection that doesn't count for commits doesn't keep the old target
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission(True, synchronous_node_count=2)
+        state.update(synchronous_standby_names='2 (a,b)', wal_position=100)
+        primary['wal_position'] = 100
+        self.assertEqual(confirmed(('a', 'sync', 100, 1)), CaseInsensitiveSet('a'))
+        primary['wal_position'] = 150
+        self.assertEqual(confirmed(('a', 'potential', 140, 2), voters='a'), CaseInsensitiveSet())
+        primary['wal_position'] = 200
+        self.assertEqual(confirmed(('a', 'sync', 150, 2), voters='a'), CaseInsensitiveSet())
+
+        # If the /sync key lists a, a gap still invalidates a target that wasn't reached
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission(True)
+        state.update(synchronous_standby_names='a', wal_position=100)
+        primary['wal_position'] = 150
+        self.assertEqual(confirmed(('a', 'sync', 100, 1), voters='a'), CaseInsensitiveSet())
+        primary['wal_position'] = 200
+        self.assertEqual(confirmed(voters='a'), CaseInsensitiveSet())
+        self.assertEqual(confirmed(('a', 'sync', 150, 1), voters='a'), CaseInsensitiveSet())
+
+        # A quorum record in the /sync key doesn't keep the admission of b when it stops counting for commits, or is
+        # missing, because 1 (a,b) didn't require it
+        for gap in ((('b', 'potential', 150, 2),), ()):
+            with self.subTest(gap=gap):
+                self.s.reset_state()
+                state, primary, confirmed = self._first_admission(True, 90600, synchronous_node_count=2)
+                state.update(synchronous_standby_names='1 (a,b)', synchronous_commit='remote_apply', wal_position=100)
+                primary['wal_position'] = 100
+                self.assertEqual(confirmed(('b', 'sync', 100, 2), voters='a,b', quorum=1), CaseInsensitiveSet('b'))
+                primary['wal_position'] = 150  # a is back and acknowledges commits alone
+                self.assertEqual(confirmed(('a', 'sync', 150, 1), *gap, voters='a,b', quorum=1),
+                                 CaseInsensitiveSet('a'))
+                state.update(synchronous_standby_names='2 (a,b)', synchronous_commit='on')
+                primary['wal_position'] = 180
+                self.assertEqual(confirmed(('a', 'sync', 180, 1), ('b', 'sync', 150, 2), voters='a,b', quorum=1),
+                                 CaseInsensitiveSet('a'))
+                self.assertEqual(confirmed(('a', 'sync', 180, 1), ('b', 'sync', 180, 2), voters='a,b', quorum=1),
+                                 CaseInsensitiveSet('ab'))
+
+    def test_current_state_first_admission_failed_query(self):
+        for lost in ((), (('a', 'potential', 100, 1),)):
+            with self.subTest(lost=lost):
+                self.s.reset_state()
+                state, primary, confirmed = self._first_admission(True, synchronous_node_count=2)
+                state.update(synchronous_standby_names='2 (a,b)', wal_position=100)
+                primary['wal_position'] = 100
+                self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+
+                # a is gone or doesn't count for commits, and querying the position for b fails
+                primary['wal_position'] = 150
+                with patch.object(Postgresql, 'reset_cluster_info_state',
+                                  Mock(side_effect=PostgresConnectionException(''))):
+                    self.assertRaises(PostgresConnectionException, confirmed, ('b', 'sync', 150, 2), *lost)
+
+                # a has to reach a new target when it counts for commits again
+                primary['wal_position'] = 200
+                self.assertEqual(confirmed(('a', 'sync', 150, 1), ('b', 'sync', 150, 2)), CaseInsensitiveSet())
+
+    def test_current_state_first_admission_priority(self):
+        # A sync standby keeps its target when its priority changes
+        state, primary, confirmed = self._first_admission(True, synchronous_node_count=2)
+        state.update(synchronous_standby_names='b', wal_position=100)
+        primary['wal_position'] = 150
+        self.assertEqual(confirmed(('b', 'sync', 100, 2)), CaseInsensitiveSet())
+        state['synchronous_standby_names'] = '2 (a,b)'
+        primary['wal_position'] = 160
+        self.assertEqual(confirmed(('a', 'sync', 155, 1), ('b', 'sync', 155, 2)), CaseInsensitiveSet('b'))
+
+        # After a switch from quorum commit, a standby listed with ANY isn't required to acknowledge commits
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission(True)
+        state.update(synchronous_standby_names='ANY 1 (a,b)', wal_position=150)
+        primary['wal_position'] = 150
+        self.assertEqual(confirmed(('a', 'quorum', 150, 1)), CaseInsensitiveSet())
+        state['synchronous_standby_names'] = 'a'
+        primary['wal_position'] = 160
+        self.assertEqual(confirmed(('a', 'sync', 155, 1)), CaseInsensitiveSet())
+
+        # After the first admission completed and the /sync key lists a, b is added like before
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission(True, synchronous_node_count=2)
+        state.update(synchronous_standby_names='a', wal_position=100)
+        primary['wal_position'] = 100
+        self.assertEqual(confirmed(('a', 'sync', 100, 1)), CaseInsensitiveSet('a'))
+        self.assertEqual(confirmed(('a', 'sync', 100, 1), voters='a'), CaseInsensitiveSet('a'))
+        state.update(synchronous_standby_names='2 (a,b)', wal_position=110)
+        primary['wal_position'] = 120
+        self.assertEqual(confirmed(('a', 'sync', 110, 1), ('b', 'sync', 110, 2), voters='a'), CaseInsensitiveSet('ab'))
+
+    def test_current_state_first_admission_quorum(self):
+        state, primary, confirmed = self._first_admission('quorum', synchronous_node_count=2)
+        state.update(synchronous_standby_names='ANY 2 (a,b)', wal_position=100)
+        primary['wal_position'] = 100
+        self.assertEqual(confirmed(('a', 'quorum', 100, 1), ('b', 'quorum', 90, 2)), CaseInsensitiveSet('a'))
+        self.assertFalse(self.s.quorum_catchup_pending)
+
+        # a is gone and b didn't reach its target, voters in the /sync key can't be counted as confirmed
+        state['wal_position'] = primary['wal_position'] = 120
+        self.assertEqual(confirmed(('b', 'quorum', 99, 2), voters='a,b'), CaseInsensitiveSet())
+        self.assertTrue(self.s.quorum_catchup_pending)
+
+        # a is back on the same connection, the /sync key lists it
+        self.assertEqual(confirmed(('a', 'quorum', 110, 1), ('b', 'quorum', 99, 2), voters='a,b'),
+                         CaseInsensitiveSet('a'))
+
+        # The first admission completes when the required number of replicas is admitted
+        self.assertEqual(confirmed(('a', 'quorum', 120, 3), ('b', 'quorum', 100, 2)), CaseInsensitiveSet('ab'))
+        self.assertEqual(confirmed(voters='a,b'), CaseInsensitiveSet())
+        self.assertFalse(self.s.quorum_catchup_pending)
+
+        # A stale /sync key with the required quorum has to list admitted replicas
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission('quorum')
+        state.update(synchronous_standby_names='ANY 1 (a,b)', wal_position=100)
+        primary['wal_position'] = 100
+        self.assertEqual(confirmed(('a', 'quorum', 100, 1), voters='b'), CaseInsensitiveSet('a'))
+        self.assertTrue(self.s.quorum_catchup_pending)
+        self.assertEqual(confirmed(('a', 'quorum', 100, 1), voters='a,b'), CaseInsensitiveSet('a'))
+        self.assertFalse(self.s.quorum_catchup_pending)
+
+        # The quorum of the /sync key, written when only a was confirmed, has to reflect the value as well
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission('quorum', synchronous_node_count=2)
+        state.update(synchronous_standby_names='ANY 2 (a,b,c)', wal_position=100)
+        primary['wal_position'] = 100
+        replicas = (('a', 'quorum', 100, 1), ('b', 'quorum', 100, 2), ('c', 'quorum', 90, 3))
+        self.assertEqual(confirmed(*replicas), CaseInsensitiveSet('ab'))
+        self.assertFalse(self.s.quorum_catchup_pending)
+        self.assertEqual(confirmed(*replicas, voters='a,b,c', quorum=2), CaseInsensitiveSet('ab'))
+        self.assertTrue(self.s.quorum_catchup_pending)
+
+    def test_current_state_first_admission_requested(self):
+        # Before a was published, Patroni requests b, monitoring still sees a when HA rechecks, and Patroni requests a
+        # again. Commits that only b acknowledged might be missing on a, so a needs a new target.
+        state, primary, confirmed = self._first_admission(True)
+        with patch('time.sleep', Mock()), \
+                patch.object(self.p.config, 'set_synchronous_standby_names',
+                             Mock(side_effect=lambda value: state.update(requested=value) or True)):
+            state.update(synchronous_standby_names='a', wal_position=100)
+            primary['wal_position'] = 100
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.s.set_synchronous_standby_names(['b'])
+            primary['wal_position'] = 120
+            self.assertEqual(confirmed(('a', 'sync', 120, 1)), CaseInsensitiveSet())
+            self.s.set_synchronous_standby_names(['a'])
+            primary['wal_position'] = 150
+            self.assertEqual(confirmed(('a', 'sync', 120, 1)), CaseInsensitiveSet())
+            self.assertEqual(confirmed(('a', 'sync', 150, 1)), CaseInsensitiveSet('a'))
+
+            # After a was published, its removal requests the empty value, which monitoring never sees. When a is
+            # listed again, it needs a new target.
+            self.assertEqual(confirmed(('a', 'sync', 150, 1), voters='a'), CaseInsensitiveSet('a'))
+            self.s.set_synchronous_standby_names([])
+            self.s.set_synchronous_standby_names(['a'])
+            primary['wal_position'] = 180
+            self.assertEqual(confirmed(('a', 'sync', 170, 1)), CaseInsensitiveSet())
+            self.assertEqual(confirmed(('a', 'sync', 180, 1)), CaseInsensitiveSet('a'))
+
+    def test_current_state_checkpointer(self):
+        # The checkpointer didn't process the value yet, and no check starts while PostgreSQL is in recovery
+        state, primary, confirmed = self._first_admission(True)
+        with checkpointer_jobs(None) as pool:
+            state.update(synchronous_standby_names='a', timeline=0)
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.assertEqual(pool.jobs, [])
+            state['timeline'] = 1
+            # While the /sync key lists a standby the check isn't needed, but an admission from then doesn't count
+            self.assertEqual(confirmed(('a', 'sync', 90, 1), voters='b'), CaseInsensitiveSet('a'))
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.assertEqual(confirmed(('a', 'sync', 90, 1), voters='b'), CaseInsensitiveSet('a'))
+
+            # The check completes when the primary is at 150, a has to reach it
+            pool.jobs[0].set_result(True)
+            primary['wal_position'] = 150
+            self.assertEqual(confirmed(('a', 'sync', 149, 1)), CaseInsensitiveSet())
+            self.assertEqual(confirmed(('a', 'sync', 150, 1)), CaseInsensitiveSet('a'))
+
+        # A pending check doesn't keep the target of b when b stops counting for commits
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission(True)
+        with checkpointer_jobs(None):
+            state['synchronous_standby_names'] = '1 (a,b)'
+            self.assertEqual(confirmed(('b', 'sync', 80, 2), voters='c'), CaseInsensitiveSet())
+            primary['wal_position'] = 150  # a acknowledges commits alone
+            self.assertEqual(confirmed(('a', 'sync', 150, 1), ('b', 'potential', 120, 2)), CaseInsensitiveSet())
+            self.assertEqual(confirmed(('b', 'sync', 149, 2), voters='c'), CaseInsensitiveSet())
+            self.assertEqual(confirmed(('b', 'sync', 150, 2), voters='c'), CaseInsensitiveSet('b'))
+
+    def test_current_state_checkpointer_retry(self):
+        state, primary, confirmed = self._first_admission(True, synchronous_node_count=2)
+        with checkpointer_jobs(None) as pool, patch('time.monotonic', Mock(return_value=0)) as mock_monotonic, \
+                patch('time.sleep', Mock()), \
+                patch.object(self.p.config, 'set_synchronous_standby_names', Mock(return_value=True)):
+            # A failed check is retried loop_wait seconds after it was submitted
+            state['synchronous_standby_names'] = 'a'
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            pool.jobs[0].set_result(False)
+            mock_monotonic.return_value = 9
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.assertEqual(len(pool.jobs), 1)
+            mock_monotonic.return_value = 10
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.assertEqual(len(pool.jobs), 2)
+
+            # Patroni requests '' and a while a check runs. Its result doesn't count, and the next check waits for it
+            self.s.set_synchronous_standby_names([])
+            self.s.set_synchronous_standby_names(['a'])
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.assertEqual(len(pool.jobs), 2)
+            pool.jobs[1].set_result(True)
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.assertEqual(len(pool.jobs), 3)
+            pool.jobs[2].set_result(True)
+            self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet('a'))
+
+            # Patroni requests b, then 2 (a,b). Non-empty values keep the check, but a needs a new target
+            self.s.set_synchronous_standby_names(['b'])
+            self.s.set_synchronous_standby_names(['a', 'b'])
+            state['synchronous_standby_names'] = '2 (a,b)'
+            primary['wal_position'] = 160
+            self.assertEqual(confirmed(('a', 'sync', 155, 1), ('b', 'sync', 160, 2)), CaseInsensitiveSet('b'))
+
+            # Once the /sync key lists a and b, an empty value starts the first admission again, with a new check
+            self.assertEqual(confirmed(('a', 'sync', 160, 1), ('b', 'sync', 160, 2), voters='a,b'),
+                             CaseInsensitiveSet('ab'))
+            state['synchronous_standby_names'] = ''
+            self.assertEqual(confirmed(('a', 'async', 160, 1), ('b', 'async', 160, 2)), CaseInsensitiveSet())
+            state['synchronous_standby_names'] = 'a'
+            self.assertEqual(confirmed(('a', 'sync', 160, 1)), CaseInsensitiveSet())
+            pool.jobs[3].set_result(True)
+            self.assertEqual(confirmed(('a', 'sync', 160, 1)), CaseInsensitiveSet('a'))
+
+        # Repeated requests of the empty value keep the pacing, while monitoring still sees a
+        self.s.reset_state()
+        state, primary, confirmed = self._first_admission(True)
+        with checkpointer_jobs(False) as pool, patch('time.sleep', Mock()), \
+                patch.object(self.p.config, 'set_synchronous_standby_names', Mock(side_effect=[True, None])):
+            state['synchronous_standby_names'] = 'a'
+            for _ in range(2):
+                self.s.set_synchronous_standby_names([])
+                self.assertEqual(confirmed(('a', 'sync', 90, 1)), CaseInsensitiveSet())
+            self.assertEqual(len(pool.jobs), 1)
+
+    def test_current_state_checkpointer_scope(self):
+        # After a restart the check is needed in every mode while the /sync key lists no standby
+        for mode, strict, value, sync_state in ((True, True, 'a', 'sync'), ('quorum', False, 'ANY 1 (a)', 'quorum')):
+            with self.subTest(mode=mode, strict=strict), checkpointer_jobs(False):
+                self.cluster.config.data['synchronous_mode_strict'] = strict
+                state, _, confirmed = self._first_admission(mode)
+                self.s.reset_state()
+                state['synchronous_standby_names'] = value
+                self.assertEqual(confirmed(('a', sync_state, 90, 1)), CaseInsensitiveSet())
+
+    @patch('time.monotonic', Mock(side_effect=[0, 250]))
+    @patch('patroni.postgresql.sync.get_connection_cursor')
+    def test_verify_checkpointer(self, mock_get_cursor):
+        cursor = mock_get_cursor.return_value.__enter__.return_value
+        conn_kwargs = {'options': '-c statement_timeout=2000'}
+        # The reload is seen on the second poll, after 250 seconds. Later statements still get the full time
+        cursor.fetchone.side_effect = [('loaded', 'started', True), (False,), (True,), (True,)]
+        self.assertTrue(_verify_checkpointer(conn_kwargs, 'a'))
+        self.assertEqual([kwargs['options'] for _, kwargs in mock_get_cursor.call_args_list],
+                         ['-c statement_timeout=2000 -c DateStyle=ISO',
+                          '-c statement_timeout=2000 -c DateStyle=ISO -c statement_timeout=300s'])
+        self.assertIn('WHERE NOT pg_catalog.pg_is_in_recovery()', cursor.execute.call_args_list[0][0][0])
+        self.assertIn("current_setting('synchronous_standby_names') <> ''", cursor.execute.call_args_list[3][0][0])
+        self.assertEqual(cursor.execute.call_args_list[3][0][1], ('started',))
+        self.assertEqual([args[0] for args, _ in cursor.execute.call_args_list[4:]], ['CHECKPOINT', 'CHECKPOINT'])
+
+        # A reload that fails or isn't forwarded in time, an empty value or another postmaster, and errors fail
+        for fetchone, monotonic in (([('loaded', 'started', False), (True,), (True,)], [0, 0]),
+                                    ([('loaded', 'started', True), (False,), (True,), (True,)], [0, 300, 300]),
+                                    ([('loaded', 'started', True), (True,), (False,)], [0, 0]),
+                                    (PostgresConnectionException(''), [0])):
+            with self.subTest(fetchone=fetchone), patch('time.monotonic', Mock(side_effect=monotonic)):
+                cursor.reset_mock()
+                cursor.fetchone.side_effect = fetchone
+                self.assertFalse(_verify_checkpointer(conn_kwargs, 'a'))
+                self.assertNotIn((('CHECKPOINT',),), cursor.execute.call_args_list)
 
     @patch.object(Postgresql, 'last_operation', Mock(return_value=1))
     def test_current_state_cascading(self):

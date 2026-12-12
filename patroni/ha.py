@@ -9,7 +9,7 @@ import uuid
 
 from contextlib import suppress
 from enum import Enum
-from threading import RLock
+from threading import Event, RLock
 from typing import Any, Callable, cast, Collection, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 
 from . import global_config, psycopg, thread_pool
@@ -238,6 +238,7 @@ class Ha(object):
 
     _RESTART_ACTIONS = ('restart', 'starting primary after failure')
     _START_AS_REPLICA = 'restarting after failure'
+    _FOLLOW_WAIT = 2.0
 
     def __init__(self, patroni: Patroni):
         """Set up the high-availability loop for this member.
@@ -256,6 +257,7 @@ class Ha(object):
         self._was_paused = False
         self._synchronous_strict_mode_activated = False
         self._leader_timeline = None
+        self._new_leader_wakeup = Event()
         self._recovering: Optional[_RecoveryAction] = None
         self._async_response = CriticalTask()
         self._crash_recovery_started = float('-inf')
@@ -575,13 +577,14 @@ class Ha(object):
                         if timeline:
                             self._last_timeline = timeline
                     if not timeline:
-                        # So far the only way to get the current timeline on the standby is from
-                        # the replication connection. In order to avoid opening the replication
-                        # connection on every iteration of HA loop we will do it only when noticed
+                        # Before v19 the only way to get the current timeline on the standby is from
+                        # the replication connection, v19+ provides it in pg_stat_recovery. In order to
+                        # avoid querying it on every iteration of HA loop we will do it only when noticed
                         # that the timeline on the primary has changed.
-                        # Unfortunately such optimization isn't possible on the standby_leader,
-                        # therefore we will get the timeline from pg_control, either by calling
-                        # pg_control_checkpoint() on 9.6+ or by parsing the output of pg_controldata.
+                        # Unfortunately such optimization isn't possible on the standby_leader, therefore
+                        # the monitoring query gets the timeline from pg_stat_recovery on v19+, otherwise
+                        # we will get it from pg_control, either by calling pg_control_checkpoint() on 9.6+
+                        # or by parsing the output of pg_controldata.
                         if self.state_handler.role == PostgresqlRole.STANDBY_LEADER:
                             timeline = pg_control_timeline or self.state_handler.pg_control_timeline()
                         else:
@@ -1057,7 +1060,8 @@ class Ha(object):
         while True:
             transition = 'break'  # we need define transition value if `QuorumStateResolver` produced no changes
             ssn_updated = False  # synchronous_standby_names was set in this iteration
-            sync_state = self.state_handler.sync_handler.current_state(self.cluster)
+            cluster = Cluster(*self.cluster[0:6], sync, *self.cluster[7:])  # the /sync key might have been updated
+            sync_state = self.state_handler.sync_handler.current_state(cluster)
             quorum_catchup_pending = self.state_handler.sync_handler.quorum_catchup_pending
 
             if leader == self.state_handler.name and \
@@ -1161,7 +1165,8 @@ class Ha(object):
         if picked and allow_promote != picked:
             # Wait for PostgreSQL to enable synchronous mode and see if we can immediately set sync_standby
             time.sleep(2)
-            allow_promote = self.state_handler.sync_handler.current_state(self.cluster).sync_confirmed
+            cluster = Cluster(*self.cluster[0:6], sync, *self.cluster[7:])  # the /sync key might have been updated
+            allow_promote = self.state_handler.sync_handler.current_state(cluster).sync_confirmed
 
         if allow_promote and allow_promote != sync_common:
             if self.dcs.write_sync_state(self.state_handler.name, allow_promote, 0, version=sync.version):
@@ -1374,9 +1379,29 @@ class Ha(object):
                 with self._async_response:
                     self._async_response.reset()
 
-                self._async_executor.try_run_async('promote', self.state_handler.promote,
-                                                   args=(self.dcs.loop_wait, self._async_response, before_promote))
+                self._async_executor.try_run_async(
+                    'promote', self.state_handler.promote,
+                    args=(self.dcs.loop_wait, self._async_response, before_promote, self._notify_new_leader))
             return promote_message
+
+    def _notify_new_leader(self) -> None:
+        """Send ``POST /wakeup`` to members that can stream directly from this node after requesting promotion."""
+        def wake_member(member: Member) -> None:
+            try:
+                self.patroni.request(member, 'POST', 'wakeup', timeout=2, retries=0)
+            except Exception as e:
+                logger.debug('Failed to wake %s after requesting promotion: %r', member.name, e)
+
+        cluster = self.cluster
+        name = self.state_handler.name
+        for member in cluster.members:
+            if member.name == name or not member.api_url or member.nostream:
+                continue
+            replicatefrom = member.replicatefrom
+            # A missing upstream falls back to the leader.
+            if replicatefrom and replicatefrom not in (name, member.name) and cluster.has_member(replicatefrom):
+                continue
+            thread_pool.get_executor().submit(wake_member, member)
 
     def fetch_node_status(self, member: Member) -> _MemberStatus:
         """Perform http get request on member.api_url to fetch its status.
@@ -1982,7 +2007,7 @@ class Ha(object):
                     if self.patroni.received_sigterm:
                         return False
                     self.release_leader_key_voluntarily(prev_lsn)
-            time.sleep(2)  # Give a time to somebody to take the leader lock
+            self._wait_for_new_leader()
 
         if mode == 'demote-cluster':
             if demote_cluster_with_archive:
@@ -2150,7 +2175,7 @@ class Ha(object):
             if self.cluster.failover and self.cluster.failover.candidate or \
                     self.patroni.nofailover and not self.is_paused():
                 self._rewind.trigger_check_diverged_lsn()
-                time.sleep(2)  # Give a time to somebody to take the leader lock
+                self._wait_for_new_leader()
 
             if self.patroni.nofailover:
                 return self.follow('demoting self because I am not allowed to become primary',
@@ -2526,6 +2551,10 @@ class Ha(object):
         self._prev_wal_lsn = self._last_wal_lsn
         dcs_failed = False
         busy = self._async_executor.busy
+        # Members send POST /wakeup after taking the leader key, so the DCS read below makes earlier wakeups obsolete.
+        # Busy cycles keep them because an asynchronous graceful demote could be waiting for the new leader.
+        if not busy:
+            self._new_leader_wakeup.clear()
         try:
             try:
                 self.load_cluster_from_dcs()
@@ -2908,6 +2937,15 @@ class Ha(object):
     def wakeup(self) -> None:
         """Trigger the next run of HA loop, see :func:`~patroni.dcs.AbstractDCS.wakeup`."""
         self.dcs.wakeup()
+
+    def new_leader_wakeup(self) -> None:
+        """Handle ``POST /wakeup``: stop waiting for another member to take the leader lock and run the HA cycle."""
+        self._new_leader_wakeup.set()
+        self.wakeup()
+
+    def _wait_for_new_leader(self) -> None:
+        """Wait :attr:`_FOLLOW_WAIT` seconds for another member to take the leader lock, or until ``POST /wakeup``."""
+        self._new_leader_wakeup.wait(self._FOLLOW_WAIT)
 
     def get_remote_member(self, member: Union[Leader, Member, None] = None) -> RemoteMember:
         """Get remote member node to stream from.
