@@ -363,14 +363,18 @@ class Citus(AbstractMPP):
     def validate_config(config: Any) -> bool:
         """Check whether provided config is good for a given MPP.
 
+        Exactly one of ``database`` (a string) or ``databases`` (a non-empty list of strings) must be set.
+
         :param config: configuration of ``citus`` MPP section.
 
         :returns: ``True`` is config passes validation, otherwise ``False``.
         """
         return isinstance(config, dict) \
+            and ('database' in config) != ('databases' in config) \
             and (isinstance(cast(Dict[str, Any], config).get('database'), str)
                  or isinstance(cast(Dict[str, Any], config).get('databases'), list)
-                 and all(isinstance(db, str) for db in cast(Dict[str, List[Any]], config).get('databases', []))) \
+                 and len(cast(Dict[str, List[Any]], config)['databases']) > 0
+                 and all(isinstance(db, str) for db in cast(Dict[str, List[Any]], config)['databases'])) \
             and parse_int(cast(Dict[str, Any], config).get('group')) is not None
 
     @property
@@ -802,12 +806,11 @@ class CitusHandler(Citus, AbstractMPPHandler):
         """
         AbstractMPPHandler.__init__(self, postgresql, config)
 
-        # handle old config format
-        if not isinstance(config.get('databases'), list):
-            config['databases'] = [config['database']]
-
+        # validate_config() ensures that exactly one of `database` or `databases` is set. `config` must not be
+        # modified: it is shared with Patroni configuration, which is validated again when it is rebuilt.
+        databases: List[str] = config['databases'] if 'databases' in config else [config['database']]
         self._citus_database_handlers = {database: CitusDatabaseHandler(postgresql, {**config, 'database': database})
-                                         for database in config['databases']}
+                                         for database in databases}
 
     def schedule_cache_rebuild(self) -> None:
         for handler in self._citus_database_handlers.values():

@@ -479,7 +479,8 @@ class TestConfig(unittest.TestCase):
                                            "Invalid value of synchronous_cross_site: 'invalid', defaulting to 'any'"])
 
     def test_build_effective_configuration_invalid_citus(self):
-        for citus in ({'group': 0, 'databases': ['citus', 1]}, {'group': 0, 'databases': 'citus'}, {'group': 0}):
+        for citus in ({'group': 0, 'databases': ['citus', 1]}, {'group': 0, 'databases': 'citus'}, {'group': 0},
+                      {'group': 0, 'databases': []}, {'group': 0, 'database': 'citus', 'databases': ['citus']}):
             self.assertNotIn('citus', self.config._build_effective_configuration({}, {'citus': citus}))
         for citus in ({'group': 0, 'databases': ['citus', 'foo']}, {'group': 0, 'database': 'citus'}):
             self.assertEqual(self.config._build_effective_configuration({}, {'citus': citus})['citus'], citus)

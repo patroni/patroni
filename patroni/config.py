@@ -730,9 +730,11 @@ class Config(object):
         for name, value in local_configuration.items():
             if name == 'citus':  # remove invalid citus configuration
                 if isinstance(value, dict) and isinstance(cast(Dict[str, Any], value).get('group'), int) \
+                    and ('database' in value) != ('databases' in value) \
                     and (isinstance(cast(Dict[str, Any], value).get('database'), str)
                          or isinstance(cast(Dict[str, Any], value).get('databases'), list)
-                         and all(isinstance(d, str) for d in cast(Dict[str, List[Any]], value).get('databases', []))):
+                         and len(cast(Dict[str, List[Any]], value)['databases']) > 0
+                         and all(isinstance(d, str) for d in cast(Dict[str, List[Any]], value)['databases'])):
                     config[name] = value
             elif name == 'postgresql':
                 for name, value in (value or {}).items():

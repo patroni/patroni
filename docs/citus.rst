@@ -66,7 +66,8 @@ After that you just need to start Patroni and it will handle the rest:
 
 If you just want to add or remove databases in existing cluster:
 
-1. Update ``patroni.yaml`` on all nodes.
+1. Update ``patroni.yaml`` on all nodes. If ``database`` is set, replace it with ``databases``, because they can't be
+   used together.
 
     .. code:: YAML
 
