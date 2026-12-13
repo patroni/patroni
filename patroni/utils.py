@@ -23,6 +23,7 @@ import tempfile
 import time
 
 from collections import OrderedDict
+from enum import Enum
 from json import JSONDecoder
 from shlex import split
 from typing import Any, Callable, cast, Dict, Iterator, List, Mapping, Optional, Tuple, Type, TYPE_CHECKING, Union
@@ -46,6 +47,29 @@ DEC_RE = re.compile(r'^[-+]?(0|[1-9][0-9]*)')
 HEX_RE = re.compile(r'^[-+]?0x[0-9a-fA-F]+')
 DBL_RE = re.compile(r'^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?')
 WHITESPACE_RE = re.compile(r'[ \t\n\r]*', re.VERBOSE | re.MULTILINE | re.DOTALL)
+
+
+class SyncCrossSiteMode(str, Enum):
+    """Possible values of ``synchronous_cross_site``, which controls the sites of synchronous standbys.
+
+    Sites are compared with the site of the primary, see :ref:`site_awareness_synchronous` for details.
+
+    :cvar ANY: replicas from any site.
+    :cvar BALANCED: replicas picked round-robin across sites.
+    :cvar LOCAL_ONLY: only replicas from the site of the primary.
+    :cvar REMOTE_ONLY: only replicas from other sites.
+    :cvar PREFER_LOCAL: replicas from the site of the primary, padded with replicas from other sites if there are
+        not enough.
+    :cvar PREFER_REMOTE: replicas from other sites, padded with replicas from the site of the primary if there are
+        not enough.
+    """
+
+    ANY = 'any'
+    BALANCED = 'balanced'
+    LOCAL_ONLY = 'local_only'
+    REMOTE_ONLY = 'remote_only'
+    PREFER_LOCAL = 'prefer_local'
+    PREFER_REMOTE = 'prefer_remote'
 
 
 def get_conversion_table(base_unit: str) -> Dict[str, Dict[str, Union[int, float]]]:
