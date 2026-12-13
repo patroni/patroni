@@ -19,6 +19,15 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
 
         loop_wait + 2 * retry_timeout <= ttl
 
+.. note::
+    Patroni also uses these values to configure TCP keepalives for ``libpq`` connections to other members of the
+    cluster, opened by Patroni itself and by ``pg_rewind``, ``pg_basebackup``, or a custom replica creation method
+    that uses the provided ``connstring``. Keepalive probes start after ``loop_wait + retry_timeout`` seconds of
+    inactivity and the connection is considered dead if the peer doesn't respond within ``ttl`` seconds, the same as
+    for connections to Etcd v3 and Kubernetes API. That is, ``keepalives_idle``, ``keepalives_interval``,
+    ``keepalives_count``, and for PostgreSQL 12+ ``tcp_user_timeout`` connection parameters are set. These
+    parameters are not added to ``primary_conninfo``: the WAL receiver relies on ``wal_receiver_timeout``.
+
 
 -  **primary\_race\_backoff**: postpones leader race on standbys by ``primary_race_backoff`` seconds if WAL replication from the primary is still advancing. It allows to minimize unnecessary failovers caused by briefly unresponsive Patroni. Default value: 0 (disabled).
 -  **maximum\_lag\_on\_failover**: the maximum bytes a follower may lag to be able to participate in leader election.

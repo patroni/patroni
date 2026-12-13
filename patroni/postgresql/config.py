@@ -18,7 +18,7 @@ from ..dcs import Leader, Member, RemoteMember, slot_name_from_member_name
 from ..exceptions import PatroniFatalException, PostgresConnectionException
 from ..file_perm import pg_perm
 from ..psycopg import parse_conninfo
-from ..utils import compare_values, get_postgres_version, getaddrinfo, is_subpath, \
+from ..utils import compare_values, get_postgres_version, getaddrinfo, is_subpath, keepalive_libpq_params, \
     maybe_convert_from_base_unit, parse_bool, parse_int, split_host_port, uri, validate_directory
 from ..validator import EnumValidator, IntValidator
 from .misc import fsync_dir, get_major_from_minor_version, postgres_version_to_int, PostgresqlRole, PostgresqlState
@@ -750,12 +750,13 @@ class ConfigHandler(object):
         keywords = ('dbname', 'user', 'passfile' if params.get('passfile') else 'password', 'host', 'port',
                     'sslmode', 'sslcompression', 'sslcert', 'sslkey', 'sslpassword', 'sslrootcert', 'sslcrl',
                     'sslcrldir', 'application_name', 'krbsrvname', 'gssencmode', 'channel_binding',
-                    'target_session_attrs', 'sslnegotiation')
+                    'target_session_attrs', 'sslnegotiation', 'keepalives_idle', 'keepalives_interval',
+                    'keepalives_count', 'tcp_user_timeout')
 
         def escape(value: Any) -> str:
             return re.sub(r'([\'\\ ])', r'\\\1', str(value))
 
-        key_ver = {'target_session_attrs': 100000, **AUTH_ALLOWED_PARAMETERS_VERSIONS}
+        key_ver = {'target_session_attrs': 100000, 'tcp_user_timeout': 120000, **AUTH_ALLOWED_PARAMETERS_VERSIONS}
         return ' '.join('{0}={1}'.format(kw, escape(params[kw])) for kw in keywords
                         if params.get(kw) is not None and self._postgresql.major_version >= key_ver.get(kw, 0))
 
@@ -1600,6 +1601,24 @@ class ConfigHandler(object):
     def rewind_credentials(self) -> Dict[str, Any]:
         return self._config['authentication'].get('rewind', self._superuser) \
             if self._postgresql.major_version >= 110000 else self._superuser
+
+    @property
+    def keepalive_params(self) -> Dict[str, Any]:
+        """libpq TCP keepalive parameters for connections to other members of the cluster.
+
+        .. note::
+            Calculated the same way as for connections to Etcd and Kubernetes API: keepalive probes are sent if
+            nothing was received during ``loop_wait + retry_timeout`` seconds, and the connection is considered dead
+            if the peer doesn't respond within ``ttl`` seconds. Otherwise, connections of Patroni, ``pg_rewind``,
+            and ``pg_basebackup`` may hang for hours, until the OS detects that the peer is gone.
+
+            ``tcp_user_timeout`` is set only for PostgreSQL 12+, because older ``libpq`` doesn't support it.
+        """
+        idle = int(self._config.get('loop_wait', 10) + self._config.get('retry_timeout', 10))
+        ret: Dict[str, Any] = keepalive_libpq_params(self._config.get('ttl', 30), idle)
+        if self._postgresql.major_version < 120000:
+            del ret['tcp_user_timeout']
+        return ret
 
     @property
     def ident_file(self) -> Optional[str]:

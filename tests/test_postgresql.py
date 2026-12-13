@@ -1687,26 +1687,36 @@ class TestPostgresql2(BaseTestPostgresql):
 
     def test_format_dsn(self):
         params = {'host': '1', 'port': 2, 'target_session_attrs': 'read-write', 'gssencmode': 'prefer',
-                  'channel_binding': 'prefer', 'sslpassword': 'pwd', 'sslcrldir': '/', 'sslnegotiation': 'postgres'}
+                  'channel_binding': 'prefer', 'sslpassword': 'pwd', 'sslcrldir': '/', 'sslnegotiation': 'postgres',
+                  'tcp_user_timeout': 30000}
         self.p._major_version = 90600
         self.assertEqual(self.p.config.format_dsn(params), 'host=1 port=2')
         self.p._major_version = 100000
         self.assertEqual(self.p.config.format_dsn(params), 'host=1 port=2 target_session_attrs=read-write')
         self.p._major_version = 120000
         self.assertEqual(self.p.config.format_dsn(params),
-                         'host=1 port=2 gssencmode=prefer target_session_attrs=read-write')
+                         'host=1 port=2 gssencmode=prefer target_session_attrs=read-write tcp_user_timeout=30000')
         self.p._major_version = 130000
         self.assertEqual(self.p.config.format_dsn(params),
                          'host=1 port=2 sslpassword=pwd gssencmode=prefer '
-                         'channel_binding=prefer target_session_attrs=read-write')
+                         'channel_binding=prefer target_session_attrs=read-write tcp_user_timeout=30000')
         self.p._major_version = 140000
         self.assertEqual(self.p.config.format_dsn(params),
                          'host=1 port=2 sslpassword=pwd sslcrldir=/ gssencmode=prefer '
-                         'channel_binding=prefer target_session_attrs=read-write')
+                         'channel_binding=prefer target_session_attrs=read-write tcp_user_timeout=30000')
         self.p._major_version = 170000
         self.assertEqual(self.p.config.format_dsn(params),
                          'host=1 port=2 sslpassword=pwd sslcrldir=/ gssencmode=prefer channel_binding=prefer '
-                         'target_session_attrs=read-write sslnegotiation=postgres')
+                         'target_session_attrs=read-write sslnegotiation=postgres tcp_user_timeout=30000')
+
+    def test_keepalive_params(self):
+        self.p.config._config.update(ttl=60, loop_wait=5, retry_timeout=10)
+        keepalives = 'keepalives_idle=15 keepalives_interval=15 keepalives_count=3'
+        self.p._major_version = 110000
+        self.assertEqual(self.p.config.format_dsn(self.p.config.keepalive_params), keepalives)
+        self.p._major_version = 120000
+        self.assertEqual(self.p.config.format_dsn(self.p.config.keepalive_params),
+                         keepalives + ' tcp_user_timeout=60000')
 
 
 class TestPostgresqlStateMetrics(unittest.TestCase):

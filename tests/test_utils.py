@@ -5,8 +5,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from patroni.exceptions import PatroniException
-from patroni.utils import apply_keepalive_limit, enable_keepalive, get_major_version, get_postgres_version, \
-    getaddrinfo, parse_int, polling_loop, process_user_options, Retry, RetryFailedError, unquote, validate_directory
+from patroni.utils import apply_keepalive_limit, enable_keepalive, get_major_version, \
+    get_postgres_version, getaddrinfo, keepalive_libpq_params, parse_int, polling_loop, \
+    process_user_options, Retry, RetryFailedError, unquote, validate_directory
 
 
 class TestUtils(unittest.TestCase):
@@ -55,6 +56,14 @@ class TestUtils(unittest.TestCase):
         for platform in ('linux2', 'darwin'):
             with patch('sys.platform', platform):
                 self.assertLess(apply_keepalive_limit('TCP_KEEPIDLE', sys.maxsize), sys.maxsize)
+
+    def test_keepalive_libpq_params(self):
+        self.assertEqual(keepalive_libpq_params(30, 20), {'keepalives_idle': 20, 'keepalives_interval': 3,
+                                                          'keepalives_count': 3, 'tcp_user_timeout': 30000})
+        # libpq fails to connect if a value is out of the range allowed by the platform
+        with patch('sys.platform', 'linux'):
+            params = keepalive_libpq_params(100000, 50000)
+        self.assertEqual((params['keepalives_idle'], params['keepalives_interval']), (32767, 22411))
 
     def test_unquote(self):
         self.assertEqual(unquote('value'), 'value')

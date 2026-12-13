@@ -275,7 +275,9 @@ class TestSlotsHandler(BaseTestPostgresql):
 
     def test_copy_logical_slots(self):
         self.cluster.config.data['slots']['ls']['database'] = 'b'
-        self.s.copy_logical_slots(self.cluster, self.tags, ['ls'])
+        with patch('patroni.psycopg.connect', Mock(side_effect=psycopg_connect)) as mock_connect:
+            self.s.copy_logical_slots(self.cluster, self.tags, ['ls'])
+        self.assertEqual(mock_connect.call_args[1]['keepalives_idle'], 20)
         with patch.object(MockCursor, 'execute', Mock(side_effect=psycopg.OperationalError)):
             self.s.copy_logical_slots(self.cluster, self.tags, ['foo'])
         with patch.object(Cluster, 'leader', PropertyMock(return_value=None)):

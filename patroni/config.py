@@ -778,6 +778,8 @@ class Config(object):
         updated_fields = (
             'name',
             'scope',
+            'ttl',
+            'loop_wait',
             'retry_timeout',
             'citus',
             'site'

@@ -297,7 +297,8 @@ class TestRewind(BaseTestPostgresql):
         with patch('patroni.postgresql.rewind.logger.info') as mock_logger:
             self.r.execute(self.leader)
             self.assertEqual(mock_logger.call_args_list[0][0],
-                             ('running pg_rewind from %s', 'dbname=postgres user=foo host=127.0.0.1 port=5435'))
+                             ('running pg_rewind from %s', 'dbname=postgres user=foo host=127.0.0.1 port=5435 '
+                              'keepalives_idle=20 keepalives_interval=3 keepalives_count=3'))
         with patch.object(Postgresql, 'major_version', PropertyMock(return_value=130000)):
             self.r.execute(self.leader)
             with patch.object(MockCursor, 'fetchone', Mock(side_effect=Exception)):
@@ -329,6 +330,20 @@ class TestRewind(BaseTestPostgresql):
         self.r._log_primary_history(history, 1)
         expected = '\n'.join(['{0}\t0/{0}\t'.format(n) for n in range(1, 4)] + ['...', '9\t0/9\t'])
         self.assertEqual(mock_logger.call_args[0][1], expected)
+
+    @patch.object(Rewind, 'can_rewind', PropertyMock(return_value=True))
+    @patch.object(Rewind, '_get_local_timeline_lsn', Mock(return_value=(True, 2, 67197377)))
+    def test_leader_connections_keepalives(self):
+        self.r.trigger_check_diverged_lsn()
+        with patch('patroni.psycopg.connect', Mock(side_effect=psycopg_connect)) as mock_connect:
+            self.r.rewind_or_reinitialize_needed_and_possible(self.leader.member)
+        keepalives = {'keepalives_idle': 20, 'keepalives_interval': 3, 'keepalives_count': 3}
+        # the check that the leader is not in recovery and IDENTIFY_SYSTEM via replication connection
+        self.assertEqual(mock_connect.call_count, 2)
+        self.assertNotIn('replication', mock_connect.call_args_list[0][1])
+        self.assertEqual(mock_connect.call_args_list[1][1]['replication'], 1)
+        for args in mock_connect.call_args_list:
+            self.assertTrue(keepalives.items() <= args[1].items())
 
     @patch.object(Postgresql, 'start', Mock())
     @patch.object(Rewind, 'can_rewind', PropertyMock(return_value=True))

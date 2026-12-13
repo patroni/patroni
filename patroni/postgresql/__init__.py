@@ -1255,7 +1255,7 @@ class Postgresql(ClusterSite):
         # We use RemoteMember here because it has the logic to map and sanitize connection parameters
         member = RemoteMember('', {'conn_kwargs': {'host': host, 'port': port}})
         conn_kwargs = member.conn_kwargs(self.config.replication)
-        conn_kwargs.update(replication=1)
+        conn_kwargs.update(replication=1, **self.config.keepalive_params)
         with get_connection_cursor(**conn_kwargs) as cur:
             yield cur
 
