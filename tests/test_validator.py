@@ -383,6 +383,23 @@ class TestValidator(unittest.TestCase):
         errors = schema(c)
         self.assertIn("tags  Multiple of ('nofailover', 'failover_priority') provided", errors)
 
+    def test_citus_database(self, *args):
+        c = copy.deepcopy(config)
+        c["citus"] = {"group": 0}
+        errors = schema(c)
+        self.assertIn("citus.database  is not defined.", errors)
+        self.assertIn("citus.databases  is not defined.", errors)
+        c["citus"]["databases"] = ["citus", 1]
+        errors = schema(c)
+        self.assertIn("citus.databases.1 1 is not a string", errors)
+        c["citus"]["databases"] = ["citus", "foo"]
+        self.assertEqual([e for e in schema(c) if e.startswith("citus")], [])
+        c["citus"]["database"] = "citus"
+        errors = schema(c)
+        self.assertIn("citus  Multiple of ('database', 'databases') provided", errors)
+        del c["citus"]["databases"]
+        self.assertEqual([e for e in schema(c) if e.startswith("citus")], [])
+
     def test_failover_priority_int(self, *args):
         c = copy.deepcopy(config)
         del c["tags"]["nofailover"]
@@ -624,6 +641,24 @@ class TestValidator(unittest.TestCase):
         c['raft']['connection_retry_time'] = -1
         errors = schema(c)
         self.assertTrue(any('connection_retry_time' in e for e in errors))
+
+    def test_validate_sync_cross_site(self, mock_out, mock_err):
+        c = copy.deepcopy(config)
+        c['bootstrap']['dcs']['synchronous_cross_site'] = 'local_only'
+        errors = schema(c)
+        output = "\n".join(errors)
+        self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
+
+        c['bootstrap']['dcs']['synchronous_cross_site'] = 'Local_only'
+        errors = schema(c)
+        output = "\n".join(errors)
+        self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
+
+        c['bootstrap']['dcs']['synchronous_cross_site'] = 'local-only'
+        errors = schema(c)
+        output = "\n".join(errors)
+        self.assertEqual(['bootstrap.dcs.synchronous_cross_site', 'postgresql.bin_dir',
+                          'raft.bind_addr', 'raft.self_addr'], parse_output(output))
 
     def test_synchronous_mode_validation(self, *args):
         c = copy.deepcopy(config)

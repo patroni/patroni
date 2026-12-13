@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 from patroni import global_config
 from patroni.config import ClusterConfig, Config, ConfigParseError
 from patroni.postgresql.misc import PostgresqlRole
+from patroni.utils import SyncCrossSiteMode
 
 from .test_ha import get_cluster_initialized_with_only_leader
 
@@ -460,3 +461,25 @@ class TestConfig(unittest.TestCase):
         # Modifying the result should not affect the config
         result['parameters']['shared_buffers'] = '1GB'
         self.assertEqual(self.config['postgresql']['parameters']['shared_buffers'], '256MB')
+
+    def test_global_config_sync_cross_site_mode(self):
+        config = {'synchronous_mode': True, 'synchronous_cross_site': 'invalid'}
+        cluster = get_cluster_initialized_with_only_leader(cluster_config=ClusterConfig(1, config, 1))
+        test_config = global_config.from_cluster(cluster)
+        with self.assertLogs('patroni.global_config', level='WARNING') as logs:
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+            # the invalid value is logged again after it was changed
+            config = {'synchronous_mode': True, 'synchronous_cross_site': 'Remote_Only'}
+            test_config.update(get_cluster_initialized_with_only_leader(cluster_config=ClusterConfig(2, config, 2)))
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.REMOTE_ONLY)
+            test_config.update(cluster)
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+        self.assertEqual(logs.output, 2 * ["WARNING:patroni.global_config:"
+                                           "Invalid value of synchronous_cross_site: 'invalid', defaulting to 'any'"])
+
+    def test_build_effective_configuration_invalid_citus(self):
+        for citus in ({'group': 0, 'databases': ['citus', 1]}, {'group': 0, 'databases': 'citus'}, {'group': 0}):
+            self.assertNotIn('citus', self.config._build_effective_configuration({}, {'citus': citus}))
+        for citus in ({'group': 0, 'databases': ['citus', 'foo']}, {'group': 0, 'database': 'citus'}):
+            self.assertEqual(self.config._build_effective_configuration({}, {'citus': citus})['citus'], citus)

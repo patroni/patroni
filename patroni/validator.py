@@ -17,8 +17,8 @@ from .dcs import dcs_modules
 from .exceptions import ConfigParseError, PatroniAssertionError
 from .log import type_logformat
 from .postgresql.sync import SYNC_STRICT_PLACEHOLDER
-from .utils import data_directory_is_empty, get_major_version, \
-    getaddrinfo, parse_bool, parse_int, parse_real, split_host_port
+from .utils import data_directory_is_empty, get_major_version, getaddrinfo, \
+    parse_bool, parse_int, parse_real, split_host_port, SyncCrossSiteMode
 
 # Additional parameters to fine-tune validation process
 _validation_params: Dict[str, Any] = {}
@@ -594,6 +594,29 @@ class AtMostOne(object):
         self.args = args
 
 
+class ExactlyOne(Or, AtMostOne):
+    """Mark that exactly one option from a :class:`Case` must be supplied.
+
+    Combines :class:`Or`, which requires at least one of the options, with :class:`AtMostOne`.
+
+    .. note::
+
+        It should be used together with a :class:`Case` object.
+
+    :Example:
+
+        .. code-block:: python
+
+            ExactlyOne("database", "databases"): Case({
+                "database": str,
+                "databases": [str],
+            })
+
+    The :class:`ExactlyOne` object is used to define that either ``database`` or ``databases`` must be provided, but
+    not both.
+    """
+
+
 class Optional(object):
     """Mark a configuration option as optional.
 
@@ -890,7 +913,7 @@ class Schema(object):
         data = cast(Dict[Any, Any], self.data)
         validators = cast(Dict[Any, Any], self.validator)
         for key in validators.keys():
-            if isinstance(key, AtMostOne) and len(list(self._data_key(key))) > 1:
+            if isinstance(key, AtMostOne) and sum(item in data for item in key.args) > 1:
                 yield Result(False, f"Multiple of {key.args} provided")
                 continue
             for d in self._data_key(key):
@@ -1100,6 +1123,14 @@ def validate_watchdog_mode(value: Any) -> None:
     assert_(value in (False, "off", "automatic", "required"))
 
 
+def validate_sync_cross_site(value: Any) -> None:
+    """Validate ``synchronous_cross_site`` configuration option.
+
+    :param value: value of ``synchronous_cross_site`` to be validated, compared case-insensitively.
+    """
+    assert_(value.lower() in [a.value for a in SyncCrossSiteMode.__members__.values()])
+
+
 def validate_synchronous_mode(value: Any) -> None:
     """Validate ``synchronous_mode`` configuration option.
 
@@ -1187,6 +1218,7 @@ setattr(validate_data_dir, 'expected_type', str)
 setattr(validate_binary_name, 'expected_type', str)
 setattr(validate_name, 'expected_type', str)
 setattr(validate_site, 'expected_type', str)
+setattr(validate_sync_cross_site, 'expected_type', str)
 validate_etcd = {
     Or("host", "hosts", "srv", "srv_suffix", "url", "proxy"): Case({
         "host": validate_host_port,
@@ -1304,6 +1336,7 @@ schema = Schema({
             },
             Optional("synchronous_mode"): validate_synchronous_mode,
             Optional("synchronous_mode_strict"): bool,
+            Optional("synchronous_cross_site"): validate_sync_cross_site,
             Optional("synchronous_node_count"): IntValidator(min=1, raise_assert=True),
             Optional("manage_synchronized_standby_slots"): bool,
         },
@@ -1383,7 +1416,7 @@ schema = Schema({
         },
     }),
     Optional("citus"): {
-        AtMostOne("database", "databases"): Case({
+        ExactlyOne("database", "databases"): Case({
             "database": str,
             "databases": [str]
         }),
