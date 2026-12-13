@@ -383,6 +383,23 @@ class TestValidator(unittest.TestCase):
         errors = schema(c)
         self.assertIn("tags  Multiple of ('nofailover', 'failover_priority') provided", errors)
 
+    def test_citus_database(self, *args):
+        c = copy.deepcopy(config)
+        c["citus"] = {"group": 0}
+        errors = schema(c)
+        self.assertIn("citus.database  is not defined.", errors)
+        self.assertIn("citus.databases  is not defined.", errors)
+        c["citus"]["databases"] = ["citus", 1]
+        errors = schema(c)
+        self.assertIn("citus.databases.1 1 is not a string", errors)
+        c["citus"]["databases"] = ["citus", "foo"]
+        self.assertEqual([e for e in schema(c) if e.startswith("citus")], [])
+        c["citus"]["database"] = "citus"
+        errors = schema(c)
+        self.assertIn("citus  Multiple of ('database', 'databases') provided", errors)
+        del c["citus"]["databases"]
+        self.assertEqual([e for e in schema(c) if e.startswith("citus")], [])
+
     def test_failover_priority_int(self, *args):
         c = copy.deepcopy(config)
         del c["tags"]["nofailover"]

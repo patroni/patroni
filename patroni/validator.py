@@ -594,6 +594,29 @@ class AtMostOne(object):
         self.args = args
 
 
+class ExactlyOne(Or, AtMostOne):
+    """Mark that exactly one option from a :class:`Case` must be supplied.
+
+    Combines :class:`Or`, which requires at least one of the options, with :class:`AtMostOne`.
+
+    .. note::
+
+        It should be used together with a :class:`Case` object.
+
+    :Example:
+
+        .. code-block:: python
+
+            ExactlyOne("database", "databases"): Case({
+                "database": str,
+                "databases": [str],
+            })
+
+    The :class:`ExactlyOne` object is used to define that either ``database`` or ``databases`` must be provided, but
+    not both.
+    """
+
+
 class Optional(object):
     """Mark a configuration option as optional.
 
@@ -890,7 +913,7 @@ class Schema(object):
         data = cast(Dict[Any, Any], self.data)
         validators = cast(Dict[Any, Any], self.validator)
         for key in validators.keys():
-            if isinstance(key, AtMostOne) and len(list(self._data_key(key))) > 1:
+            if isinstance(key, AtMostOne) and sum(item in data for item in key.args) > 1:
                 yield Result(False, f"Multiple of {key.args} provided")
                 continue
             for d in self._data_key(key):
@@ -1393,7 +1416,7 @@ schema = Schema({
         },
     }),
     Optional("citus"): {
-        AtMostOne("database", "databases"): Case({
+        ExactlyOne("database", "databases"): Case({
             "database": str,
             "databases": [str]
         }),
