@@ -1,7 +1,7 @@
 from typing import Any
 
 from patroni.exceptions import PatroniException
-from patroni.postgresql.mpp import AbstractMPP, get_mpp, Null
+from patroni.postgresql.mpp import AbstractMPP, get_mpp, iter_mpp_modules, Null
 
 from . import BaseTestPostgresql
 from .test_ha import get_cluster_initialized_with_leader
@@ -51,3 +51,6 @@ class TestMPP(BaseTestPostgresql):
         self.assertIsNone(nullHandler.bootstrap())
         self.assertIsNone(nullHandler.adjust_postgres_gucs({}))
         self.assertFalse(nullHandler.ignore_replication_slot({}))
+
+    def test_iter_mpp_modules(self):
+        self.assertIn('patroni.postgresql.mpp.citus', iter_mpp_modules())
