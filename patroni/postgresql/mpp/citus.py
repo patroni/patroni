@@ -338,9 +338,9 @@ class PgDistTask(PgDistGroup):
         # the worker, and once it is done notify the calling thread.
         self._event = Event()
 
-    def wait(self) -> None:
-        """Wait until this task is processed by a dedicated thread."""
-        self._event.wait()
+    def wait(self, timeout: Optional[float] = None) -> None:
+        """Wait until this task is processed by a dedicated thread, or *timeout* seconds have passed."""
+        self._event.wait(timeout)
 
     def wakeup(self) -> None:
         """Notify a thread that created a task that it was processed."""
@@ -727,7 +727,9 @@ class CitusDatabaseHandler(Citus, Thread):
         return task if self._add_task(task) else None
 
     def handle_event(self, cluster: Cluster, event: Dict[str, Any]) -> Optional[PgDistTask]:
-        if not self._ready_to_run.is_set():
+        # run() doesn't process tasks until the database is bootstrapped, which may never succeed. Ignore the event,
+        # tasks scheduled by sync_meta_data() will update pg_dist_node once the database is bootstrapped.
+        if not self._ready_to_run.is_set() or not self._bootstrapped:
             return
 
         worker = cluster.workers.get(event['group'])
@@ -817,8 +819,9 @@ class CitusHandler(Citus, AbstractMPPHandler):
         # validate_config() ensures that exactly one of `database` or `databases` is set. `config` must not be
         # modified: it is shared with Patroni configuration, which is validated again when it is rebuilt.
         databases: List[str] = config['databases'] if 'databases' in config else [config['database']]
+        # dict.fromkeys() removes duplicates, which would otherwise start threads that are never used
         self._citus_database_handlers = {database: CitusDatabaseHandler(postgresql, {**config, 'database': database})
-                                         for database in databases}
+                                         for database in dict.fromkeys(databases)}
 
     def schedule_cache_rebuild(self) -> None:
         for handler in self._citus_database_handlers.values():
@@ -842,8 +845,12 @@ class CitusHandler(Citus, AbstractMPPHandler):
             if task:
                 tasks.append(task)
 
-        for task in tasks:
-            task.wait()
+        if tasks:
+            # The worker stops waiting for the response after event['timeout'] seconds, there is no reason to keep
+            # the REST API thread busy for longer, even if some task is never processed.
+            deadline = time.monotonic() + event['timeout']
+            for task in tasks:
+                task.wait(deadline - time.monotonic())
 
     def bootstrap(self) -> None:
         for handler in self._citus_database_handlers.values():
