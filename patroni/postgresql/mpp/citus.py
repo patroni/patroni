@@ -410,8 +410,8 @@ class CitusDatabaseHandler(Citus, Thread):
         self._ready_to_run = Event()
         self.schedule_cache_rebuild()
         self._bootstrapped = False
-        if self.is_coordinator():
-            self.start()
+        # on workers the thread only bootstraps the database (see run())
+        self.start()
 
     def schedule_cache_rebuild(self) -> None:
         """Cache rebuild handler.
@@ -471,7 +471,10 @@ class CitusDatabaseHandler(Citus, Thread):
         to maintain `pg_dist_node`, therefore at least once per heartbeat
         loop we make sure that works registered in `self._pg_dist_group`
         cache are matching the cluster view from DCS by creating tasks
-        the same way as it is done from the REST API."""
+        the same way as it is done from the REST API.
+
+        Is called on the primary of every group. On workers it only wakes up
+        the run() method to bootstrap the database."""
 
         # notify run() method that it should start doing its job
         self._ready_to_run.set()
@@ -480,6 +483,9 @@ class CitusDatabaseHandler(Citus, Thread):
             # wake up run() method if it is waiting to retry the failed bootstrap
             with self._condition:
                 self._condition.notify()
+
+        if not self.is_coordinator():
+            return
 
         self.add_task('after_promote', CITUS_COORDINATOR_GROUP_ID, cluster,
                       self._postgresql.name, self._postgresql.connection_string)
@@ -627,6 +633,10 @@ class CitusDatabaseHandler(Citus, Thread):
                         self._condition.wait()
                     continue
 
+            # Only the coordinator maintains pg_dist_node, workers just need the database with the extension.
+            if not self.is_coordinator():
+                break
+
             try:
                 with self._condition:
                     if self._schedule_load_pg_dist_group:
@@ -719,9 +729,11 @@ class CitusDatabaseHandler(Citus, Thread):
             return task
 
     def bootstrap(self) -> None:
-        """Bootstrap handler.
+        """Create the database and the ``citus`` extension in it, and register the coordinator.
 
-        Is called when the new cluster is initialized (through ``initdb`` or a custom bootstrap method).
+        Is called when the new cluster is initialized with ``initdb``, and from :meth:`run` when the node is running as
+        a primary for the first time after Patroni started, in order to create databases that were added to the
+        configuration later. Therefore it must be idempotent.
         """
         conn_kwargs = {**self._postgresql.connection_pool.conn_kwargs,
                        'options': '-c synchronous_commit=local -c statement_timeout=0'}
@@ -806,9 +818,6 @@ class CitusHandler(Citus, AbstractMPPHandler):
             handler.on_demote()
 
     def sync_meta_data(self, cluster: Cluster) -> None:
-        if not self.is_coordinator():
-            return
-
         for handler in self._citus_database_handlers.values():
             handler.sync_meta_data(cluster)
 

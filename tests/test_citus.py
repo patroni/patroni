@@ -2,6 +2,7 @@ import time
 import unittest
 
 from copy import deepcopy
+from threading import Thread
 from typing import List
 from unittest.mock import Mock, patch, PropertyMock
 
@@ -58,6 +59,25 @@ class TestCitusDatabase(BaseTestPostgresql):
             self.c._bootstrapped = True
             self.c.sync_meta_data(self.cluster)
             mock_notify.assert_not_called()
+
+    @patch('patroni.postgresql.mpp.citus.logger.exception', Mock(side_effect=SleepException))
+    def test_run_on_worker(self):
+        with patch('patroni.postgresql.mpp.citus.Thread', Thread), \
+                patch.object(CitusDatabaseHandler, 'start') as mock_start:
+            worker = CitusDatabaseHandler(self.p, {'group': 1, 'database': 'citus'})
+        mock_start.assert_called_once()
+
+        worker.sync_meta_data(self.cluster)
+        self.assertTrue(worker._ready_to_run.is_set())
+        self.assertEqual(worker._tasks, [])
+
+        def bootstrap():
+            worker._bootstrapped = True
+
+        worker._condition.wait = Mock(side_effect=SleepException)
+        with patch.object(worker, 'bootstrap', Mock(side_effect=bootstrap)) as mock_bootstrap:
+            worker.run()  # workers only bootstrap the database, they don't maintain pg_dist_node
+        mock_bootstrap.assert_called_once()
 
     def test_handle_event(self):
         self.c.handle_event(self.cluster, {})
