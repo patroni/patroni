@@ -1235,6 +1235,27 @@ def keepalive_socket_options(timeout: int, idle: int, cnt: int = 3) -> Iterator[
         yield (socket.IPPROTO_TCP, TCP_KEEPCNT, cnt)
 
 
+def keepalive_libpq_params(timeout: int, idle: int, cnt: int = 3) -> Dict[str, int]:
+    """Get libpq connection parameters that configure TCP keepalive the same way as :func:`keepalive_socket_options`.
+
+    .. note::
+        libpq ignores parameters that are not supported by the platform, but fails to connect if a value is out of the
+        range allowed by the platform, therefore values are limited with :func:`apply_keepalive_limit`.
+
+    :param timeout: value for ``tcp_user_timeout``, in seconds.
+    :param idle: value for ``keepalives_idle``.
+    :param cnt: value for ``keepalives_count``.
+
+    :returns: a :class:`dict` with ``keepalives_idle``, ``keepalives_interval``, ``keepalives_count``, and
+        ``tcp_user_timeout`` (in milliseconds) connection parameters.
+    """
+    idle = apply_keepalive_limit('TCP_KEEPIDLE', idle)
+    return {'keepalives_idle': idle,
+            'keepalives_interval': keepalive_intvl(timeout, idle, cnt),
+            'keepalives_count': apply_keepalive_limit('TCP_KEEPCNT', cnt),
+            'tcp_user_timeout': apply_keepalive_limit('TCP_USER_TIMEOUT', int(timeout * 1000))}
+
+
 def enable_keepalive(sock: socket.socket, timeout: int, idle: int, cnt: int = 3) -> None:
     """Enable keepalive for *sock*.
 

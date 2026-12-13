@@ -174,7 +174,9 @@ to execute and any custom parameters that should be passed to that command. All 
     Always 'replica'
 --connstring
     Connection string to connect to the cluster member to clone from (primary or other replica). The user in the
-    connection string can execute SQL and replication protocol commands.
+    connection string can execute SQL and replication protocol commands. The connection string also contains TCP
+    keepalive parameters, calculated from ``ttl``, ``loop_wait``, and ``retry_timeout`` (see
+    :ref:`dynamic configuration <dynamic_configuration>`).
 
 A special ``no_leader`` parameter, if defined, allows Patroni to call the replica creation method even if there is no
 running leader or replicas. In that case, an empty string will be passed in a connection string. This is useful for

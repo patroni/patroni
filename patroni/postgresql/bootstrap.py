@@ -181,7 +181,8 @@ class Bootstrap(object):
             r = clone_member.conn_kwargs(self._postgresql.config.replication)
             # add the credentials to connect to the replica origin to pgpass.
             env = self._postgresql.config.write_pgpass(r)
-            connstring = self._postgresql.config.format_dsn({**r, 'password': None})
+            connstring = self._postgresql.config.format_dsn(
+                {**r, **self._postgresql.config.keepalive_params, 'password': None})
         else:
             connstring = ''
             env = os.environ.copy()

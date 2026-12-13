@@ -240,6 +240,7 @@ class Rewind(object):
         # to rewind from standby, but doing it from the real primary is always safer.
         if self._postgresql.major_version >= 100000:
             ret['target_session_attrs'] = 'read-write'
+        ret.update(self._postgresql.config.keepalive_params)
         return ret
 
     def _check_timeline_and_lsn(self, leader: Union[Leader, RemoteMember]) -> None:

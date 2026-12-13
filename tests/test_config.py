@@ -30,6 +30,10 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(self.config.set_dynamic_configuration({'standby_cluster': {}, 'postgresql': {
             'parameters': {'cluster_name': 1, 'hot_standby': 1, 'wal_keep_size': 1,
                            'track_commit_timestamp': 1, 'wal_level': 1, 'max_connections': '100'}}}))
+        # used to calculate TCP keepalive settings for connections to other members
+        self.assertTrue(self.config.set_dynamic_configuration({'ttl': 40, 'loop_wait': 5, 'retry_timeout': 7}))
+        self.assertEqual({k: self.config['postgresql'][k] for k in ('ttl', 'loop_wait', 'retry_timeout')},
+                         {'ttl': 40, 'loop_wait': 5, 'retry_timeout': 7})
 
     def test_reload_local_configuration(self):
         os.environ.update({
