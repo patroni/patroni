@@ -48,6 +48,17 @@ class TestCitusDatabase(BaseTestPostgresql):
         self.assertTrue(mock_logger_warning.call_args[0][0].startswith('Rolling back transaction'))
         self.assertTrue(repr(mock_logger_warning.call_args[0][1]).startswith('PgDistTask'))
 
+    def test_sync_meta_data(self):
+        self.c.sync_meta_data(self.cluster)
+        with patch.object(self.c._condition, 'notify') as mock_notify:
+            # tasks didn't change, but run() must be woken up to retry the failed bootstrap
+            self.c.sync_meta_data(self.cluster)
+            mock_notify.assert_called_once()
+            mock_notify.reset_mock()
+            self.c._bootstrapped = True
+            self.c.sync_meta_data(self.cluster)
+            mock_notify.assert_not_called()
+
     def test_handle_event(self):
         self.c.handle_event(self.cluster, {})
         self.c._ready_to_run.set()

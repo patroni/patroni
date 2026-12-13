@@ -476,6 +476,11 @@ class CitusDatabaseHandler(Citus, Thread):
         # notify run() method that it should start doing its job
         self._ready_to_run.set()
 
+        if not self._bootstrapped:
+            # wake up run() method if it is waiting to retry the failed bootstrap
+            with self._condition:
+                self._condition.notify()
+
         self.add_task('after_promote', CITUS_COORDINATOR_GROUP_ID, cluster,
                       self._postgresql.name, self._postgresql.connection_string)
 
@@ -616,7 +621,8 @@ class CitusDatabaseHandler(Citus, Thread):
                 try:
                     self.bootstrap()
                 except Exception as e:
-                    logger.error('Error while running bootstrap: %s', e)
+                    logger.error('Error while bootstrapping Citus database %s: %r', self._config['database'], e)
+                    # sync_meta_data() will wake us up on the next heartbeat loop if we are still running as primary
                     with self._condition:
                         self._condition.wait()
                     continue
