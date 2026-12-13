@@ -8,7 +8,6 @@ from urllib.parse import urlparse
 
 from ...dcs import Cluster
 from ...psycopg import connect, ProgrammingError, quote_ident
-from ...utils import parse_int
 from ..misc import PostgresqlRole, PostgresqlState
 from . import AbstractMPP, AbstractMPPHandler
 
@@ -363,19 +362,28 @@ class Citus(AbstractMPP):
     def validate_config(config: Any) -> bool:
         """Check whether provided config is good for a given MPP.
 
-        Exactly one of ``database`` (a string) or ``databases`` (a non-empty list of strings) must be set.
+        Exactly one of ``database`` (a string) or ``databases`` (a non-empty list of strings) must be set, and
+        ``group`` must be a non-negative integer.
+
+        .. note::
+            Is also used to remove an invalid ``citus`` section from the effective configuration, and must be
+            consistent with the ``citus`` section of the schema in ``patroni.validator``.
 
         :param config: configuration of ``citus`` MPP section.
 
         :returns: ``True`` is config passes validation, otherwise ``False``.
         """
-        return isinstance(config, dict) \
-            and ('database' in config) != ('databases' in config) \
-            and (isinstance(cast(Dict[str, Any], config).get('database'), str)
-                 or isinstance(cast(Dict[str, Any], config).get('databases'), list)
-                 and len(cast(Dict[str, List[Any]], config)['databases']) > 0
-                 and all(isinstance(db, str) for db in cast(Dict[str, List[Any]], config)['databases'])) \
-            and parse_int(cast(Dict[str, Any], config).get('group')) is not None
+        if not isinstance(config, dict):
+            return False
+        config = cast(Dict[str, Any], config)
+        group = config.get('group')
+        if not isinstance(group, int) or group < 0:
+            return False
+        if 'databases' not in config:
+            return isinstance(config.get('database'), str)
+        databases = config['databases']
+        return 'database' not in config and isinstance(databases, list) and len(cast(List[Any], databases)) > 0 \
+            and all(isinstance(db, str) for db in cast(List[Any], databases))
 
     @property
     def group(self) -> int:

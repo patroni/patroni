@@ -19,6 +19,7 @@ from .exceptions import ConfigParseError
 from .file_perm import pg_perm
 from .postgresql.config import ConfigHandler
 from .postgresql.misc import PostgresqlRole
+from .postgresql.mpp import get_mpp
 from .utils import deep_compare, parse_bool, parse_int, parse_real, patch_config
 from .validator import IntValidator, validate_name
 
@@ -729,12 +730,7 @@ class Config(object):
         config = self._safe_copy_dynamic_configuration(dynamic_configuration)
         for name, value in local_configuration.items():
             if name == 'citus':  # remove invalid citus configuration
-                if isinstance(value, dict) and isinstance(cast(Dict[str, Any], value).get('group'), int) \
-                    and ('database' in value) != ('databases' in value) \
-                    and (isinstance(cast(Dict[str, Any], value).get('database'), str)
-                         or isinstance(cast(Dict[str, Any], value).get('databases'), list)
-                         and len(cast(Dict[str, List[Any]], value)['databases']) > 0
-                         and all(isinstance(d, str) for d in cast(Dict[str, List[Any]], value)['databases'])):
+                if get_mpp({name: value}).is_enabled():
                     config[name] = value
             elif name == 'postgresql':
                 for name, value in (value or {}).items():

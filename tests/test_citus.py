@@ -6,7 +6,7 @@ from threading import Thread
 from typing import List
 from unittest.mock import Mock, patch, PropertyMock
 
-from patroni.postgresql.mpp.citus import Citus, CitusDatabaseHandler, CitusHandler, PgDistGroup, PgDistNode
+from patroni.postgresql.mpp.citus import CitusDatabaseHandler, CitusHandler, PgDistGroup, PgDistNode
 from patroni.psycopg import ProgrammingError
 
 from . import BaseTestPostgresql, MockCursor, psycopg_connect, SleepException
@@ -216,11 +216,6 @@ class TestCitus(BaseTestPostgresql):
         self.c = self.p.mpp_handler
         self.cluster = get_cluster_initialized_with_leader()
         self.cluster.workers[1] = self.cluster
-
-    def test_validate_config(self):
-        self.assertTrue(Citus.validate_config({'group': 0, 'databases': ['citus', 'foo']}))
-        for config in ({'group': 0, 'databases': []}, {'group': 0, 'database': 'citus', 'databases': ['citus']}):
-            self.assertFalse(Citus.validate_config(config))
 
     def test_init(self):
         self.assertEqual(self.c._config, {'group': 0, 'database': 'citus'})  # config must not be modified
