@@ -42,8 +42,13 @@ in a patroni configuration:
                 host: 1.2.3.4
                 port: 5432
                 primary_slot_name: patroni
+                application_name: standby_cluster
                 create_replica_methods:
                 - basebackup
+
+The optional ``application_name`` parameter sets the name used by the standby
+leader when connecting to the remote primary. If it is not specified, Patroni
+uses the name of the standby cluster node.
 
 Note, that these options will be applied only once during cluster bootstrap,
 and the only way to change them afterwards is through DCS.

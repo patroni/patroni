@@ -13,7 +13,7 @@ import time
 from collections import defaultdict
 from copy import deepcopy
 from http.client import HTTPException
-from threading import Condition, Lock, Thread
+from threading import Condition, Lock
 from typing import Any, Callable, cast, Collection, Dict, List, Optional, Tuple, Type, TYPE_CHECKING, Union
 
 import urllib3
@@ -23,6 +23,7 @@ from urllib3.exceptions import HTTPError
 
 from ..collections import EMPTY_DICT
 from ..exceptions import DCSError
+from ..interrupt import make_interruptible, WatchInterrupted, WatchStreamThread
 from ..postgresql.misc import PostgresqlRole, PostgresqlState
 from ..postgresql.mpp import AbstractMPP
 from ..utils import deep_compare, iter_response_objects, \
@@ -240,10 +241,10 @@ class K8sClient(object):
 
         def __init__(self, bypass_api_service: Optional[bool] = False) -> None:
             self._bypass_api_service = bypass_api_service
-            self.pool_manager = urllib3.PoolManager(**k8s_config.pool_config)
+            self.pool_manager = make_interruptible(urllib3.PoolManager(**k8s_config.pool_config))
             self._base_uri = k8s_config.server
             self._api_servers_cache = [k8s_config.server]
-            self._api_servers_cache_updated = 0
+            self._api_servers_cache_updated = float('-inf')
             self.set_api_servers_cache_ttl(10)
             self.set_read_timeout(10)
             try:
@@ -330,10 +331,11 @@ class K8sClient(object):
 
             if self._base_uri not in self._api_servers_cache:
                 self.set_base_uri(self._api_servers_cache[0])
-            self._api_servers_cache_updated = time.time()
+            self._api_servers_cache_updated = time.monotonic()
 
         def refresh_api_servers_cache(self) -> None:
-            if self._bypass_api_service and time.time() - self._api_servers_cache_updated > self._api_servers_cache_ttl:
+            if self._bypass_api_service and \
+                    time.monotonic() - self._api_servers_cache_updated > self._api_servers_cache_ttl:
                 self._refresh_api_servers_cache()
 
         def _load_api_servers_cache(self) -> None:
@@ -426,7 +428,7 @@ class K8sClient(object):
                     if TYPE_CHECKING:  # pragma: no cover
                         assert isinstance(retry, Retry)  # K8sConnectionFailed is raised only if retry is not None!
                     sleeptime = retry.sleeptime
-                    remaining_time = (retry.stoptime or time.time()) - sleeptime - time.time()
+                    remaining_time = retry.stoptime - sleeptime - time.monotonic()
                     nodes, timeout, retries = self._calculate_timeouts(api_servers, remaining_time)
                     if nodes == 0:
                         self._update_api_servers_cache = True
@@ -558,10 +560,11 @@ class CoreV1ApiProxy(object):
             func = func[:-4] + ('endpoints' if self._use_endpoints else 'config_map')
 
         def wrapper(*args: Any, **kwargs: Any) -> Any:
+            retriable_http_codes = self._retriable_http_codes | set(kwargs.pop('_retriable_http_codes', None) or [])
             try:
                 return getattr(self._core_v1_api, func)(*args, **kwargs)
             except k8s_client.rest.ApiException as e:
-                if e.status in self._retriable_http_codes or e.headers and 'retry-after' in e.headers:
+                if e.status in retriable_http_codes or e.headers and 'retry-after' in e.headers:
                     raise KubernetesRetriableException(e)
                 raise
         return wrapper
@@ -593,20 +596,15 @@ def catch_kubernetes_errors(func: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-class ObjectCache(Thread):
+class ObjectCache(WatchStreamThread):
 
     def __init__(self, dcs: 'Kubernetes', func: Callable[..., Any], retry: Retry,
                  condition: Condition, name: Optional[str] = None) -> None:
-        super(ObjectCache, self).__init__()
-        self.daemon = True
+        super(ObjectCache, self).__init__(condition)
         self._dcs = dcs
         self._func = func
         self._retry = retry
-        self._condition = condition
         self._name = name  # name of this pod
-        self._is_ready = False
-        self._response: Union[urllib3.HTTPResponse, bool, None] = None  # needs to be accessible from the `kill_stream`
-        self._response_lock = Lock()  # protect the `self._response` from concurrent access
         self._object_cache: Dict[str, K8sObject] = {}
         self._object_cache_lock = Lock()
         self._annotations_map = {self._dcs.leader_path: getattr(self._dcs, '_LEADER'),
@@ -678,63 +676,34 @@ class ObjectCache(Thread):
             if value_changed or name == self._dcs.leader_path and self._name != new_value:
                 self._dcs.event.set()
 
-    @staticmethod
-    def _finish_response(response: urllib3.HTTPResponse) -> None:
-        try:
-            response.close()
-        finally:
-            response.release_conn()
-
     def _do_watch(self, resource_version: str) -> None:
-        with self._response_lock:
-            self._response = None
-        response = self._watch(resource_version)
-        with self._response_lock:
-            if self._response is None:
-                self._response = response
-
-        if not self._response:
-            return self._finish_response(response)
-
-        for event in iter_response_objects(response):
-            if event['object'].get('code') == 410:
-                break
-            self._process_event(event)
+        with self._watch_interrupter.armed():
+            response = self._watch(resource_version)
+        try:
+            for event in iter_response_objects(response):
+                if event['object'].get('code') == 410:
+                    break
+                self._process_event(event)
+        finally:
+            self._finish_response(response)
 
     def _build_cache(self) -> None:
+        self._watch_interrupter.clear()
         objects = self._list()
-        with self._object_cache_lock:
+        with self._condition, self._object_cache_lock:
+            if self._watch_interrupter.is_set():
+                return
             self._object_cache = {item.metadata.name: item for item in objects.items}
-        with self._condition:
             self._is_ready = True
-            self._condition.notify()
+            self._condition.notify_all()
 
         try:
             self._do_watch(objects.metadata.resource_version)
+        except WatchInterrupted:
+            logger.debug('Watch request interrupted')
         finally:
             with self._condition:
                 self._is_ready = False
-            with self._response_lock:
-                response, self._response = self._response, None
-            if isinstance(response, urllib3.HTTPResponse):
-                self._finish_response(response)
-
-    def kill_stream(self) -> None:
-        sock = None
-        with self._response_lock:
-            if isinstance(self._response, urllib3.HTTPResponse):
-                try:
-                    sock = self._response.connection.sock if self._response.connection else None
-                except Exception:
-                    sock = None
-            else:
-                self._response = False
-        if sock:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-                sock.close()
-            except Exception as e:
-                logger.debug('Error on socket.shutdown: %r', e)
 
     def run(self) -> None:
         while True:
@@ -787,10 +756,9 @@ class Kubernetes(AbstractDCS):
         self._api = CoreV1ApiProxy(config.get('use_endpoints'), bypass_api_service)
         self._should_create_config_service = self._api.use_endpoints
         self.reload_config(config)
-        # leader_observed_record, leader_resource_version, and leader_observed_time are used only for leader race!
+        # leader_observed_record and leader_observed_time are used only for leader race!
         self._leader_observed_record: Dict[str, str] = {}
         self._leader_observed_time = None
-        self._leader_resource_version = None
         self.__do_not_watch = False
 
         self._condition = Condition()
@@ -857,7 +825,7 @@ class Kubernetes(AbstractDCS):
 
     def _wait_caches(self, stop_time: float) -> None:
         while not (self._pods.is_ready() and self._kinds.is_ready()):
-            timeout = stop_time - time.time()
+            timeout = stop_time - time.monotonic()
             if timeout <= 0:
                 raise RetryFailedError('Exceeded retry deadline')
             self._condition.wait(timeout)
@@ -887,8 +855,6 @@ class Kubernetes(AbstractDCS):
         leader_path = path[:-1] if self._api.use_endpoints else path + self._LEADER
         leader = nodes.get(leader_path)
         metadata = leader and leader.metadata
-        if leader_path == self.leader_path:  # We want to memorize leader_resource_version only for our cluster
-            self._leader_resource_version = metadata.resource_version if metadata else None
         annotations: Dict[str, str] = metadata and metadata.annotations or {}
 
         # get last known leader lsn and slots
@@ -907,7 +873,10 @@ class Kubernetes(AbstractDCS):
         if leader_path == self.leader_path and (leader_record or self._leader_observed_record)\
                 and leader_record != self._leader_observed_record:
             self._leader_observed_record = leader_record
-            self._leader_observed_time = time.time()
+            # Use monotonic time: _leader_observed_time is used for a local TTL check
+            # (measuring elapsed time since leader was last observed), not for comparison
+            # with external timestamps, so monotonic time is appropriate.
+            self._leader_observed_time = time.monotonic()
 
         leader = leader_record.get(self._LEADER)
         try:
@@ -916,8 +885,10 @@ class Kubernetes(AbstractDCS):
             ttl = self._ttl
 
         # We want to check validity of the leader record only for our own cluster
+        # Using monotonic time for local TTL duration check (see above).
         if leader_path == self.leader_path and\
-                not (metadata and self._leader_observed_time and self._leader_observed_time + ttl >= time.time()):
+                not (metadata and self._leader_observed_time is not None
+                     and self._leader_observed_time + ttl >= time.monotonic()):
             leader = None
 
         if metadata:
@@ -975,7 +946,7 @@ class Kubernetes(AbstractDCS):
     ) -> Union[Cluster, Dict[int, Cluster]]:
         if TYPE_CHECKING:  # pragma: no cover
             assert self._retry.deadline is not None
-        stop_time = time.time() + self._retry.deadline
+        stop_time = time.monotonic() + self._retry.deadline
         self._api.refresh_api_servers_cache()
         try:
             with self._condition:
@@ -1187,17 +1158,18 @@ class Kubernetes(AbstractDCS):
                                   resource_version: Optional[str], ips: List[str]) -> bool:
         retry = self._retry.copy()
 
-        def _retry(*args: Any, **kwargs: Any) -> Any:
-            kwargs['_retry'] = retry
+        def _retry_403(*args: Any, **kwargs: Any) -> Any:
+            kwargs.update(_retry=retry, _retriable_http_codes=frozenset([403]))
             return retry(*args, **kwargs)
 
         try:
-            return bool(self._patch_or_create(self.leader_path, annotations, resource_version, ips=ips, retry=_retry))
+            return bool(self._patch_or_create(self.leader_path, annotations, resource_version,
+                                              ips=ips, retry=_retry_403))
         except k8s_client.rest.ApiException as e:
             if e.status == 409:
                 logger.warning('Concurrent update of %s', self.leader_path)
             else:
-                logger.exception('Permission denied' if e.status == 403 else 'Unexpected error from Kubernetes API')
+                logger.exception('Unexpected error from Kubernetes API')
                 return False
         except (RetryFailedError, K8sException) as e:
             raise KubernetesError(e)
@@ -1205,6 +1177,10 @@ class Kubernetes(AbstractDCS):
         # if we are here, that means update failed with 409
         if not retry.ensure_deadline(1):
             return False  # No time for retry. Tell ha.py that we have to demote due to failed update.
+
+        def _retry(*args: Any, **kwargs: Any) -> Any:
+            kwargs['_retry'] = retry
+            return retry(*args, **kwargs)
 
         # Try to get the latest version directly from K8s API instead of relying on async cache
         try:
@@ -1251,7 +1227,8 @@ class Kubernetes(AbstractDCS):
         leader_observed_record = kind_annotations or self._leader_observed_record
         annotations = {self._LEADER: self._name, 'ttl': str(self._ttl), 'renewTime': now,
                        'acquireTime': leader_observed_record.get('acquireTime') or now,
-                       'transitions': leader_observed_record.get('transitions') or '0'}
+                       'transitions': leader_observed_record.get('transitions') or '0',
+                       'current_site': self.site}
         if last_lsn:
             annotations[self._OPTIME] = str(last_lsn)
             annotations['slots'] = json.dumps(slots, separators=(',', ':')) if slots else None
@@ -1265,6 +1242,15 @@ class Kubernetes(AbstractDCS):
         return self._update_leader_with_retry(annotations, resource_version, self.__ips)
 
     def attempt_to_acquire_leader(self) -> bool:
+        # Another member can acquire the lock after the HA loop decides to enter the election.
+        # Check the lock again and use the resource version from that same snapshot for the conditional write.
+        # REST requests can replace the shared DCS fields, so those fields may no longer match the snapshot we checked.
+        cluster = self.get_cluster()
+        if cluster.leader_name and cluster.leader_name != self._name:
+            logger.info('Could not take out TTL lock')
+            return False
+        resource_version = cast(Optional[str], cluster.leader and cluster.leader.version)
+
         now = self._isotime()
         annotations = {self._LEADER: self._name, 'ttl': str(self._ttl),
                        'renewTime': now, 'acquireTime': now, 'transitions': '0'}
@@ -1279,16 +1265,6 @@ class Kubernetes(AbstractDCS):
             else:
                 annotations['acquireTime'] = self._leader_observed_record.get('acquireTime') or now
             annotations['transitions'] = str(transitions)
-
-        resource_version = self._leader_resource_version
-        if resource_version:
-            kind = self._kinds.get(self.leader_path)
-            # If leader object in cache was updated we should better use fresh resource_version
-            if kind and kind.metadata.resource_version != resource_version:
-                kind_annotations = kind and kind.metadata.annotations or EMPTY_DICT
-                # But, only in case if leader annotations didn't change
-                if all(kind_annotations.get(k) == self._leader_observed_record.get(k) for k in annotations.keys()):
-                    resource_version = kind.metadata.resource_version
 
         retry = self._retry.copy()
 
@@ -1327,6 +1303,7 @@ class Kubernetes(AbstractDCS):
                 # therefore we will check if annotations on the read object match expectations.
                 if kind and kind_resource_version != resource_version and\
                         all(kind_annotations.get(k) == v for k, v in annotations.items()):
+                    self._kinds.set(self.leader_path, kind)
                     ret = True
 
         if not ret:
@@ -1340,10 +1317,11 @@ class Kubernetes(AbstractDCS):
         """Unused"""
         raise NotImplementedError  # pragma: no cover
 
-    def manual_failover(self, leader: Optional[str], candidate: Optional[str],
-                        scheduled_at: Optional[datetime.datetime] = None, version: Optional[str] = None) -> bool:
+    def manual_failover(self, leader: Optional[str], candidate: Optional[str], site: Optional[str],
+                        scheduled_at: Optional[datetime.datetime] = None, version: Optional[str] = None
+                        ) -> bool:
         annotations = {'leader': leader or None, 'member': candidate or None,
-                       'scheduled_at': scheduled_at and scheduled_at.isoformat()}
+                       'scheduled_at': scheduled_at and scheduled_at.isoformat(), 'site': site or None}
         patch = bool(self.cluster and isinstance(self.cluster.failover, Failover) and self.cluster.failover.version)
         return bool(self.patch_or_create(self.failover_path, annotations, version, bool(version or patch), False))
 

@@ -17,10 +17,11 @@ from consul import base, Check, ConsulException, NotFound
 from urllib3.exceptions import HTTPError
 
 from ..exceptions import DCSError
+from ..interrupt import make_interruptible, WatchInterrupted
 from ..postgresql.misc import PostgresqlRole, PostgresqlState
 from ..postgresql.mpp import AbstractMPP
 from ..utils import deep_compare, parse_bool, Retry, RetryFailedError, split_host_port, uri, USER_AGENT
-from . import AbstractDCS, catch_return_false_exception, Cluster, ClusterConfig, \
+from . import AbstractLongPollingDCS, catch_return_false_exception, Cluster, ClusterConfig, \
     Failover, Leader, Member, ReturnFalseException, Status, SyncState, TimelineHistory
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -71,7 +72,7 @@ class HTTPClient(object):
         if ca_cert:
             kwargs['ca_certs'] = ca_cert
         kwargs['cert_reqs'] = ssl.CERT_REQUIRED if verify or ca_cert else ssl.CERT_NONE
-        self.http = urllib3.PoolManager(num_pools=10, maxsize=10, headers={}, **kwargs)
+        self.http = make_interruptible(urllib3.PoolManager(num_pools=10, maxsize=10, headers={}, **kwargs))
         self._ttl = 30
 
     def set_read_timeout(self, timeout: float) -> None:
@@ -234,7 +235,7 @@ def service_name_from_scope_name(scope_name: str) -> str:
     return service_name[0:230]
 
 
-class Consul(AbstractDCS):
+class Consul(AbstractLongPollingDCS):
 
     def __init__(self, config: Dict[str, Any], mpp: AbstractMPP) -> None:
         super(Consul, self).__init__(config, mpp)
@@ -274,7 +275,7 @@ class Consul(AbstractDCS):
         self._client = ConsulClient(**kwargs)
         self.set_retry_timeout(config['retry_timeout'])
         self.set_ttl(config.get('ttl') or 30)
-        self._last_session_refresh = 0
+        self._last_session_refresh = float('-inf')
         self.__session_checks = config.get('checks', [])
         self._register_service = config.get('register_service', False)
         self._previous_loop_register_service = self._register_service
@@ -340,7 +341,7 @@ class Consul(AbstractDCS):
 
     def _do_refresh_session(self, force: bool = False) -> bool:
         """:returns: `!True` if it had to create new session"""
-        if not force and self._session and self._last_session_refresh + self._loop_wait > time.time():
+        if not force and self._session and self._last_session_refresh + self._loop_wait > time.monotonic():
             return False
 
         if self._session:
@@ -359,7 +360,7 @@ class Consul(AbstractDCS):
                 self.adjust_ttl()
                 raise
 
-        self._last_session_refresh = time.time()
+        self._last_session_refresh = time.monotonic()
         return ret
 
     def refresh_session(self) -> bool:
@@ -542,7 +543,6 @@ class Consul(AbstractDCS):
             'port': conn_parts.port,
             'check': check,
             'tags': tags,
-            'enable_tag_override': True,
         }
 
         if state == PostgresqlState.STOPPED or (not self._register_service and self._previous_loop_register_service):
@@ -694,21 +694,27 @@ class Consul(AbstractDCS):
         return self.retry(self._client.kv.delete, self.sync_path, cas=version)
 
     def watch(self, leader_version: Optional[int], timeout: float) -> bool:
-        self._last_session_refresh = 0
+        self._last_session_refresh = float('-inf')
         if self.__do_not_watch:
             self.__do_not_watch = False
             return True
 
-        if leader_version:
-            end_time = time.time() + timeout
+        # wakeup() sets the event before it interrupts, so dropping old interruptions can't miss a new wakeup
+        self._watch_interrupter.clear()
+        if leader_version and not self.event.is_set():
+            end_time = time.monotonic() + timeout
             while timeout >= 1:
                 try:
-                    idx, _ = self._client.kv.get(self.leader_path, index=leader_version, wait=str(timeout) + 's')
+                    with self._watch_interrupter.armed():
+                        idx, _ = self._client.kv.get(self.leader_path, index=leader_version, wait=str(timeout) + 's')
                     return str(idx) != str(leader_version)
+                except WatchInterrupted:
+                    self.event.clear()
+                    return True
                 except (ConsulException, HTTPException, HTTPError, socket.error, socket.timeout):
                     logger.exception('watch')
 
-                timeout = end_time - time.time()
+                timeout = end_time - time.monotonic()
 
         try:
             return super(Consul, self).watch(None, timeout)

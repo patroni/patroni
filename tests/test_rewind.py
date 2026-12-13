@@ -1,7 +1,8 @@
-from unittest.mock import Mock, mock_open, patch, PropertyMock
+from unittest.mock import ANY, call, Mock, mock_open, patch, PropertyMock
 
 from patroni.postgresql import Postgresql
 from patroni.postgresql.cancellable import CancellableSubprocess
+from patroni.postgresql.config import ConfigHandler
 from patroni.postgresql.rewind import Rewind
 
 from . import BaseTestPostgresql, MockCursor, psycopg_connect
@@ -107,6 +108,32 @@ class TestRewind(BaseTestPostgresql):
             with patch.object(CancellableSubprocess, 'call', mock_cancellable_call1):
                 self.assertFalse(self.r.pg_rewind(r))
 
+    @patch.object(Postgresql, 'is_running', Mock(return_value=False))
+    def test_execute_writes_restore_command(self):
+        calls = Mock()
+        with patch.object(ConfigHandler, 'write_restore_command', calls.write_restore_command), \
+                patch.object(Rewind, 'pg_rewind', calls.pg_rewind), \
+                patch.object(Rewind, 'check_leader_is_not_in_recovery', Mock(return_value=True)):
+            self.leader.member.data.update(version='4.1.5', role='primary')
+            self.r.execute(self.leader)
+        self.assertEqual(calls.mock_calls[:2], [call.write_restore_command(self.leader), call.pg_rewind(ANY)])
+
+    def test_pg_rewind_restore_target_wal(self):
+        r = {'user': '', 'host': '', 'port': '', 'database': '', 'password': ''}
+        for version in (140000, 150000, 180000):
+            with patch.object(Postgresql, 'major_version', PropertyMock(return_value=version)), \
+                    patch.object(ConfigHandler, 'config_dir', PropertyMock(return_value=self.p.data_dir)), \
+                    patch('subprocess.check_output', Mock(return_value=b'cp /archive/%f %p')), \
+                    patch.object(CancellableSubprocess, 'call', Mock(side_effect=mock_cancellable_call0)) as mock_call:
+                self.assertTrue(self.r.pg_rewind(r))
+                self.assertIn('--restore-target-wal', mock_call.call_args[0][0])
+
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=150000)), \
+                patch('subprocess.check_output', Mock(return_value=b'')), \
+                patch.object(CancellableSubprocess, 'call', Mock(side_effect=mock_cancellable_call)) as mock_call:
+            self.assertFalse(self.r.pg_rewind(r))
+            self.assertNotIn('--restore-target-wal', mock_call.call_args[0][0])
+
     def test_pg_rewind_user_options(self):
         """Test pg_rewind with custom user options."""
         r = {'user': '', 'host': '', 'port': '', 'database': '', 'password': ''}
@@ -165,6 +192,74 @@ class TestRewind(BaseTestPostgresql):
                 del self.p.config._config['rewind']
             self.assertTrue(self.r.pg_rewind(r))
 
+    def test_pg_rewind_progress(self):
+        """Test that pg_rewind output is streamed to the log when --progress is among user options."""
+        r = {'user': '', 'host': '', 'port': '', 'database': '', 'password': ''}
+
+        def mock_call_with_stream_cb(self, cmd, *args, **kwargs):
+            mock_call_with_stream_cb.stream_cb = kwargs.pop('stream_cb', None)
+            communicate = kwargs.pop('communicate', None)
+            if isinstance(communicate, dict):
+                communicate.update(stdout=b'', stderr=b'')
+            return 0
+
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=150000)), \
+                patch('subprocess.check_output', Mock(return_value=b'foo %f %p %r %% % %')), \
+                patch.object(CancellableSubprocess, 'call', mock_call_with_stream_cb):
+
+            self.p.config._config['rewind'] = ['progress']
+            with patch('patroni.postgresql.rewind.logger.info') as mock_info:
+                self.assertTrue(self.r.pg_rewind(r))
+                # the stdout/stderr summary is not logged, the output has already been streamed line by line
+                mock_info.assert_called_with('pg_rewind exit code=%s', 0)
+                self.assertEqual(mock_info.call_count, 2)
+            self.assertEqual(mock_call_with_stream_cb.stream_cb, Rewind._log_output_line)
+
+            del self.p.config._config['rewind']
+            with patch('patroni.postgresql.rewind.logger.info') as mock_info:
+                self.assertTrue(self.r.pg_rewind(r))
+                self.assertEqual(mock_info.call_args_list[-2:],
+                                 [call(' stdout=%s', ''), call(' stderr=%s', '')])
+            self.assertIsNone(mock_call_with_stream_cb.stream_cb)
+
+        with patch('patroni.postgresql.rewind.logger.info') as mock_info:
+            Rewind._log_output_line('stderr', b'271/271 MB (100%) copied')
+            mock_info.assert_called_once_with('pg_rewind: %s', '271/271 MB (100%) copied')
+
+        with patch('patroni.postgresql.rewind.logger.info') as mock_info:
+            # pg_rewind writes empty lines, they must not pollute the log
+            Rewind._log_output_line('stdout', b'')
+            mock_info.assert_not_called()
+
+        with patch('patroni.postgresql.rewind.logger.info') as mock_info:
+            # the output is produced in the user's locale and must never break the callback
+            Rewind._log_output_line('stderr', b'pg_rewind: \xff')
+            mock_info.assert_called_once_with('pg_rewind: %s', 'pg_rewind: \ufffd')
+
+        def mock_call_missing_wal(self, cmd, *args, **kwargs):
+            mock_call_missing_wal.stream_cb = kwargs.pop('stream_cb', None)
+            communicate = kwargs.pop('communicate', None)
+            if isinstance(communicate, dict):
+                communicate.update(stdout=b'', stderr=b'')
+                communicate[mock_call_missing_wal.pipe] = \
+                    b'pg_rewind: error: could not open file ' \
+                    b'"data/postgresql0/pg_xlog/000000010000000000000003": No such file'
+            return 1
+
+        # On PostgreSQL < 15 the streamed output must remain available for the missing WAL detection,
+        # no matter whether pg_rewind reported the missing file on stderr or stdout
+        for pipe in ('stderr', 'stdout'):
+            mock_call_missing_wal.pipe = pipe
+            with patch.object(Postgresql, 'major_version', PropertyMock(return_value=120000)), \
+                    patch('subprocess.check_output', Mock(return_value=b'foo %f %p %r %% % %')), \
+                    patch.object(CancellableSubprocess, 'call', mock_call_missing_wal), \
+                    patch.object(Rewind, '_fetch_missing_wal', Mock(return_value=False)) as mock_fetch:
+                self.p.config._config['rewind'] = ['progress']
+                self.assertFalse(self.r.pg_rewind(r))
+                del self.p.config._config['rewind']
+                self.assertIsNotNone(mock_call_missing_wal.stream_cb)
+                mock_fetch.assert_called_once_with('foo %f %p %r %% % %', '000000010000000000000003')
+
     @patch.object(Rewind, 'can_rewind', PropertyMock(return_value=True))
     def test__get_local_timeline_lsn(self):
         self.r.trigger_check_diverged_lsn()
@@ -176,10 +271,22 @@ class TestRewind(BaseTestPostgresql):
             self.r.rewind_or_reinitialize_needed_and_possible(self.leader)
 
         with patch.object(Postgresql, 'is_running', Mock(return_value=True)), \
-                patch.object(MockCursor, 'fetchone', Mock(side_effect=Exception)), \
-                patch.object(MockCursor, 'fetchall',
-                             Mock(return_value=[(0, 0, 1, 1, 0, 0, 0, 0, 0, None, None, None)])):
-            self.r.rewind_or_reinitialize_needed_and_possible(self.leader)
+                patch.object(MockCursor, 'fetchone', Mock(side_effect=Exception)):
+            with patch.object(MockCursor, 'fetchall',
+                              Mock(return_value=[(0, 0, 1, 1, 0, 0, 0, 0, 0, None, None, None)])):
+                self.r.rewind_or_reinitialize_needed_and_possible(self.leader)
+
+            self.p.reset_cluster_info_state(None)
+            with patch.object(MockCursor, 'fetchall', Mock(side_effect=Exception)):
+                self.r.rewind_or_reinitialize_needed_and_possible(self.leader)
+
+                with patch.object(Postgresql, 'controldata',
+                                  Mock(return_value={'Database cluster state': 'in archive recovery',
+                                                     'Minimum recovery ending location': '0/1',
+                                                     "Min recovery ending loc's timeline": '1',
+                                                     'Latest checkpoint location': '0/1'})), \
+                        patch.object(Postgresql, 'is_starting', Mock(return_value=True)):
+                    self.r.rewind_or_reinitialize_needed_and_possible(self.leader)
 
     @patch.object(CancellableSubprocess, 'call', mock_cancellable_call)
     @patch.object(Postgresql, 'get_guc_value', Mock(return_value=''))
@@ -271,7 +378,7 @@ class TestRewind(BaseTestPostgresql):
 
             mock_popen.return_value.communicate.return_value = (
                 b'0, lsn: 0/040159C1, prev 0/\n',
-                b'pg_waldump: fatal: error in WAL record at 0/40159C1: invalid record '
+                b'pg_waldump: fatal: error in WAL record at 0/040159C1: invalid record '
                 b'length at 0/402DD98: expected at least 24, got 0\n'
             )
             self.r.reset_state()

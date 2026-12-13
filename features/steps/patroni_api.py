@@ -32,10 +32,10 @@ register_type(url=parse_url)
 @then('{name:name} is a leader after {time_limit:d} seconds')
 def is_a_leader(context, name, time_limit):
     time_limit *= context.timeout_multiplier
-    max_time = time.time() + int(time_limit)
+    max_time = time.monotonic() + int(time_limit)
     while (context.dcs_ctl.query("leader") != name):
         time.sleep(1)
-        assert time.time() < max_time, "{0} is not a leader in dcs after {1} seconds".format(name, time_limit)
+        assert time.monotonic() < max_time, "{0} is not a leader in dcs after {1} seconds".format(name, time_limit)
 
 
 @step('I sleep for {value:d} seconds')
@@ -79,6 +79,12 @@ def do_request(context, request_method, url, data):
         r = context.request_executor.request(request_method, url, data)
         if request_method == 'PATCH' and r.status == 409:
             r = context.request_executor.request(request_method, url, data)
+        elif request_method == 'PATCH' and r.status == 503:
+            for _ in range(2):
+                time.sleep(1)
+                r = context.request_executor.request(request_method, url, data)
+                if r.status != 503:
+                    break
     except Exception:
         context.status_code = context.response = None
     else:

@@ -11,16 +11,18 @@ from copy import deepcopy
 from datetime import datetime
 from enum import IntEnum
 from threading import current_thread, Lock
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING, Union
 
 from dateutil import tz
-from psutil import TimeoutExpired
+from psutil import AccessDenied, Process, TimeoutExpired
 
 from .. import global_config, psycopg
 from ..async_executor import CriticalTask
 from ..collections import CaseInsensitiveDict, CaseInsensitiveSet, EMPTY_DICT
-from ..dcs import Cluster, Leader, Member, slot_name_from_member_name
+from ..daemon import notify_systemd
+from ..dcs import Cluster, Leader, Member, RemoteMember, slot_name_from_member_name
 from ..exceptions import PostgresConnectionException
+from ..site import ClusterSite
 from ..tags import Tags
 from ..utils import data_directory_is_empty, parse_int, polling_loop, Retry, RetryFailedError
 from .bootstrap import Bootstrap
@@ -63,7 +65,7 @@ def null_context():
     yield
 
 
-class Postgresql(object):
+class Postgresql(ClusterSite):
 
     POSTMASTER_START_TIME = "pg_catalog.pg_postmaster_start_time()"
     TL_LSN = ("CASE WHEN pg_catalog.pg_is_in_recovery() THEN 0 "
@@ -76,6 +78,13 @@ class Postgresql(object):
               "pg_catalog.pg_is_in_recovery() AND pg_catalog.pg_is_{0}_replay_paused()")
 
     def __init__(self, config: Dict[str, Any], mpp: AbstractMPP) -> None:
+        """Set up management of the local PostgreSQL instance and check whether it is already running.
+
+        :param config: PostgreSQL configuration for this Patroni member, including its name and data directory.
+        :param mpp: MPP implementation used to create the handler for this instance.
+        """
+        super(Postgresql, self).__init__(config.get('site'))
+
         self.name: str = config['name']
         self.scope: str = config['scope']
         self._data_dir: str = config['data_dir']
@@ -110,7 +119,15 @@ class Postgresql(object):
         self.__cb_called = False
         self.__cb_pending = None
 
-        self.cancellable = CancellableSubprocess()
+        # Patroni supplies these shutdown predicates after construction.
+        self.stopping: Callable[[], bool] = lambda: False
+        self.guard_owns_stop: Callable[[], bool] = lambda: False
+        self.cancellable = CancellableSubprocess(lambda: self.stopping())
+
+        # Track the launcher until it reports the postmaster PID. The lock keeps a stale PID-file lookup
+        # from overwriting the newly published postmaster.
+        self._postmaster_lock = Lock()
+        self._launch_process: Optional[Process] = None
 
         self._sysid = ''
         self.retry = Retry(max_tries=-1, deadline=config['retry_timeout'] / 2.0, max_delay=1,
@@ -121,7 +138,7 @@ class Postgresql(object):
                                       retry_exceptions=PostgresConnectionException)
 
         self.set_role(self.get_postgres_role_from_data_directory())
-        self._state_entry_timestamp = 0
+        self._state_entry_timestamp = float('-inf')
 
         self._cluster_info_state = {}
         self._should_query_slots = True
@@ -146,13 +163,14 @@ class Postgresql(object):
 
             hba_saved = self.config.replace_pg_hba()
             ident_saved = self.config.replace_pg_ident()
+            hosts_saved = self.config.replace_pg_hosts()
 
             if self.major_version < 120000 or self.role == PostgresqlRole.PRIMARY:
                 # If PostgreSQL is running as a primary or we run PostgreSQL that is older than 12 we can
                 # call reload_config() once again (the first call happened in the ConfigHandler constructor),
                 # so that it can figure out if config files should be updated and pg_ctl reload executed.
-                self.config.reload_config(config, sighup=bool(hba_saved or ident_saved))
-            elif hba_saved or ident_saved:
+                self.config.reload_config(config, sighup=bool(hba_saved or ident_saved or hosts_saved))
+            elif hba_saved or ident_saved or hosts_saved:
                 self.reload()
         elif not self.is_running() and self.role == PostgresqlRole.PRIMARY:
             self.set_role(PostgresqlRole.DEMOTED)
@@ -210,6 +228,11 @@ class Postgresql(object):
         return self.major_version >= 110000
 
     @property
+    def supports_synchronized_standby_slots(self) -> bool:
+        """``True`` if the ``synchronized_standby_slots`` GUC is supported by Postgres."""
+        return self.major_version >= 170000
+
+    @property
     def cluster_info_query(self) -> str:
         """Returns the monitoring query with a fixed number of fields.
 
@@ -220,7 +243,8 @@ class Postgresql(object):
         3. for replicas we query pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), and  pg_is_wal_replay_paused()
         4. for v9.6+ we query primary_slot_name and primary_conninfo from pg_stat_get_wal_receiver()
         5. for v11+ with permanent logical slots we query from pg_replication_slots and aggregate the result
-        6. for standby_leader node running v9.6+ we also query pg_control_checkpoint to fetch timeline_id
+        6. for standby_leader node running v9.6+ we also query pg_control_checkpoint to fetch timeline_id,
+           or pg_stat_get_recovery to fetch last_replayed_tli on v19+
         7. if sync replication is enabled we query pg_stat_replication and aggregate the result.
            In addition to that we get current values of synchronous_commit and synchronous_standby_names GUCs.
 
@@ -240,12 +264,9 @@ class Postgresql(object):
                         and self.role in (PostgresqlRole.PRIMARY, PostgresqlRole.PROMOTED) else "'on', '', NULL")
 
         if self._major_version >= 90600:
-            filter_failover = ' WHERE NOT failover' if self._major_version >= 170000 else ''
+            pg_replication_slots_query = self.slots_handler.pg_replication_slots_query(True)
             extra = ("pg_catalog.current_setting('restore_command')" if self._major_version >= 120000 else "NULL") +\
-                ", " + ("(SELECT pg_catalog.json_agg(s.*) FROM (SELECT slot_name, slot_type as type, datoid::bigint, "
-                        "plugin, catalog_xmin, pg_catalog.pg_wal_lsn_diff(confirmed_flush_lsn, '0/0')::bigint"
-                        " AS confirmed_flush_lsn, pg_catalog.pg_wal_lsn_diff(restart_lsn, '0/0')::bigint"
-                        f" AS restart_lsn, xmin FROM pg_catalog.pg_get_replication_slots(){filter_failover}) AS s)"
+                ", " + (f"(SELECT pg_catalog.json_agg(s.*) FROM ({pg_replication_slots_query}) AS s)"
                         if self._should_query_slots and self.can_advance_slots else "NULL") + extra
 
             written_lsn = ("pg_catalog.pg_wal_lsn_diff(written_lsn, '0/0')::bigint"
@@ -253,7 +274,10 @@ class Postgresql(object):
             extra = (", CASE WHEN latest_end_lsn IS NULL THEN NULL ELSE received_tli END, {0}, slot_name, "
                      "conninfo, status, {1} FROM pg_catalog.pg_stat_get_wal_receiver()").format(written_lsn, extra)
             if self.role == PostgresqlRole.STANDBY_LEADER:
-                extra = "timeline_id" + extra + ", pg_catalog.pg_control_checkpoint()"
+                if self._major_version >= 190000:
+                    extra = "last_replayed_tli" + extra + ", pg_catalog.pg_stat_get_recovery()"
+                else:
+                    extra = "timeline_id" + extra + ", pg_catalog.pg_control_checkpoint()"
             else:
                 extra = "0" + extra
         else:
@@ -308,12 +332,12 @@ class Postgresql(object):
         """Builds and executes the initdb command.
 
         :param args: List of arguments to be joined into the initdb command.
-        :param kwargs: Keyword arguments to pass to ``subprocess.call``.
+        :param kwargs: Keyword arguments to pass to :func:`subprocess.call`.
 
-        :returns: ``True`` if the result of ``subprocess.call`, the exit code, is ``0``.
+        :returns: ``True`` if ``initdb`` exits with status zero, ``False`` if it fails or shutdown prevents launch.
         """
         initdb = [self.pgcommand('initdb')] + list(args) + [self.data_dir]
-        return subprocess.call(initdb, **kwargs) == 0
+        return not self.stopping() and subprocess.call(initdb, **kwargs) == 0
 
     def pg_isready(self) -> PgIsReadyStatus:
         """Runs pg_isready to see if PostgreSQL is accepting connections.
@@ -426,6 +450,18 @@ class Postgresql(object):
         except RetryFailedError as exc:
             raise PostgresConnectionException(str(exc)) from exc
 
+    def was_restored_from_backup(self) -> bool:
+        """Check whether the data directory was restored from a base backup.
+
+        The presence of a ``backup_label`` file in the data directory indicates that PostgreSQL has not yet
+        completed recovery from a base backup. It is checked only for PostgreSQL 15+, because earlier versions
+        supported exclusive backups which could leave a stale ``backup_label`` behind after a primary crash.
+
+        :returns: ``True`` if running on PostgreSQL 15 or newer and the ``backup_label`` file exists in the
+            data directory, ``False`` otherwise.
+        """
+        return self._major_version >= 150000 and os.path.isfile(os.path.join(self._data_dir, 'backup_label'))
+
     def pg_control_exists(self) -> bool:
         return os.path.isfile(self._pg_control)
 
@@ -498,6 +534,11 @@ class Postgresql(object):
                     cluster_info_state['slots'] =\
                         self.slots_handler.process_permanent_slots(cluster_info_state['slots'])
                 self._cluster_info_state = cluster_info_state
+            except psycopg.OperationalError as e:
+                if e.diag.sqlstate == '57014':  # QueryCanceled
+                    self._cluster_info_state = {'error': str(e)}
+                else:
+                    raise
             except RetryFailedError as e:  # SELECT failed two times
                 self._cluster_info_state = {'error': str(e)}
                 if not self.is_starting() and self.pg_isready() == PgIsReadyStatus.REJECT:
@@ -656,19 +697,24 @@ class Postgresql(object):
         return None, None
 
     def is_running(self) -> Optional[PostmasterProcess]:
-        """Returns PostmasterProcess if one is running on the data directory or None. If most recently seen process
-        is running updates the cached process based on pid file."""
-        if self._postmaster_proc:
-            if self._postmaster_proc.is_running():
+        """Look up the running postmaster without overwriting a concurrent launch or PID-file refresh.
+
+        :returns: the tracked postmaster, or ``None`` if none was found.
+        """
+        cached = self._postmaster_proc
+        if cached:
+            if cached.is_running():
                 return self._postmaster_proc
-            self._postmaster_proc = None
             self._available_gucs = None
 
         # we noticed that postgres was restarted, force syncing of replication slots and check of logical slots
         self.slots_handler.schedule()
 
-        self._postmaster_proc = PostmasterProcess.from_pidfile(self.pgcommand('postgres'), self._data_dir)
-        return self._postmaster_proc
+        found = PostmasterProcess.from_pidfile(self.pgcommand('postgres'), self._data_dir)
+        with self._postmaster_lock:
+            if self._postmaster_proc is cached:
+                self._postmaster_proc = found
+            return self._postmaster_proc
 
     @property
     def cb_called(self) -> bool:
@@ -699,6 +745,9 @@ class Postgresql(object):
     def set_role(self, value: PostgresqlRole) -> None:
         with self._role_lock:
             self._role = value
+        if value not in (PostgresqlRole.PRIMARY, PostgresqlRole.MASTER, PostgresqlRole.PROMOTED) \
+                and hasattr(self, 'sync_handler'):
+            self.sync_handler.reset_state()
 
     @property
     def state(self) -> PostgresqlState:
@@ -708,13 +757,74 @@ class Postgresql(object):
     def set_state(self, value: PostgresqlState) -> None:
         with self._state_lock:
             self._state = value
-            self._state_entry_timestamp = time.time()
+            self._state_entry_timestamp = time.monotonic()
 
     def time_in_state(self) -> float:
-        return time.time() - self._state_entry_timestamp
+        return time.monotonic() - self._state_entry_timestamp
 
     def is_starting(self) -> bool:
         return self.state in (PostgresqlState.STARTING, PostgresqlState.BOOTSTRAP_STARTING)
+
+    def _publish_launch(self, process: Process) -> bool:
+        """Record the process so shutdown can find it during startup.
+
+        :param process: the launcher before it is allowed to start PostgreSQL, or the new postmaster before
+                        Patroni acknowledges its PID to the launcher.
+        :returns: ``True`` if startup may continue, ``False`` if shutdown was requested. In either case,
+                  the process is already tracked.
+        """
+        with self._postmaster_lock:
+            if isinstance(process, PostmasterProcess):
+                self._postmaster_proc = process
+                self._launch_process = None
+            else:
+                self._launch_process = process
+        return not self.stopping()
+
+    def _find_postmaster_for_shutdown(self) -> Tuple[Optional[PostmasterProcess], bool]:
+        """Find the postmaster to stop, checking the PID file if the cached process is gone.
+
+        :returns: ``(postmaster, False)`` if a process needs stopping, ``(None, True)`` if both the launcher and
+                  postmaster are gone, or ``(None, False)`` if a launch or handoff may still be in progress.
+        """
+        launcher, cached = self._launch_process, self._postmaster_proc
+        if cached is not None and PostmasterProcess.alive(cached):
+            return cached, False
+        found = PostmasterProcess.from_pidfile(self.pgcommand('postgres'), self._data_dir)
+        if found is not None and PostmasterProcess.alive(found):
+            return found, False
+        stopped = (launcher is None or not PostmasterProcess.alive(launcher)) \
+            and launcher is self._launch_process and cached is self._postmaster_proc
+        return None, stopped
+
+    def shutdown_fence(self, stop_timeout: Optional[int] = None) -> None:
+        """Stop PostgreSQL and wait until neither the postmaster nor its launcher is running.
+
+        Retry a failed fast-stop signal on the same postmaster even if its PID file disappears. After a successful
+        signal, use the normal shutdown escalation policy. Recheck for a launcher or replacement before returning.
+
+        :param stop_timeout: seconds to wait after signaling fast shutdown, then again after requesting immediate
+                             shutdown before killing the process tree. With no positive timeout, wait indefinitely.
+        """
+        postmaster = None
+        if stop_timeout is not None and stop_timeout <= 0:
+            stop_timeout = None
+        pg_ctl = self.pgcommand('pg_ctl')
+        while True:
+            try:
+                if postmaster is None or not PostmasterProcess.alive(postmaster):
+                    postmaster, stopped = self._find_postmaster_for_shutdown()
+                    if stopped:
+                        return
+
+                if postmaster is not None and postmaster.signal_stop('fast', pg_ctl) is None:
+                    if not self._wait_for_postmaster(postmaster, stop_timeout) \
+                            and not self.terminate_postmaster(postmaster, 'fast', stop_timeout, warn_on_kill=False):
+                        postmaster.wait()
+                    continue
+            except (AccessDenied, OSError):
+                pass
+            time.sleep(0.1)
 
     def wait_for_port_open(self, postmaster: PostmasterProcess, timeout: float) -> bool:
         """Waits until PostgreSQL opens ports."""
@@ -739,13 +849,19 @@ class Postgresql(object):
     def start(self, timeout: Optional[float] = None, task: Optional[CriticalTask] = None,
               block_callbacks: bool = False, role: Optional[PostgresqlRole] = None,
               after_start: Optional[Callable[..., Any]] = None) -> Optional[bool]:
-        """Start PostgreSQL
+        """Start PostgreSQL and check whether it is ready to accept connections.
 
-        Waits for postmaster to open ports or terminate so pg_isready can be used to check startup completion
-        or failure.
+        :param timeout: seconds to wait for the port to open and for startup to finish. Defaults to ``pg_ctl_timeout``.
+        :param task: optional critical task used to cancel launch or record the postmaster returned by the launcher.
+        :param block_callbacks: do not schedule an ``on_start`` callback, for example during a restart.
+        :param role: role to assign on startup. By default, infer it from the data directory.
+        :param after_start: optional callback invoked without arguments after a new start is confirmed successful.
+        :returns: ``True`` if already running or startup succeeded; ``False`` if refused, failed, or an explicit timeout
+                  expired; ``None`` if configuration was unavailable or startup is pending without an explicit timeout.
+        """
+        if self.stopping():
+            return False
 
-        :returns: True if start was initiated and postmaster ports are open,
-                  False if start failed, and None if postgres is still starting up"""
         # make sure we close all connections established against
         # the former node, otherwise, we might get a stalled one
         # after kill -9, which would report incorrect data to
@@ -779,6 +895,7 @@ class Postgresql(object):
         self.config.resolve_connection_addresses()
         self.config.replace_pg_hba()
         self.config.replace_pg_ident()
+        self.config.replace_pg_hosts()
 
         options = ['--{0}={1}'.format(p, configuration[p]) for p in self.config.CMDLINE_OPTIONS
                    if p in configuration and p not in ('wal_keep_segments', 'wal_keep_size')]
@@ -787,17 +904,19 @@ class Postgresql(object):
             return False
 
         with task or null_context():
-            if task and task.is_cancelled:
+            if task and task.is_cancelled or self.stopping():
                 logger.info("PostgreSQL start cancelled.")
                 return False
 
-            self._postmaster_proc = PostmasterProcess.start(self.pgcommand('postgres'),
-                                                            self._data_dir,
-                                                            self.config.postgresql_conf,
-                                                            options)
+            postmaster = PostmasterProcess.start(self.pgcommand('postgres'), self._data_dir,
+                                                 self.config.postgresql_conf, options, self._publish_launch)
+            with self._postmaster_lock:
+                if postmaster is not None:
+                    self._postmaster_proc = postmaster
+                self._launch_process = None
 
             if task:
-                task.complete(self._postmaster_proc)
+                task.complete(postmaster)
 
         start_timeout = timeout
         if not start_timeout:
@@ -807,7 +926,7 @@ class Postgresql(object):
                 start_timeout = 60
 
         # We want postmaster to open ports before we continue
-        if not self._postmaster_proc or not self.wait_for_port_open(self._postmaster_proc, start_timeout):
+        if not postmaster or not self.wait_for_port_open(postmaster, start_timeout):
             return False
 
         ret = self.wait_for_startup(start_timeout)
@@ -823,20 +942,16 @@ class Postgresql(object):
     def checkpoint(self, connect_kwargs: Optional[Dict[str, Any]] = None,
                    timeout: Optional[float] = None) -> Optional[str]:
         check_not_is_in_recovery = connect_kwargs is not None
-        connect_kwargs = connect_kwargs or self.connection_pool.conn_kwargs
-        for p in ['connect_timeout', 'options']:
-            connect_kwargs.pop(p, None)
-        if timeout:
-            connect_kwargs['connect_timeout'] = timeout
+        conn_kwargs = {**(connect_kwargs or self.connection_pool.conn_kwargs),
+                       'connect_timeout': timeout, 'options': '-c statement_timeout=0'}
         try:
-            with get_connection_cursor(**connect_kwargs) as cur:
-                cur.execute("SET statement_timeout = 0")
+            with get_connection_cursor(**conn_kwargs) as cur:
                 if check_not_is_in_recovery:
                     cur.execute('SELECT pg_catalog.pg_is_in_recovery()')
                     row = cur.fetchone()
                     if not row or row[0]:
                         return 'is_in_recovery=true'
-                cur.execute('CHECKPOINT')
+                cur.execute('CHECKPOINT (FLUSH_UNLOGGED)' if self.major_version >= 190000 else 'CHECKPOINT')
         except psycopg.Error:
             logger.exception('Exception during CHECKPOINT')
             return 'not accessible or not healthy'
@@ -844,15 +959,20 @@ class Postgresql(object):
     def stop(self, mode: str = 'fast', block_callbacks: bool = False, checkpoint: Optional[bool] = None,
              on_safepoint: Optional[Callable[..., Any]] = None, on_shutdown: Optional[Callable[[int, int], Any]] = None,
              before_shutdown: Optional[Callable[..., Any]] = None, stop_timeout: Optional[int] = None) -> bool:
-        """Stop PostgreSQL
+        """Stop PostgreSQL and wait for the postmaster to exit.
 
-        Supports a callback when a safepoint is reached. A safepoint is when no user backend can return a successful
-        commit to users. Currently this means we wait for user backends to close. But in the future alternate mechanisms
-        could be added.
-
-        :param on_safepoint: This callback is called when no user backends are running.
-        :param on_shutdown: is called when pg_controldata starts reporting `Database cluster state: shut down`
-        :param before_shutdown: is called after running optional CHECKPOINT and before running pg_ctl stop
+        :param mode: shutdown mode: ``smart``, ``fast`` (default), or ``immediate``.
+        :param block_callbacks: suppress the ``on_stop`` callback.
+        :param checkpoint: request a checkpoint before signaling a server that has finished startup. Defaults to
+                           ``True`` except in immediate mode.
+        :param on_safepoint: optional callback invoked without arguments once no user backend can return a successful
+                             commit. It may be invoked more than once.
+        :param on_shutdown: optional callback invoked during fast or smart shutdown when the shutdown checkpoint is
+                            known. Receives its LSN and the preceding switch LSN, or the checkpoint LSN again.
+        :param before_shutdown: optional callback invoked without arguments after the ``before_stop`` hook and before
+                                the postmaster is signaled.
+        :param stop_timeout: seconds to wait for the postmaster before escalating; ``None`` to wait indefinitely.
+        :returns: ``True`` if PostgreSQL stopped or was already down, ``False`` if the stop signal failed.
         """
         if checkpoint is None:
             checkpoint = False if mode == 'immediate' else True
@@ -874,6 +994,19 @@ class Postgresql(object):
     def _do_stop(self, mode: str, block_callbacks: bool, checkpoint: bool,
                  on_safepoint: Optional[Callable[..., Any]], on_shutdown: Optional[Callable[[int, int], Any]],
                  before_shutdown: Optional[Callable[..., Any]], stop_timeout: Optional[int]) -> Tuple[bool, bool]:
+        """Stop PostgreSQL with the hooks and safepoints used by normal HA shutdown.
+
+        :param mode: PostgreSQL shutdown mode.
+        :param block_callbacks: skip the transition to ``STOPPING`` during a restart.
+        :param checkpoint: request a checkpoint before stopping a server that has finished startup.
+        :param on_safepoint: optional callback invoked when no user backend can acknowledge a commit.
+        :param on_shutdown: optional callback receiving the shutdown checkpoint and preceding WAL switch LSNs.
+        :param before_shutdown: optional callback invoked after the pre-stop hook and before signaling the postmaster.
+        :param stop_timeout: seconds to wait before escalating, or ``None`` for no timeout.
+        :returns: a tuple ``(success, pg_signaled)``. ``(True, False)`` means no postmaster was found;
+              ``(True, True)`` means it stopped or was already gone when Patroni tried to signal it;
+              ``(False, True)`` means Patroni tried to signal it but the request failed.
+        """
         postmaster = self.is_running()
         if not postmaster:
             if on_safepoint:
@@ -899,11 +1032,14 @@ class Postgresql(object):
                 on_safepoint()
             return success, True
 
-        # We can skip safepoint detection if we don't have a callback
-        if on_safepoint:
-            # Wait for our connection to terminate so we can be sure that no new connections are being initiated
-            self._wait_for_connection_close(postmaster)
-            postmaster.wait_for_user_backends_to_close(stop_timeout)
+        # Wait for our connection to terminate to detect that PostgreSQL started shutting down.
+        self._wait_for_connection_close(postmaster)
+        # If the stopped PostgreSQL was started before Patroni (e.g. a takeover) it may have
+        # had NOTIFY_SOCKET in its environment and sent STOPPING=1 to systemd on shutdown.
+        # Re-assert READY=1 to counteract that when NotifyAccess=all is configured.
+        notify_systemd("READY=1")
+
+        if on_safepoint and postmaster.wait_for_user_backends_to_close(stop_timeout):
             on_safepoint()
 
         if on_shutdown and mode in ('fast', 'smart'):
@@ -915,6 +1051,8 @@ class Postgresql(object):
                     checkpoint_lsn, prev_lsn = self.latest_checkpoint_locations(data)
                     if checkpoint_lsn is not None and prev_lsn is not None:
                         on_shutdown(checkpoint_lsn, prev_lsn)
+                        if on_safepoint:
+                            on_safepoint()
                     break
                 elif data.get('Database cluster state', '').startswith('shut down'):  # shut down in recovery
                     break
@@ -924,27 +1062,46 @@ class Postgresql(object):
                 time.sleep(STOP_POLLING_INTERVAL)
                 i += STOP_POLLING_INTERVAL
 
-        try:
-            postmaster.wait(timeout=stop_timeout)
-        except TimeoutExpired:
+        if not self._wait_for_postmaster(postmaster, stop_timeout):
             logger.warning("Timeout during postmaster stop, aborting Postgres.")
             if not self.terminate_postmaster(postmaster, mode, stop_timeout):
                 postmaster.wait()
 
+        if on_safepoint:
+            on_safepoint()
         return True, True
 
+    @staticmethod
+    def _wait_for_postmaster(postmaster: PostmasterProcess, timeout: Optional[float]) -> bool:
+        """Wait for the given postmaster without sending it another signal.
+
+        :param postmaster: process whose exit to wait for.
+        :param timeout: seconds to wait, or ``None`` to wait indefinitely.
+        :returns: ``True`` if the process exited, ``False`` if the wait timed out.
+        """
+        try:
+            postmaster.wait(timeout=timeout)
+            return True
+        except TimeoutExpired:
+            return False
+
     def terminate_postmaster(self, postmaster: PostmasterProcess, mode: str,
-                             stop_timeout: Optional[int]) -> Optional[bool]:
+                             stop_timeout: Optional[int], *, warn_on_kill: bool = True) -> Optional[bool]:
+        """Escalate a timed-out stop, killing the process tree as a last resort.
+
+        :param postmaster: process whose initial stop timed out.
+        :param mode: initial shutdown mode; try immediate shutdown first after a smart or fast stop.
+        :param stop_timeout: seconds to wait after requesting immediate shutdown, or ``None`` for no timeout.
+        :param warn_on_kill: log a warning before sending ``SIGKILL``. The guard disables this because the log queue
+                             may be blocked.
+        :returns: ``True`` if the postmaster is gone, otherwise the result of :meth:`PostmasterProcess.signal_kill`.
+        """
         if mode in ['fast', 'smart']:
-            try:
-                success = postmaster.signal_stop('immediate', self.pgcommand('pg_ctl'))
-                if success:
-                    return True
-                postmaster.wait(timeout=stop_timeout)
+            if postmaster.signal_stop('immediate', self.pgcommand('pg_ctl')) \
+                    or self._wait_for_postmaster(postmaster, stop_timeout):
                 return True
-            except TimeoutExpired:
-                pass
-        logger.warning("Sending SIGKILL to Postmaster and its children")
+        if warn_on_kill:
+            logger.warning("Sending SIGKILL to Postmaster and its children")
         return postmaster.signal_kill()
 
     def terminate_starting_postmaster(self, postmaster: PostmasterProcess) -> None:
@@ -1025,13 +1182,19 @@ class Postgresql(object):
                 block_callbacks: bool = False, role: Optional[PostgresqlRole] = None,
                 before_shutdown: Optional[Callable[..., Any]] = None,
                 after_start: Optional[Callable[..., Any]] = None) -> Optional[bool]:
-        """Restarts PostgreSQL.
+        """Stop PostgreSQL and start it again without firing separate stop and start callbacks.
 
-        When timeout parameter is set the call will block either until PostgreSQL has started, failed to start or
-        timeout arrives.
-
-        :returns: True when restart was successful and timeout did not expire when waiting.
+        :param timeout: startup timeout in seconds, passed to :meth:`start`. Does not limit the preceding stop.
+        :param task: optional critical task passed to :meth:`start` to coordinate launch with cancellation.
+        :param block_callbacks: do not schedule the ``on_restart`` callback.
+        :param role: role to assign on startup, or ``None`` to infer it from the data directory.
+        :param before_shutdown: optional callback invoked without arguments before signaling the old postmaster.
+        :param after_start: optional callback invoked without arguments after confirming the new start.
+        :returns: ``False`` if shutdown prevents the restart or the stop fails; otherwise the result of :meth:`start`.
         """
+        if self.stopping():
+            return False
+
         self.set_state(PostgresqlState.RESTARTING)
         if not block_callbacks:
             self.__cb_pending = CallbackAction.ON_RESTART
@@ -1088,14 +1251,20 @@ class Postgresql(object):
 
     @contextmanager
     def get_replication_connection_cursor(self, host: Optional[str] = None, port: Union[int, str] = 5432,
-                                          **kwargs: Any) -> Iterator[Union['cursor', 'Cursor[Any]']]:
-        conn_kwargs = self.config.replication.copy()
-        conn_kwargs.update(host=host, port=int(port) if port else None, user=conn_kwargs.pop('username'),
-                           connect_timeout=3, replication=1, options='-c statement_timeout=2000')
+                                          **kwargs: Any) -> Generator[Union['cursor', 'Cursor[Any]'], None, None]:
+        # We use RemoteMember here because it has the logic to map and sanitize connection parameters
+        member = RemoteMember('', {'conn_kwargs': {'host': host, 'port': port}})
+        conn_kwargs = member.conn_kwargs(self.config.replication)
+        conn_kwargs.update(replication=1)
         with get_connection_cursor(**conn_kwargs) as cur:
             yield cur
 
     def get_replica_timeline(self) -> Optional[int]:
+        if self._major_version >= 190000:
+            try:
+                return self._query('SELECT last_replayed_tli FROM pg_catalog.pg_stat_get_recovery()')[0][0]
+            except Exception:
+                return logger.exception('Can not fetch local timeline from pg_stat_recovery')
         try:
             with self.get_replication_connection_cursor(**self.config.local_replication_address) as cur:
                 cur.execute('IDENTIFY_SYSTEM')
@@ -1209,21 +1378,43 @@ class Postgresql(object):
             self._do_before_stop(cmd)
 
     def _do_before_stop(self, cmd: str) -> None:
+        """Run the configured pre-stop hook unless the shutdown guard has taken over.
+
+        :param cmd: command line to split into the executable and its arguments.
+        """
         try:
-            ret = self.cancellable.call(shlex.split(cmd))
+            ret = self.cancellable.call(shlex.split(cmd), stopping=self.guard_owns_stop)
             if ret is not None:
                 logger.info('before_stop script `%s` exited with %s', cmd, ret)
         except Exception as e:
             logger.error('Exception when calling `%s`: %r', cmd, e)
 
     def promote(self, wait_seconds: int, task: CriticalTask,
-                before_promote: Optional[Callable[..., Any]] = None) -> Optional[bool]:
+                before_promote: Optional[Callable[..., Any]] = None,
+                after_promote: Optional[Callable[[], None]] = None) -> Optional[bool]:
+        """Request promotion and wait for PostgreSQL to leave recovery.
+
+        :param wait_seconds: seconds to wait for confirmation after ``pg_ctl promote`` succeeds.
+        :param task: critical task used to check cancellation and record the result of the ``pre_promote`` hook.
+        :param before_promote: optional callback invoked without arguments after the hook succeeds and before issuing
+                       the promotion command.
+        :param after_promote: optional callback invoked after ``pg_ctl promote -W`` succeeds and before waiting for
+                       PostgreSQL to leave recovery.
+        :returns: ``True`` if already promoted or promotion is confirmed, ``False`` if refused, cancelled, or failed,
+              or ``None`` if promotion was requested but not confirmed in time.
+        """
+        if self.stopping():
+            return False
         if self.role in (PostgresqlRole.PROMOTED, PostgresqlRole.PRIMARY):
             return True
 
         ret = self._pre_promote()
         with task:
             if task.is_cancelled:
+                return False
+            # the pre_promote script killed by a cancellation, e.g. of a forced reinitialize, didn't fail
+            if self.cancellable.is_cancelled:
+                logger.info("PostgreSQL promote cancelled.")
                 return False
             task.complete(ret)
 
@@ -1240,9 +1431,11 @@ class Postgresql(object):
         self.slots_handler.on_promote()
         self.mpp_handler.schedule_cache_rebuild()
 
-        ret = self.pg_ctl('promote', '-W')
+        ret = not self.stopping() and self.pg_ctl('promote', '-W')
         if ret:
             self.set_role(PostgresqlRole.PROMOTED)
+            if after_promote is not None:
+                after_promote()
             self.call_nowait(CallbackAction.ON_ROLE_CHANGE)
             ret = self._wait_promote(wait_seconds)
         return ret
@@ -1257,7 +1450,8 @@ class Postgresql(object):
 
         :returns: a tuple composed of 5 integers representing timeline, ``pg_current_wal_lsn()`` position
             on primary/the biggest value among receive and replay LSN on replicas, ``pg_control_checkpoint()``
-            value on a standby leader, receive and replay LSN on replicas (if available).
+            (``pg_stat_get_recovery()`` on v19+) timeline on a standby leader, receive and replay LSN on replicas
+            (if available).
         """
         # This method could be called from different threads (simultaneously with some other `_query` calls).
         # If it is called not from main thread we will create a new cursor to execute statement.

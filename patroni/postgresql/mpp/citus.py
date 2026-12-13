@@ -330,7 +330,7 @@ class PgDistTask(PgDistGroup):
         # If transaction was started, we need to COMMIT/ROLLBACK before the deadline
         self.timeout = timeout
         self.cooldown = cooldown or 10000  # 10s by default
-        self.deadline: float = 0
+        self.deadline: float = float('-inf')
 
         # All changes in the pg_dist_node are serialized on the Patroni
         # side by performing them from a thread. The thread, that is
@@ -399,8 +399,9 @@ class CitusDatabaseHandler(Citus, Thread):
         self.daemon = True
         if config:
             self._connection = postgresql.connection_pool.get(
-                'citus', {'dbname': config['database'],
-                          'options': '-c statement_timeout=0 -c idle_in_transaction_session_timeout=0'})
+                f'citus-{config["database"]}',
+                {'dbname': config['database'],
+                 'options': '-c statement_timeout=0 -c idle_in_transaction_session_timeout=0'})
         self._pg_dist_group: Dict[int, PgDistTask] = {}  # Cache of pg_dist_node: {groupid: PgDistTask()}
         self._tasks: List[PgDistTask] = []  # Requests to change pg_dist_group, every task is a `PgDistTask`
         self._in_flight: Optional[PgDistTask] = None  # Reference to the `PgDistTask` being changed in a transaction
@@ -572,7 +573,7 @@ class CitusDatabaseHandler(Citus, Thread):
             return True
         else:  # before_demote, before_promote
             if task.timeout:
-                task.deadline = time.time() + task.timeout
+                task.deadline = time.monotonic() + task.timeout
             if not self._in_flight:
                 self.query('BEGIN')
             self.update_group(task, True)
@@ -625,7 +626,7 @@ class CitusDatabaseHandler(Citus, Thread):
                     if self._schedule_load_pg_dist_group:
                         timeout = -1
                     elif self._in_flight:
-                        timeout = self._in_flight.deadline - time.time() if self._tasks else None
+                        timeout = self._in_flight.deadline - time.monotonic() if self._tasks else None
                     else:
                         timeout = -1 if self._tasks else None
 
@@ -654,7 +655,7 @@ class CitusDatabaseHandler(Citus, Thread):
                 # based on the outdated values of "state"/"role". To solve it we introduce an artificial timeout.
                 # Only when the timeout is reached new tasks could be scheduled from sync_meta_data()
                 if self._in_flight and self._in_flight.groupid == task.groupid and self._in_flight.timeout is not None\
-                        and self._in_flight.deadline > time.time():
+                        and self._in_flight.deadline > time.monotonic():
                     return False
 
             # Override already existing task for the same worker groupid

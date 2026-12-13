@@ -1,4 +1,5 @@
 import copy
+import errno
 import os
 import socket
 import tempfile
@@ -8,7 +9,9 @@ from io import StringIO
 from unittest.mock import Mock, mock_open, patch
 
 from patroni.dcs import dcs_modules
-from patroni.validator import Directory, populate_validate_params, schema, Schema
+from patroni.exceptions import ConfigParseError
+from patroni.postgresql.sync import SYNC_STRICT_PLACEHOLDER
+from patroni.validator import Directory, Or, populate_validate_params, schema, Schema, validate_host_port, WithSection
 
 available_dcs = [m.split(".")[-1] for m in dcs_modules()]
 config = {
@@ -94,6 +97,7 @@ config = {
         },
         "pg_hba": [u"string"],
         "pg_ident": ["string"],
+        "pg_hosts": ["string"],
         "pg_ctl_timeout": 1000,
         "use_pg_rewind": False
     },
@@ -343,6 +347,22 @@ class TestValidator(unittest.TestCase):
         self.assertEqual(['postgresql.bin_dir', 'postgresql.bin_name.postgres', 'raft.bind_addr', 'raft.self_addr'],
                          parse_output(output))
 
+    def test_validate_standby_cluster_port(self, mock_out, mock_err):
+        c = copy.deepcopy(config)
+
+        for port in [5432, '5432', '5432,5433']:
+            c['bootstrap']['dcs']['standby_cluster'] = {'host': '127.0.0.1', 'port': port}
+            errors = schema(c)
+            output = "\n".join(errors)
+            self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
+
+        for port in ['5432,abc', ['5432'], 65536, '5432,65536']:
+            c['bootstrap']['dcs']['standby_cluster'] = {'host': '127.0.0.1', 'port': port}
+            errors = schema(c)
+            output = "\n".join(errors)
+            self.assertEqual(['bootstrap.dcs.standby_cluster.port', 'postgresql.bin_dir',
+                              'raft.bind_addr', 'raft.self_addr'], parse_output(output))
+
     def test_one_of(self, _, __):
         c = copy.deepcopy(config)
         # Providing neither is fine
@@ -375,6 +395,15 @@ class TestValidator(unittest.TestCase):
         errors = schema(c)
         self.assertIn('tags.failover_priority -6 didn\'t pass validation: Wrong value', errors)
 
+    def test_thread_stack_size(self, *args):
+        c = copy.deepcopy(config)
+        c["thread_stack_size"] = 524288
+        errors = schema(c)
+        self.assertEqual([], [e for e in errors if "thread_stack_size" in e])
+        c["thread_stack_size"] = 65535
+        errors = schema(c)
+        self.assertIn("thread_stack_size 65535 didn't pass validation: Wrong value", errors)
+
     def test_json_log_format(self, *args):
         c = copy.deepcopy(config)
         c["log"]["type"] = "json"
@@ -400,6 +429,127 @@ class TestValidator(unittest.TestCase):
         errors = schema(c)
         output = "\n".join(errors)
         self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
+
+    def test_consul_host_port(self, mock_out, mock_err):
+        # The mocked agent accepts connections on ports 1000-9999 and refuses them on ports below 1000
+        def consul_errors(consul):
+            c = copy.deepcopy(config)
+            c['consul'] = consul
+            return [e for e in schema(c) if e.startswith('consul.')]
+
+        # Without a port in host and consul.port the default Consul port 8500 is used
+        self.assertEqual(consul_errors({'host': '127.0.0.1'}), [])
+        # consul.port is used if host has no port
+        self.assertEqual(consul_errors({'host': '127.0.0.1', 'port': 500}),
+                         ["consul.host 127.0.0.1 didn't pass validation: 127.0.0.1 (port 500) is not reachable"])
+        # consul.port takes precedence over the port in host
+        self.assertEqual(consul_errors({'host': '127.0.0.1:500', 'port': 8500}), [])
+        self.assertEqual(consul_errors({'host': '127.0.0.1:5000', 'port': 500}),
+                         ["consul.host 127.0.0.1:5000 didn't pass validation: "
+                          "127.0.0.1:5000 (port 500) is not reachable"])
+        # The port in host is used if consul.port is not set
+        self.assertEqual(consul_errors({'host': '127.0.0.1:500'}),
+                         ["consul.host 127.0.0.1:500 didn't pass validation: 127.0.0.1:500 is not reachable"])
+        # An invalid consul.port is reported on its own, host is checked with the port in it
+        self.assertEqual(parse_output("\n".join(consul_errors({'host': '127.0.0.1:5000', 'port': 'foo'}))),
+                         ['consul.port'])
+        self.assertEqual(parse_output("\n".join(consul_errors({'host': '127.0.0.1:invalidport'}))), ['consul.host'])
+        self.assertEqual(consul_errors({'host': 8500}), ['consul.host 8500 is not a string'])
+        # An out-of-range consul.port is reported under its own option path
+        for port in (-1, 0, 65536):
+            self.assertEqual(parse_output("\n".join(consul_errors({'host': '127.0.0.1', 'port': port}))),
+                             ['consul.port'])
+        # consul.host is not probed when consul.url is set, as the client takes the address from the URL
+        self.assertEqual(consul_errors({'url': 'http://127.0.0.1:500', 'host': '127.0.0.1:500'}), [])
+
+    def test_with_section(self, mock_out, mock_err):
+        def validate_equals_other(value, section):
+            if value != section['other']:
+                raise ConfigParseError('must be equal to other')
+            return True
+
+        validator = WithSection(validate_equals_other)
+        self.assertFalse(hasattr(validator.bind({}), 'expected_type'))
+        self.assertEqual(Schema({'value': validator, 'other': int})({'value': 1, 'other': 1}), [])
+        self.assertEqual(Schema({'value': validator, 'other': int})({'value': 1, 'other': 2}),
+                         ["value 1 didn't pass validation: must be equal to other"])
+        # A WithSection can only be bound to the section when it is a direct value of a dictionary
+        with self.assertRaises(ConfigParseError):
+            Schema({'value': Or(validator, int)})({'value': 1})
+
+    def test_dcs_ports_range(self, mock_out, mock_err):
+        c = copy.deepcopy(config)
+        c['exhibitor']['port'] = 0
+        errors = [e for e in schema(c) if e.startswith('exhibitor.')]
+        self.assertEqual(parse_output("\n".join(errors)), ['exhibitor.port'])
+
+        c = copy.deepcopy(config)
+        c['kubernetes']['ports'] = [{'name': 'x', 'port': 0}]
+        errors = [e for e in schema(c) if e.startswith('kubernetes.')]
+        self.assertEqual(parse_output("\n".join(errors)), ['kubernetes.ports.0.port'])
+
+    def test_host_port_explicit_zero(self, mock_out, mock_err):
+        # Only port 1 accepts connections, so replacing a written port 0 with port 1 becomes visible
+        connect_ex = Mock(side_effect=lambda host_port: 0 if host_port[1] == 1 else 1)
+        populate_validate_params(ignore_listen_port=False)
+        c = copy.deepcopy(config)
+        c['restapi']['listen'] = '127.0.0.1:0'
+
+        with patch('socket.socket.connect_ex', connect_ex):
+            self.assertEqual([e for e in schema(c) if e.startswith('restapi.listen')], [])
+            with self.assertRaises(ConfigParseError) as e:
+                validate_host_port('127.0.0.1:0')
+            self.assertIn('127.0.0.1:0 is not reachable', str(e.exception))
+
+            # A host without a port is still checked on port 1
+            c['restapi']['listen'] = '127.0.0.1'
+            self.assertEqual([e for e in schema(c) if e.startswith('restapi.listen')],
+                             ["restapi.listen 127.0.0.1 didn't pass validation: Port 1 is already in use."])
+
+    @staticmethod
+    def _wildcard_getaddrinfo(host, port, *args):
+        if host is None:
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('0.0.0.0', port)),
+                    (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('::', port, 0, 0))]
+        family = socket.AF_INET6 if ':' in host else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (host, port))]
+
+    @staticmethod
+    def _socket_without(*families, err=errno.EAFNOSUPPORT):
+        real_socket = socket.socket
+
+        def side_effect(family, *args):
+            if family in families:
+                raise OSError(err, os.strerror(err))
+            return real_socket(family, *args)
+        return side_effect
+
+    def test_listen_wildcard_unsupported_address_family(self, mock_out, mock_err):
+        c = copy.deepcopy(config)
+        c['postgresql']['listen'] = '*:543'
+        with patch('socket.getaddrinfo', Mock(side_effect=self._wildcard_getaddrinfo)):
+            # IPv6 is disabled in the kernel: "*" is still valid, since 0.0.0.0 is usable
+            with patch('socket.socket', Mock(side_effect=self._socket_without(socket.AF_INET6))):
+                self.assertNotIn('postgresql.listen', parse_output("\n".join(schema(c))))
+
+            # No address family is usable
+            with patch('socket.socket', Mock(side_effect=self._socket_without(socket.AF_INET, socket.AF_INET6))):
+                output = "\n".join(schema(c))
+                self.assertIn('postgresql.listen', parse_output(output))
+                self.assertIn('address families of 0.0.0.0, :: are not supported', output)
+
+            # Errors other than an unsupported address family are not ignored for "*"
+            with patch('socket.socket', Mock(side_effect=self._socket_without(socket.AF_INET6, err=errno.EMFILE))):
+                output = "\n".join(schema(c))
+                self.assertIn('postgresql.listen', parse_output(output))
+                self.assertIn("cannot create a socket for '::': {0}".format(os.strerror(errno.EMFILE)), output)
+
+            # An explicitly configured IPv6 address must fail if IPv6 is disabled
+            c['postgresql']['listen'] = '[::]:543'
+            with patch('socket.socket', Mock(side_effect=self._socket_without(socket.AF_INET6))):
+                output = "\n".join(schema(c))
+                self.assertIn('postgresql.listen', parse_output(output))
+                self.assertIn("cannot create a socket for '::': {0}".format(os.strerror(errno.EAFNOSUPPORT)), output)
 
     @patch('socket.socket.connect_ex', Mock(return_value=0))
     def test_bound_port_checks_without_ignore(self, mock_out, mock_err):
@@ -435,3 +585,86 @@ class TestValidator(unittest.TestCase):
 
         self.assertEqual(['postgresql.bin_dir'],
                          parse_output(output))
+
+    def test_invalid_name(self, mock_out, mock_err):
+        c = copy.deepcopy(config)
+        c["name"] = SYNC_STRICT_PLACEHOLDER
+        errors = schema(c)
+        output = "\n".join(errors)
+        self.assertEqual(['name', 'postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
+
+    def test_validate_raft_timeout_params(self, *args):
+        c = copy.deepcopy(config)
+        c['raft']['min_timeout'] = 5.0
+        c['raft']['max_timeout'] = 10.0
+        c['raft']['connection_retry_time'] = 0  # zero is valid for connection_retry_time
+        errors = schema(c)
+        for e in errors:
+            self.assertNotIn('min_timeout', e)
+            self.assertNotIn('max_timeout', e)
+            self.assertNotIn('connection_retry_time', e)
+        # negative value should fail
+        c['raft']['min_timeout'] = -1.0
+        errors = schema(c)
+        self.assertTrue(any('min_timeout' in e for e in errors))
+        # zero should fail for min_timeout
+        c['raft']['min_timeout'] = 0
+        errors = schema(c)
+        self.assertTrue(any('min_timeout' in e for e in errors))
+        # string should fail
+        c['raft']['min_timeout'] = 'abc'
+        errors = schema(c)
+        self.assertTrue(any('min_timeout' in e for e in errors))
+        # bool should fail (bool is a subclass of int in Python)
+        c['raft']['min_timeout'] = True
+        errors = schema(c)
+        self.assertTrue(any('min_timeout' in e for e in errors))
+        # negative should fail for connection_retry_time
+        c['raft']['min_timeout'] = 5.0
+        c['raft']['connection_retry_time'] = -1
+        errors = schema(c)
+        self.assertTrue(any('connection_retry_time' in e for e in errors))
+
+    def test_synchronous_mode_validation(self, *args):
+        c = copy.deepcopy(config)
+        # Test with True
+        c['bootstrap'] = {'dcs': {'synchronous_mode': True}}
+        errors = schema(c)
+        self.assertNotIn('bootstrap.dcs.synchronous_mode', "\n".join(errors))
+
+        # Test with False
+        c['bootstrap'] = {'dcs': {'synchronous_mode': False}}
+        errors = schema(c)
+        self.assertNotIn('bootstrap.dcs.synchronous_mode', "\n".join(errors))
+
+        # Test with "quorum"
+        c['bootstrap'] = {'dcs': {'synchronous_mode': 'quorum'}}
+        errors = schema(c)
+        self.assertNotIn('bootstrap.dcs.synchronous_mode', "\n".join(errors))
+
+        # Test with "on"
+        c['bootstrap'] = {'dcs': {'synchronous_mode': 'on'}}
+        errors = schema(c)
+        self.assertNotIn('bootstrap.dcs.synchronous_mode', "\n".join(errors))
+
+        # Test with invalid string value
+        c['bootstrap'] = {'dcs': {'synchronous_mode': 'invalid'}}
+        errors = schema(c)
+        self.assertTrue(any('bootstrap.dcs.synchronous_mode' in error for error in errors))
+
+        # Test with invalid numeric value (not a truthy/falsy recognized by parse_bool)
+        c['bootstrap'] = {'dcs': {'synchronous_mode': 123}}
+        errors = schema(c)
+        self.assertTrue(any('bootstrap.dcs.synchronous_mode' in error for error in errors))
+
+    def test_validate_site_empty_string(self, mock_out, mock_err):
+        c = copy.deepcopy(config)
+        c['site'] = ''
+        errors = schema(c)
+        output = "\n".join(errors)
+        self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr', 'site'], parse_output(output))
+
+        c['site'] = 'dc1'
+        errors = schema(c)
+        output = "\n".join(errors)
+        self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))

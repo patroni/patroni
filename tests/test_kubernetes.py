@@ -5,9 +5,9 @@ import socket
 import time
 import unittest
 
-from threading import Thread
+from threading import Thread, Timer
 from unittest import mock
-from unittest.mock import Mock, mock_open, patch, PropertyMock
+from unittest.mock import Mock, mock_open, patch
 
 import urllib3
 
@@ -15,10 +15,11 @@ from patroni.dcs import get_dcs
 from patroni.dcs.kubernetes import Cluster, k8s_client, k8s_config, K8sConfig, K8sConnectionFailed, \
     K8sException, K8sObject, Kubernetes, KubernetesError, KubernetesRetriableException, Retry, \
     RetryFailedError, SERVICE_HOST_ENV_NAME, SERVICE_PORT_ENV_NAME
+from patroni.interrupt import WatchInterrupted
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.postgresql.mpp import get_mpp
 
-from . import MockResponse, SleepException
+from . import HangingHTTPServer, MockResponse, read_after_kill_stream, SleepException
 
 
 def mock_list_namespaced_config_map(*args, **kwargs):
@@ -109,20 +110,21 @@ class TestK8sConfig(unittest.TestCase):
 
     def test_refresh_token(self):
         with patch('os.environ', {SERVICE_HOST_ENV_NAME: 'a', SERVICE_PORT_ENV_NAME: '1'}), \
+                patch('patroni.dcs.kubernetes.datetime') as mock_datetime, \
                 patch('os.path.isfile', Mock(side_effect=[True, True, False, True, True, True])), \
                 patch('builtins.open', Mock(side_effect=[
                     mock_open(read_data='cert')(), mock_open(read_data='a')(),
                     mock_open()(), mock_open(read_data='b')(), mock_open(read_data='c')()])):
-            k8s_config.load_incluster_config(token_refresh_interval=datetime.timedelta(milliseconds=1))
+            mock_datetime.datetime.now.side_effect = [datetime.datetime(1, 1, 1, 0, 0, 0)] * 2 + \
+                [datetime.datetime(1, 1, 1, 0, 0, 1)] * 4 + [datetime.datetime(1, 1, 1, 0, 0, 2)] * 3
+            k8s_config.load_incluster_config(token_refresh_interval=datetime.timedelta(milliseconds=100))
             self.assertEqual(k8s_config.headers.get('authorization'), 'Bearer a')
-            time.sleep(0.001)
             # token file doesn't exist
             self.assertEqual(k8s_config.headers.get('authorization'), 'Bearer a')
             # token file is empty
             self.assertEqual(k8s_config.headers.get('authorization'), 'Bearer a')
             # token refreshed
             self.assertEqual(k8s_config.headers.get('authorization'), 'Bearer b')
-            time.sleep(0.001)
             # token refreshed
             self.assertEqual(k8s_config.headers.get('authorization'), 'Bearer c')
             # no need to refresh token
@@ -254,13 +256,13 @@ class BaseTestKubernetes(unittest.TestCase):
 @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_config_map', mock_namespaced_kind, create=True)
 class TestKubernetesConfigMaps(BaseTestKubernetes):
 
-    @patch('time.time', Mock(side_effect=[1, 10.9, 100]))
+    @patch('time.monotonic', Mock(side_effect=[1, 10.9, 100]))
     def test__wait_caches(self):
         self.k._pods._is_ready = False
         with self.k._condition:
-            self.assertRaises(RetryFailedError, self.k._wait_caches, time.time() + 10)
+            self.assertRaises(RetryFailedError, self.k._wait_caches, time.monotonic() + 10)
 
-    @patch('time.time', Mock(return_value=time.time() + 100))
+    @patch('time.monotonic', Mock(return_value=time.monotonic() + 100))
     def test_get_cluster(self):
         self.k.get_cluster()
 
@@ -296,18 +298,22 @@ class TestKubernetesConfigMaps(BaseTestKubernetes):
 
     @patch.object(k8s_client.CoreV1Api, 'read_namespaced_config_map', create=True)
     def test_attempt_to_acquire_leader(self, mock_read):
-        metadata = k8s_client.V1ObjectMeta(resource_version='2', labels={'f': 'b'}, name='test',
-                                           annotations={'optime': '1234', 'leader': 'p-0', 'transitions': '0',
+        del self.k._kinds.get(self.k.leader_path).metadata.annotations['leader']
+        metadata = k8s_client.V1ObjectMeta(resource_version='2', labels={'f': 'b'}, name=self.k.leader_path,
+                                           annotations={'optime': '1234', 'leader': 'p-0', 'transitions': '1',
                                                         'renewTime': 'now', 'acquireTime': 'now', 'ttl': '30'})
         mock_read.return_value = k8s_client.V1ConfigMap(metadata=metadata)
+        self.k.get_cluster = Mock(return_value=self.k.get_cluster())
         with patch.object(k8s_client.CoreV1Api, 'patch_namespaced_config_map', create=True) as mock_patch:
             mock_patch.side_effect = K8sException
             self.assertRaises(KubernetesError, self.k.attempt_to_acquire_leader)
 
             mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
-            self.k._leader_resource_version = '0'
             self.k._isotime = Mock(return_value='now')
             self.assertTrue(self.k.attempt_to_acquire_leader())
+            with patch.object(self.k, 'patch_or_create', return_value=True) as release:
+                self.assertTrue(self.k.delete_leader(None))
+                release.assert_called_once_with(self.k.leader_path, {'leader': None}, '2', True, False, [])
 
             mock_read.side_effect = Exception
             self.assertFalse(self.k.attempt_to_acquire_leader())
@@ -316,15 +322,12 @@ class TestKubernetesConfigMaps(BaseTestKubernetes):
             self.assertRaises(KubernetesError, self.k.attempt_to_acquire_leader)
 
     def test_take_leader(self):
-        self.k.take_leader()
-        self.k._leader_observed_record['leader'] = 'test'
-        self.k.patch_or_create = Mock(return_value=False)
-        self.k.take_leader()
+        self.assertTrue(self.k.take_leader())
 
     def test_manual_failover(self):
         with patch.object(k8s_client.CoreV1Api, 'patch_namespaced_config_map',
                           Mock(side_effect=RetryFailedError('')), create=True):
-            self.k.manual_failover('foo', 'bar')
+            self.k.manual_failover('foo', 'bar', None)
 
     def test_set_config_value(self):
         with patch.object(k8s_client.CoreV1Api, 'patch_namespaced_config_map',
@@ -446,6 +449,35 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
         self.k._kinds._object_cache['test'].metadata.annotations['leader'] = 'p-1'
         self.assertFalse(self.k.update_leader(cluster, '123'))
 
+    @patch.object(k8s_client.CoreV1Api, 'read_namespaced_endpoints', create=True)
+    @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_endpoints', create=True)
+    def test_attempt_to_acquire_leader_with_stale_cluster_snapshot(self, mock_patch, mock_read):
+        metadata = k8s_client.V1ObjectMeta(resource_version='2', labels={'f': 'b'}, name='test',
+                                           annotations={'transitions': '5', 'renewTime': 'now',
+                                                        'acquireTime': 'now', 'ttl': '30'})
+        self.k._kinds.set('test', k8s_client.V1Endpoints(metadata=metadata))
+        self.assertTrue(self.k.get_cluster().is_unlocked())
+
+        metadata = k8s_client.V1ObjectMeta(resource_version='3', labels={'f': 'b'}, name='test',
+                                           annotations={'leader': 'p-1', 'transitions': '6', 'renewTime': 'now',
+                                                        'acquireTime': 'now', 'ttl': '30'})
+        mock_read.return_value = k8s_client.V1Endpoints(metadata=metadata)
+        self.k._kinds.set('test', mock_read.return_value)
+        # A REST API request (GET /cluster) reloads the cluster on the same DCS object
+        self.k.get_cluster()
+
+        mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
+        self.assertFalse(self.k.attempt_to_acquire_leader())
+        mock_patch.assert_not_called()
+
+        # The lock of the other member expired
+        self.k._leader_observed_time = float('-inf')
+        mock_patch.side_effect = mock_namespaced_kind
+        self.assertTrue(self.k.attempt_to_acquire_leader())
+        args = mock_patch.call_args[0]
+        self.assertEqual(args[2].metadata.resource_version, '3')
+        self.assertEqual(args[2].metadata.annotations['transitions'], '7')
+
     @patch('time.sleep', Mock())
     @patch.object(k8s_client.CoreV1Api, 'read_namespaced_endpoints', create=True)
     @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_endpoints', create=True)
@@ -459,8 +491,8 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
         mock_patch.side_effect = [k8s_client.rest.ApiException(409, ''),
                                   k8s_client.rest.ApiException(409, ''), mock_namespaced_kind()]
         mock_read.return_value.metadata.resource_version = '2'
-        mock_time = Mock(side_effect=[0, 0, 100, 200, 0, 0, 0, 0, 0, 100, 200])
-        with patch('time.time', mock_time), patch('time.time_ns', mock_time, create=True):
+        mock_time = Mock(side_effect=[0, 0, 200, 0, 0, 0, 0, 100])
+        with patch('time.monotonic', mock_time), patch('time.monotonic_ns', mock_time, create=True):
             self.assertFalse(self.k.update_leader(cluster, '123'))
             self.assertFalse(self.k.update_leader(cluster, '123'))
         mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
@@ -474,6 +506,11 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
         self.assertRaises(KubernetesError, self.k.update_leader, cluster, '123')
         mock_read.side_effect = Exception
         self.assertFalse(self.k.update_leader(cluster, '123'))
+        # Ensure 403 is retried by _retry_403
+        mock_patch.reset_mock()
+        mock_patch.side_effect = [k8s_client.rest.ApiException(403, ''), mock_namespaced_kind()]
+        self.assertTrue(self.k._update_leader_with_retry({}, '1', []))
+        self.assertEqual(mock_patch.call_count, 2)
 
     @patch('time.sleep', Mock())
     @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_endpoints',
@@ -543,6 +580,10 @@ class TestCacheBuilder(BaseTestKubernetes):
             {'type': 'MDIFIED', 'object': {'metadata': {'name': self.k.config_path}}}
         ) + '\n').encode('utf-8'), b'{"object":{', b'"code":410}}\n']
         self.k._kinds._build_cache()
+        mock_read_chunked.side_effect = WatchInterrupted
+        with patch('patroni.dcs.kubernetes.logger.debug') as mock_debug:
+            self.k._kinds._build_cache()
+            mock_debug.assert_called_once_with('Watch request interrupted')
 
     @patch('patroni.dcs.kubernetes.logger.error', Mock(side_effect=SleepException))
     @patch('patroni.dcs.kubernetes.ObjectCache._build_cache', Mock(side_effect=Exception))
@@ -554,18 +595,49 @@ class TestCacheBuilder(BaseTestKubernetes):
         self.k._pods._func = Mock(side_effect=Exception)
         self.assertRaises(Exception, self.k._pods._list)
 
-    @patch('patroni.dcs.kubernetes.ObjectCache._watch', Mock(return_value=None))
-    def test__do_watch(self):
-        self.assertRaises(AttributeError, self.k._kinds._do_watch, '1')
+    def test_kill_stream(self):
+        pool_manager = self.k._api._api_client.pool_manager
+        timeout = urllib3.Timeout(connect=5, read=10)
+        # setUp() created socket_options with fake TCP_KEEP* constants, which aren't valid on every platform
+        with HangingHTTPServer(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n') as server, \
+                patch.dict(pool_manager.connection_pool_kw, socket_options=None), \
+                patch('patroni.dcs.kubernetes.ObjectCache._watch', Mock(side_effect=lambda *_: pool_manager.urlopen(
+                    'GET', server.url, preload_content=False, retries=False, timeout=timeout))):
+            Timer(0.1, self.k._kinds.kill_stream).start()
+            self.assertRaises(WatchInterrupted, self.k._kinds._do_watch, '1')
 
     @patch.object(k8s_client.CoreV1Api, 'list_namespaced_config_map', mock_list_namespaced_config_map, create=True)
-    @patch('patroni.dcs.kubernetes.ObjectCache._watch', mock_watch)
-    @patch.object(urllib3.HTTPResponse, 'read_chunked', Mock(return_value=[]))
-    def test_kill_stream(self):
-        self.k._kinds.kill_stream()
-        with patch.object(urllib3.HTTPResponse, 'connection') as mock_connection:
-            mock_connection.sock.close.side_effect = Exception
-            self.k._kinds._do_watch('1')
-            self.k._kinds.kill_stream()
-        with patch.object(urllib3.HTTPResponse, 'connection', PropertyMock(side_effect=Exception)):
-            self.k._kinds.kill_stream()
+    def test_kill_stream_before_watch(self):
+        cache = self.k._kinds
+        list_objects = cache._list
+
+        def kill_while_listing():
+            cache.kill_stream()
+            return list_objects()
+
+        with patch.object(cache, '_watch', side_effect=WatchInterrupted) as watch:
+            with patch.object(cache._condition, 'notify_all', side_effect=cache.kill_stream):
+                cache._build_cache()
+            watch.assert_not_called()
+            with patch.object(cache, '_list', kill_while_listing), \
+                    patch.object(cache._condition, 'notify_all') as notify:
+                cache._build_cache()
+            notify.assert_not_called()
+            watch.assert_not_called()
+            cache._build_cache()
+            watch.assert_called_once()
+
+    @patch.object(k8s_client.CoreV1Api, 'list_namespaced_config_map', mock_list_namespaced_config_map, create=True)
+    def test_kill_stream_while_publishing(self):
+        cache = self.k._kinds
+        previous = cache._object_cache
+        with patch.object(cache, '_object_cache_lock') as lock, patch.object(self.k._condition, 'notify_all') as notify:
+            lock.__enter__.side_effect = cache.kill_stream
+            cache._build_cache()
+        notify.assert_not_called()
+        self.assertIs(cache._object_cache, previous)
+
+    @patch.object(k8s_client.CoreV1Api, 'list_namespaced_config_map', mock_list_namespaced_config_map, create=True)
+    def test_readers_wait_after_kill_stream(self):
+        for cluster in read_after_kill_stream(self.k._kinds, self.k.get_cluster):
+            self.assertEqual(cluster.leader_name, 'p-0')

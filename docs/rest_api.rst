@@ -5,6 +5,15 @@ Patroni REST API
 
 Patroni has a rich REST API, which is used by Patroni itself during the leader race, by the :ref:`patronictl` tool in order to perform failovers/switchovers/reinitialize/restarts/reloads, by HAProxy or any other kind of load balancer to perform HTTP health checks, and of course could also be used for monitoring. Below you will find the list of Patroni REST API endpoints.
 
+Receiving ``SIGTERM`` does not immediately stop the REST API. When the HA loop exits and REST API shutdown begins,
+Patroni stops accepting connections and interrupts pending request reads, blocked response writes, and TLS handshakes.
+New connections may time out rather than be refused immediately. Patroni runs HA shutdown before waiting for active
+REST handlers to finish.
+
+A connection can close without a response if the server still needs to read the request, even if the client has
+sent it in full. If a handler detects the interruption after parsing the headers but before dispatch, it attempts
+to send HTTP status code **503**. Any response write that would block after interruption is abandoned.
+
 Health check endpoints
 ----------------------
 For all health check ``GET`` requests Patroni returns a JSON document with the status of the node, along with the HTTP status code. If you don't want or don't need the JSON document, you might consider using the ``HEAD`` or ``OPTIONS`` method instead of ``GET``.
@@ -349,7 +358,7 @@ Retrieve the Patroni metrics in Prometheus format through the ``GET /metrics`` e
 	# TYPE patroni_failsafe_member gauge
 	patroni_failsafe_member{scope="batman",name="patroni1"} 0
 	# HELP patroni_postgres_timeline Postgres timeline of this node (if running), 0 otherwise.
-	# TYPE patroni_postgres_timeline counter
+	# TYPE patroni_postgres_timeline gauge
 	patroni_postgres_timeline{scope="batman",name="patroni1"} 24
 	# HELP patroni_dcs_last_seen Epoch timestamp when DCS was last contacted successfully by Patroni.
 	# TYPE patroni_dcs_last_seen gauge
@@ -364,6 +373,12 @@ Retrieve the Patroni metrics in Prometheus format through the ``GET /metrics`` e
 	# Values: 0=initdb, 1=initdb_failed, 2=custom_bootstrap, 3=custom_bootstrap_failed, 4=creating_replica, 5=running, 6=starting, 7=bootstrap_starting, 8=start_failed, 9=restarting, 10=restart_failed, 11=stopping, 12=stopped, 13=stop_failed, 14=crashed
 	# TYPE patroni_postgres_state gauge
 	patroni_postgres_state{scope="batman",name="patroni1"} 5
+	# HELP patroni_failover_priority Failover priority of this node.
+	# TYPE patroni_failover_priority gauge
+	patroni_failover_priority{scope="batman",name="patroni1"} 1
+	# HELP patroni_restapi_certificate_expiry Epoch timestamp when the REST API certificate expires.
+	# TYPE patroni_restapi_certificate_expiry gauge
+	patroni_restapi_certificate_expiry{scope="batman",name="patroni1"} 1788336638
 
 PostgreSQL State Values
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -476,6 +491,7 @@ Cluster status endpoints
       }
     }
 
+  The ``role`` of a member is one of ``leader``, ``promoted``, ``standby_leader``, ``sync_standby``, ``quorum_standby``, or ``replica``. The ``promoted`` role is reported for a member that already holds the leader lock while PostgreSQL promotion has not completed yet, i.e. PostgreSQL is still running in recovery and therefore is read-only.
 
 - The ``GET /history`` endpoint provides a view on the history of cluster switchovers/failovers. The format is very similar to the content of history files in the ``pg_wal`` directory. The only difference is the timestamp field showing when the new timeline was created.
 
@@ -662,7 +678,7 @@ Switchover
 
 When calling ``/switchover`` endpoint a candidate can be specified but is not required, in contrast to ``/failover`` endpoint. If a candidate is not provided, all the eligible nodes of the cluster will participate in the leader race after the leader stepped down.
 
-In the JSON body of the ``POST`` request you must specify the ``leader`` field. The ``candidate`` and the ``scheduled_at`` fields are optional and can be used to schedule a switchover at a specific time.
+In the JSON body of the ``POST`` request you must specify the ``leader`` field. The ``candidate`` and ``scheduled_at`` fields are optional, and the optional ``site`` field can be used to restrict the promotion target to members from a specific site instead of choosing an individual candidate. If a ``candidate`` is specified, the ``site`` value is ignored.
 
 Depending on the situation, requests might return different HTTP status codes and bodies. Status code **200** is returned when the switchover or failover successfully completed. If the switchover was successfully scheduled, Patroni will return HTTP status code **202**. In case something went wrong, the error status code (one of **400**, **412**, or **503**) will be returned with some details in the response body.
 
@@ -699,7 +715,7 @@ Failover
 
 ``/failover`` endpoint can be used to perform a manual failover when there are no healthy nodes (e.g. to an asynchronous standby if all synchronous standbys are not healthy enough to promote). However there is no requirement for a cluster not to have leader - failover can also be run on a healthy cluster.
 
-In the JSON body of the ``POST`` request you must specify the ``candidate`` field. If the ``leader`` field is specified, a switchover is triggered instead.
+In the JSON body of the ``POST`` request you must specify the ``candidate`` field. If the ``leader`` field is specified, a switchover is triggered instead. Unlike switchover, failover always requires a specific candidate and cannot be expressed with a ``site`` value.
 
 **Example:**
 
@@ -732,6 +748,9 @@ In the JSON body of the ``POST`` request you must specify the ``candidate`` fiel
    * - Can be run in pause
      - yes
      - yes (only to a specific candidate)
+   * - Can be restricted to a site
+     - no
+     - yes
    * - Can be scheduled
      - no
      - yes (if not in pause)
@@ -775,6 +794,9 @@ Restart endpoint
 - ``DELETE /restart``: delete the scheduled restart
 
 ``POST /restart`` and ``DELETE /restart`` endpoints are used by :ref:`patronictl_restart` and :ref:`patronictl flush cluster-name restart <patronictl_flush_parameters>` respectively.
+
+If Patroni rejects a restart or a change to the restart schedule because it has received ``SIGTERM``, the handler
+attempts to send HTTP status code **503**.
 
 .. _reload_endpoint:
 

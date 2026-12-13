@@ -3,16 +3,17 @@ import unittest
 from unittest.mock import Mock, patch, PropertyMock
 
 import consul
+import urllib3
 
 from consul import ConsulException, NotFound
 
-from patroni.dcs import get_dcs
-from patroni.dcs.consul import AbstractDCS, Cluster, Consul, ConsulClient, ConsulError, \
-    ConsulInternalError, HTTPClient, InvalidSession, InvalidSessionTTL, RetryFailedError
+from patroni.dcs import AbstractDCS, Cluster, get_dcs
+from patroni.dcs.consul import Consul, ConsulClient, ConsulError, ConsulInternalError, \
+    HTTPClient, InvalidSession, InvalidSessionTTL, RetryFailedError
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.postgresql.mpp import get_mpp
 
-from . import SleepException
+from . import HangingHTTPServer, SleepException
 
 
 def kv_get(self, key, **kwargs):
@@ -130,7 +131,7 @@ class TestConsul(unittest.TestCase):
     def test_referesh_session(self):
         self.c._session = '1'
         self.assertFalse(self.c.refresh_session())
-        self.c._last_session_refresh = 0
+        self.c._last_session_refresh = float('-inf')
         self.assertRaises(ConsulError, self.c.refresh_session)
 
     @patch.object(KV, 'delete', Mock())
@@ -170,7 +171,7 @@ class TestConsul(unittest.TestCase):
         self.c.set_ttl(20)
         self.c._do_refresh_session = Mock()
         self.assertFalse(self.c.take_leader())
-        with patch('time.time', Mock(side_effect=[0, 0, 0, 100, 100, 100])):
+        with patch('time.monotonic', Mock(side_effect=[0, 0, 0, 100, 100, 100])):
             self.assertFalse(self.c.take_leader())
 
     @patch.object(KV, 'put', Mock(return_value=True))
@@ -197,15 +198,15 @@ class TestConsul(unittest.TestCase):
                 self.assertTrue(self.c.update_leader(cluster, 12345, failsafe={'foo': 'bar'}))
             with patch.object(KV, 'put', Mock(side_effect=ConsulException)):
                 self.assertFalse(self.c.update_leader(cluster, 12345))
-            mock_time = Mock(side_effect=[0, 0, 0, 0, 100, 200, 300])
-            with patch('time.time', mock_time), patch('time.time_ns', mock_time, create=True):
+            mock_time = Mock(side_effect=[0, 0, 0, 100, 200, 300])
+            with patch('time.monotonic', mock_time), patch('time.monotonic_ns', mock_time, create=True):
                 self.assertRaises(ConsulError, self.c.update_leader, cluster, 12345)
-        with patch('time.time', Mock(side_effect=[0, 100, 200, 300])):
+        with patch('time.monotonic', Mock(side_effect=[0, 100, 200, 300])):
             self.assertRaises(ConsulError, self.c.update_leader, cluster, 12345)
         with patch.object(KV, 'delete', Mock(side_effect=ConsulException)):
             self.assertFalse(self.c.update_leader(cluster, 12347))
         mock_renew.side_effect = RetryFailedError('')
-        self.c._last_session_refresh = 0
+        self.c._last_session_refresh = float('-inf')
         self.assertRaises(ConsulError, self.c.update_leader, cluster, 12346)
         mock_renew.side_effect = ConsulException
         self.assertFalse(self.c.update_leader(cluster, 12347))
@@ -236,6 +237,34 @@ class TestConsul(unittest.TestCase):
         self.c.watch(6429, 1)
         with patch.object(KV, 'get', Mock(side_effect=ConsulException)):
             self.c.watch(6429, 1)
+        self.c.wakeup()
+        with patch.object(KV, 'get') as mock_get:
+            self.assertTrue(self.c.watch(6429, 1))
+            mock_get.assert_not_called()
+        self.assertFalse(self.c.event.is_set())
+
+    def test_wakeup(self):
+        self.c.watch(None, 1)  # returns right away, because setUp() changed the TTL
+        timeout = urllib3.Timeout(connect=5, read=5)
+        with HangingHTTPServer(on_request=self.c.wakeup) as server, \
+                patch.object(KV, 'get', Mock(side_effect=lambda *_, **__: self.c._client.http.http.urlopen(
+                    'GET', server.url, retries=False, timeout=timeout))) as mock_get:
+            self.assertTrue(self.c.watch(6429, 10))
+            mock_get.assert_called_once()
+            server.on_request = self.c._watch_interrupter.interrupt
+            with patch.object(self.c._watch_interrupter, 'interrupt'):
+                self.c.wakeup()
+            self.assertTrue(self.c.watch(6429, 10))
+            self.assertFalse(self.c.event.is_set())
+            with patch.object(self.c.event, 'wait') as wait:
+                self.assertTrue(self.c.watch(6429, 10))
+                wait.assert_not_called()
+            self.assertEqual(mock_get.call_count, 2)
+        self.assertFalse(self.c.event.is_set())
+        # the wakeup was consumed, the next watch waits for the leader key again
+        with patch.object(KV, 'get', Mock(return_value=(6429, None))) as mock_get:
+            self.assertFalse(self.c.watch(6429, 1))
+            mock_get.assert_called_once()
 
     def test_set_retry_timeout(self):
         self.c.set_retry_timeout(10)
@@ -244,7 +273,7 @@ class TestConsul(unittest.TestCase):
     @patch.object(KV, 'put', Mock(return_value=True))
     def test_sync_state(self):
         self.assertEqual(self.c.set_sync_state_value('{}'), 1)
-        with patch('time.time', Mock(side_effect=[1, 100, 1000])):
+        with patch('time.monotonic', Mock(side_effect=[1, 100, 1000])):
             self.assertFalse(self.c.set_sync_state_value('{}'))
         with patch.object(KV, 'put', Mock(return_value=False)):
             self.assertFalse(self.c.set_sync_state_value('{}'))

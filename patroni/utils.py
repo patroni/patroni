@@ -25,7 +25,7 @@ import time
 from collections import OrderedDict
 from json import JSONDecoder
 from shlex import split
-from typing import Any, Callable, cast, Dict, Iterator, List, Optional, Tuple, Type, TYPE_CHECKING, Union
+from typing import Any, Callable, cast, Dict, Iterator, List, Mapping, Optional, Tuple, Type, TYPE_CHECKING, Union
 
 from dateutil import tz
 from urllib3.response import HTTPResponse
@@ -79,7 +79,7 @@ def get_conversion_table(base_unit: str) -> Dict[str, Dict[str, Union[int, float
     return OrderedDict()
 
 
-def deep_compare(obj1: Dict[Any, Any], obj2: Dict[Any, Any]) -> bool:
+def deep_compare(obj1: Mapping[Any, Any], obj2: Mapping[Any, Any]) -> bool:
     """Recursively compare two dictionaries to check if they are equal in terms of keys and values.
 
     .. note::
@@ -111,8 +111,8 @@ def deep_compare(obj1: Dict[Any, Any], obj2: Dict[Any, Any]) -> bool:
         return False
 
     for key, value in obj1.items():
-        if isinstance(value, dict):
-            if not (isinstance(obj2[key], dict) and deep_compare(cast(Dict[Any, Any], value), obj2[key])):
+        if isinstance(value, Mapping):
+            if not (isinstance(obj2[key], Mapping) and deep_compare(cast(Mapping[Any, Any], value), obj2[key])):
                 return False
         elif str(value) != str(obj2[key]):
             return False
@@ -511,14 +511,17 @@ def parse_int(value: Any, base_unit: Optional[str] = None) -> Optional[int]:
     if val is None and unit.startswith('.') or unit and unit[0] in ('.', 'e', 'E'):
         val, unit = strtod(value)
 
-    if val is not None:
-        unit = unit.strip()
-        if not unit:
-            return round(val)
-
-        val = convert_to_base_unit(val, unit, base_unit)
+    try:
         if val is not None:
-            return round(val)
+            unit = unit.strip()
+            if not unit:
+                return round(val)
+
+            val = convert_to_base_unit(val, unit, base_unit)
+            if val is not None:
+                return round(val)
+    except OverflowError:
+        return None
 
 
 def parse_real(value: Any, base_unit: Optional[str] = None) -> Optional[float]:
@@ -713,7 +716,7 @@ class Retry(object):
     @property
     def stoptime(self) -> float:
         """Get the current stop time."""
-        return self._cur_stoptime or 0
+        return float('-inf') if self._cur_stoptime is None else self._cur_stoptime
 
     def ensure_deadline(self, timeout: float, raise_ex: Optional[Exception] = None) -> bool:
         """Calculates and checks the remaining deadline time.
@@ -727,7 +730,7 @@ class Retry(object):
         :raises:
             :class:`Exception`: *raise_ex* if calculated deadline is smaller than provided *timeout*.
         """
-        if self.stoptime - time.time() < timeout:
+        if self.stoptime - time.monotonic() < timeout:
             if raise_ex:
                 raise raise_ex
             return False
@@ -759,7 +762,7 @@ class Retry(object):
         while True:
             try:
                 if self.deadline is not None and self._cur_stoptime is None:
-                    self._cur_stoptime = time.time() + self.deadline
+                    self._cur_stoptime = time.monotonic() + self.deadline
                 return func(*args, **kwargs)
             except self.retry_exceptions as e:
                 # Note: max_tries == -1 means infinite tries.
@@ -771,7 +774,7 @@ class Retry(object):
                 if not isinstance(sleeptime, (int, float)):
                     sleeptime = self.sleeptime
 
-                if self._cur_stoptime is not None and time.time() + sleeptime >= self._cur_stoptime:
+                if self._cur_stoptime is not None and time.monotonic() + sleeptime >= self._cur_stoptime:
                     logger.warning('Retry got exception: %s', e)
                     raise RetryFailedError("Exceeded retry deadline")
                 logger.debug('Retry got exception: %s', e)
@@ -790,13 +793,47 @@ def polling_loop(timeout: Union[int, float], interval: Union[int, float] = 1) ->
 
     :yields: current iteration counter, starting from ``0``.
     """
-    start_time = time.time()
+    start_time = time.monotonic()
     iteration = 0
     end_time = start_time + timeout
-    while time.time() < end_time:
+    while time.monotonic() < end_time:
         yield iteration
         iteration += 1
         time.sleep(float(interval))
+
+
+AddrInfo = Tuple[socket.AddressFamily, socket.SocketKind, int, str, Union[Tuple[str, int], Tuple[str, int, int, int]]]
+
+
+def getaddrinfo(host: Optional[str], port: Union[str, int, None], family: int = 0, socktype: int = 0,
+                proto: int = 0, flags: int = 0) -> List[AddrInfo]:
+    """Resolve *host* and *port* to IPv4 and/or IPv6 addresses.
+
+    A wrapper around :func:`socket.getaddrinfo` that returns only entries whose socket address is a
+    ``(host, port, ...)`` tuple, i.e. the ``AF_INET`` and ``AF_INET6`` ones.
+
+    .. note::
+        When Python is compiled without IPv6 support (``--disable-ipv6``) but runs on a system that has IPv6, the
+        resolver still returns ``AF_INET6`` entries. Python can't decode their socket address and represents it as a
+        ``(family, raw_bytes)`` tuple instead of ``(host, port, flowinfo, scope_id)``. Such entries are useless to the
+        callers, which expect a textual address, and are therefore dropped.
+
+    :param host: host name or IP address to resolve, or ``None`` for the wildcard address when *flags* contains
+        :data:`socket.AI_PASSIVE`.
+    :param port: port number or service name.
+    :param family: address family, ``0`` means any.
+    :param socktype: socket type, ``0`` means any.
+    :param proto: protocol, ``0`` means any.
+    :param flags: :func:`socket.getaddrinfo` flags.
+
+    :returns: list of ``(family, type, proto, canonname, sockaddr)`` tuples, in the order returned by
+        :func:`socket.getaddrinfo`.
+
+    :raises:
+        :class:`socket.gaierror`: if *host* can't be resolved.
+    """
+    return [cast(AddrInfo, a) for a in socket.getaddrinfo(host, port, family, socktype, proto, flags)
+            if isinstance(a[4][0], str) and isinstance(a[4][1], int)]
 
 
 def split_host_port(value: str, default_port: Optional[int]) -> Tuple[str, int]:
@@ -922,7 +959,8 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
         * ``members``: list of members in the cluster. Each value is a :class:`dict` that may have the following keys:
 
             * ``name``: the name of the host (unique in the cluster). The ``members`` list is sorted by this key;
-            * ``role``: ``leader``, ``standby_leader``, ``sync_standby``, ``quorum_standby``, or ``replica``;
+            * ``role``: ``leader``, ``promoted`` (holds the leader lock but promotion has not completed yet),
+                ``standby_leader``, ``sync_standby``, ``quorum_standby``, or ``replica``;
             * ``state``: one of :class:`~patroni.postgresql.misc.PostgresqlState`;
             * ``api_url``: REST API URL based on ``restapi->connect_address`` configuration;
             * ``host``: PostgreSQL host based on ``postgresql->connect_address``;
@@ -948,7 +986,7 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
             * ``to``: name of the member to be promoted.
     """
     from . import global_config
-    from .postgresql.misc import format_lsn
+    from .postgresql.misc import format_lsn, PostgresqlRole
 
     config = global_config.from_cluster(cluster)
     leader_name = cluster.leader.name if cluster.leader else None
@@ -958,20 +996,28 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
     sync_role = 'quorum_standby' if config.is_quorum_commit_mode else 'sync_standby'
     for m in cluster.members:
         if m.name == leader_name:
-            role = 'standby_leader' if config.is_standby_cluster else 'leader'
+            if config.is_standby_cluster:
+                role = 'standby_leader'
+            elif m.data.get('role') == PostgresqlRole.PROMOTED:
+                # the member holds the leader lock, but Postgres promotion has not completed yet (still in recovery)
+                role = 'promoted'
+            else:
+                role = 'leader'
         elif config.is_synchronous_mode and cluster.sync.matches(m.name):
             role = sync_role
         else:
             role = 'replica'
 
-        state = (m.data.get('replication_state', '') if role != 'leader' else '') or m.data.get('state', '')
+        state = (m.data.get('replication_state', '') if role not in ('leader', 'promoted') else '')\
+            or m.data.get('state', '')
         member = {'name': m.name, 'role': role, 'state': state, 'api_url': m.api_url}
         conn_kwargs = m.conn_kwargs()
         if conn_kwargs.get('host'):
             member['host'] = conn_kwargs['host']
             if conn_kwargs.get('port'):
                 member['port'] = int(conn_kwargs['port'])
-        optional_attributes = ('timeline', 'pending_restart', 'pending_restart_reason', 'scheduled_restart', 'tags')
+        optional_attributes = ('timeline', 'pending_restart', 'pending_restart_reason',
+                               'scheduled_restart', 'tags', 'site')
         member.update({n: m.data[n] for n in optional_attributes if n in m.data})
 
         if m.name != leader_name:
@@ -1001,6 +1047,8 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
             ret['scheduled_switchover']['from'] = cluster.failover.leader
         if cluster.failover.candidate:
             ret['scheduled_switchover']['to'] = cluster.failover.candidate
+        elif cluster.failover.site:
+            ret['scheduled_switchover']['to'] = 'site ' + cluster.failover.site
     return ret
 
 

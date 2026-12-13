@@ -15,12 +15,11 @@ import os
 import socket
 import sys
 import time
-import traceback
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import ip_address, ip_network, IPv4Network, IPv6Network
-from socketserver import ThreadingMixIn
-from typing import Any, Callable, cast, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING, Union
+from socketserver import TCPServer, ThreadingMixIn
+from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import parse_qs, urlparse
 
 import dateutil.parser
@@ -29,9 +28,10 @@ from . import global_config, psycopg
 from .__main__ import Patroni
 from .dcs import Cluster
 from .exceptions import PostgresConnectionException, PostgresException
+from .interrupt import Interrupter, interruptible_call, interruptible_reader, interruptible_writer, RequestInterrupted
 from .postgresql.misc import postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .thread_pool import PatroniThreadPoolExecutor
-from .utils import cluster_as_json, deep_compare, enable_keepalive, parse_bool, \
+from .utils import cluster_as_json, deep_compare, enable_keepalive, getaddrinfo, parse_bool, \
     parse_int, patch_config, Retry, RetryFailedError, split_host_port, tzutc, uri
 
 logger = logging.getLogger(__name__)
@@ -166,7 +166,6 @@ class RestApiHandler(BaseHTTPRequestHandler):
         :param headers: dictionary of additional HTTP headers to set for the response. Each key is the header name, and
             the corresponding value is the value for the header in the response.
         """
-        # TODO: try-catch ConnectionResetError: [Errno 104] Connection reset by peer and log it in DEBUG level
         self.send_response(status_code)
         headers = headers or {}
         if content_type:
@@ -228,6 +227,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
             'scope': patroni.postgresql.scope,
             'name': patroni.postgresql.name
         }
+
+        if patroni.site:
+            response['site'] = patroni.site
         if patroni.scheduled_restart:
             response['scheduled_restart'] = patroni.scheduled_restart.copy()
             del response['scheduled_restart']['postmaster_start_time']
@@ -463,7 +465,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
         liveness_threshold = patroni.dcs.ttl * (1 if is_primary else 2)
 
         # In maintenance mode (pause) we are fine if heartbeat loop stuck.
-        status_code = 200 if patroni.ha.is_paused() or patroni.next_run + liveness_threshold > time.time() else 503
+        status_code = 200 if patroni.ha.is_paused() or patroni.next_run + liveness_threshold > time.monotonic() else 503
         self._write_status_code_only(status_code)
 
     def _readiness(self) -> Optional[str]:
@@ -616,10 +618,16 @@ class RestApiHandler(BaseHTTPRequestHandler):
             * ``patroni_failsafe_mode_is_active``: ``1`` if ``failsafe_mode`` is currently active, else ``0``;
             * ``patroni_failsafe_mode_enabled``: ``1`` if ``failsafe_mode`` is enabled in configuration, else ``0``;
             * ``patroni_failsafe_member``: ``1`` if this node is a member of failsafe topology, else ``0``;
+            * ``patroni_failover_priority``: failover priority of this node (``0`` if ``nofailover`` is set, else value
+              of ``failover_priority`` tag, defaulting to ``1``);
             * ``patroni_postgres_timeline``: PostgreSQL timeline based on current WAL file name;
             * ``patroni_dcs_last_seen``: epoch timestamp when DCS was last contacted successfully;
             * ``patroni_pending_restart``: ``1`` if this PostgreSQL node is pending a restart, else ``0``;
             * ``patroni_is_paused``: ``1`` if Patroni is in maintenance node, else ``0``.
+
+        If the REST API is running in HTTPS mode the response will also have the following:
+
+            * ``patroni_restapi_certificate_expiry``: epoch timestamp when the REST API certificate expires.
 
         For PostgreSQL v9.6+ the response will also have the following:
 
@@ -714,7 +722,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
 
         metrics.append("# HELP patroni_postgres_server_version Version of Postgres (if running), 0 otherwise.")
         metrics.append("# TYPE patroni_postgres_server_version gauge")
-        metrics.append("patroni_postgres_server_version {0} {1}".format(labels, postgres.get('server_version', 0)))
+        metrics.append("patroni_postgres_server_version{0} {1}".format(labels, postgres.get('server_version', 0)))
 
         metrics.append("# HELP patroni_cluster_unlocked Value is 1 if the cluster is unlocked, 0 if locked.")
         metrics.append("# TYPE patroni_cluster_unlocked gauge")
@@ -736,7 +744,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
         metrics.append("patroni_failsafe_member{0} {1}".format(labels, int(is_failsafe_member)))
 
         metrics.append("# HELP patroni_postgres_timeline Postgres timeline of this node (if running), 0 otherwise.")
-        metrics.append("# TYPE patroni_postgres_timeline counter")
+        metrics.append("# TYPE patroni_postgres_timeline gauge")
         metrics.append("patroni_postgres_timeline{0} {1}".format(labels, postgres.get('timeline') or 0))
 
         metrics.append("# HELP patroni_dcs_last_seen Epoch timestamp when DCS was last contacted successfully"
@@ -761,6 +769,16 @@ class RestApiHandler(BaseHTTPRequestHandler):
         current_state = postgres['state']
         state_value = current_state.index if isinstance(current_state, PostgresqlState) else -1
         metrics.append(f"patroni_postgres_state{labels} {state_value}")
+
+        metrics.append("# HELP patroni_failover_priority Failover priority of this node.")
+        metrics.append("# TYPE patroni_failover_priority gauge")
+        metrics.append("patroni_failover_priority{0} {1}".format(labels, patroni.failover_priority))
+
+        if self.server.ssl_not_after is not None:
+            metrics.append("# HELP patroni_restapi_certificate_expiry Epoch timestamp when the REST API"
+                           " certificate expires.")
+            metrics.append("# TYPE patroni_restapi_certificate_expiry gauge")
+            metrics.append("patroni_restapi_certificate_expiry{0} {1}".format(labels, self.server.ssl_not_after))
 
         self.write_response(200, '\n'.join(metrics) + '\n', content_type='text/plain')
 
@@ -850,6 +868,12 @@ class RestApiHandler(BaseHTTPRequestHandler):
         self.server.patroni.sighup_handler()
         self.write_response(202, 'reload scheduled')
 
+    @check_access
+    def do_POST_wakeup(self) -> None:
+        """Handle a ``POST /wakeup`` notification from a member requesting PostgreSQL promotion."""
+        self.server.patroni.ha.new_leader_wakeup()
+        self.write_response(200, 'OK')
+
     def do_GET_failsafe(self) -> None:
         """Handle a ``GET`` request to ``/failsafe`` path.
 
@@ -932,7 +956,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 status_code = 422
             else:
                 status_code = None
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, ArithmeticError):
             logger.exception('Invalid scheduled %s time: %s', action, schedule)
             error = 'Unable to parse scheduled timestamp. It should be in an unambiguous format, e.g. ISO 8601'
             status_code = 422
@@ -971,7 +995,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 * exception is faced while performing an immediate restart.
 
             * ``409``: if another restart was already previously scheduled; or
-            * ``503``: if any issue was found while performing an immediate restart; or
+            * ``503``: if shutting down or any issue was found while performing an immediate restart; or
             * HTTP status returned by :func:`parse_schedule`, if any error was observed while parsing the schedule.
 
         .. note::
@@ -1031,6 +1055,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 if self.server.patroni.ha.schedule_future_restart(request):
                     data = "Restart scheduled"
                     status_code = 202
+                elif self.server.patroni.received_sigterm:
+                    data = 'shutdown already in progress'
+                    status_code = 503
                 else:
                     data = "Another restart is already scheduled"
                     status_code = 409
@@ -1049,11 +1076,15 @@ class RestApiHandler(BaseHTTPRequestHandler):
         Response HTTP status codes:
 
             * ``200``: if a scheduled restart was removed; or
-            * ``404``: if no scheduled restart could be found.
+            * ``404``: if no scheduled restart could be found; or
+            * ``503``: if shutting down.
         """
         if self.server.patroni.ha.delete_future_restart():
             data = "scheduled restart deleted"
             code = 200
+        elif self.server.patroni.received_sigterm:
+            data = 'shutdown already in progress'
+            code = 503
         else:
             data = "no restarts are scheduled"
             code = 404
@@ -1073,7 +1104,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         failover = self.server.patroni.dcs.get_cluster().failover
         if failover and failover.scheduled_at:
-            if not self.server.patroni.dcs.manual_failover('', '', version=failover.version):
+            if not self.server.patroni.dcs.manual_failover('', '', '', version=failover.version):
                 return self.send_error(409)
             else:
                 data = "scheduled switchover deleted"
@@ -1141,19 +1172,21 @@ class RestApiHandler(BaseHTTPRequestHandler):
                     else:
                         return 200, '{0}ed over to "{1}" instead of "{2}"'.format(action[:-4].title(),
                                                                                   cluster.leader.name, candidate)
-                if not cluster.failover:
+                if not cluster.failover and not cluster.is_unlocked():
                     return 503, action.title() + ' failed'
             except Exception as e:
                 logger.debug('Exception occurred during polling %s result: %s', action, e)
-        return 503, action.title() + ' status unknown'
+        return 503, '{0} status unknown after {1} seconds; operation may still be in progress'.format(
+            action.title(), timeout * 2)
 
     def is_failover_possible(self, cluster: Cluster, leader: Optional[str], candidate: Optional[str],
-                             action: str) -> Optional[str]:
+                             site: Optional[str], action: str) -> Optional[str]:
         """Checks whether there are nodes that could take over after demoting the primary.
 
         :param cluster: the Patroni cluster.
         :param leader: name of the current Patroni leader.
         :param candidate: name of the Patroni node to be promoted.
+        :param site: name of the site to failover/switchover to.
         :param action: the action to be performed (``switchover`` or ``failover``).
 
         :returns: a string with the error message or ``None`` if good nodes are found.
@@ -1168,14 +1201,21 @@ class RestApiHandler(BaseHTTPRequestHandler):
             members = [m for m in cluster.members if m.name == candidate]
             if not members:
                 return 'candidate does not exists'
-        elif config.is_synchronous_mode and not config.is_quorum_commit_mode:
-            members = [m for m in cluster.members if cluster.sync.matches(m.name)]
-            if not members:
-                return action + ' is not possible: can not find sync_standby'
         else:
-            members = [m for m in cluster.members if not cluster.leader or m.name != cluster.leader.name and m.api_url]
-            if not members:
-                return action + ' is not possible: cluster does not have members except leader'
+            members = cluster.members
+            if site:
+                members = [m for m in cluster.members if m.site == site]
+                if not members:
+                    return action + ' is not possible: can not find members in site ' + site
+            if config.is_synchronous_mode and not config.is_quorum_commit_mode:
+                members = [m for m in members if cluster.sync.matches(m.name)]
+                if not members:
+                    return action + ' is not possible: can not find sync_standby'
+            else:
+                members = [m for m in members if not cluster.leader or m.name != cluster.leader.name and m.api_url]
+                if not members:
+                    return action + ' is not possible: cluster does not have members except leader'
+
         for st in self.server.patroni.ha.fetch_nodes_statuses(members):
             if st.failover_limitation() is None:
                 return None
@@ -1192,7 +1232,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
             * ``leader``: name of the current leader in the cluster;
             * ``candidate``: name of the Patroni node to be promoted;
             * ``scheduled_at``: a string representing the timestamp when to execute the switchover/failover, e.g.
-                ``2023-04-14T20:27:00+00:00``.
+                ``2023-04-14T20:27:00+00:00``;
+            * ``site``: name of the cluster site to choose a candidate from.
 
         Response HTTP status codes:
 
@@ -1216,11 +1257,12 @@ class RestApiHandler(BaseHTTPRequestHandler):
         leader = request.get('leader')
         candidate = request.get('candidate') or request.get('member')
         scheduled_at = request.get('scheduled_at')
+        site = request.get('site') if not candidate else None
         cluster = self.server.patroni.dcs.get_cluster()
         config = global_config.from_cluster(cluster)
 
-        logger.info("received %s request with leader=%s candidate=%s scheduled_at=%s",
-                    action, leader, candidate, scheduled_at)
+        logger.info("received %s request with leader=%s candidate=%s site=%s scheduled_at=%s",
+                    action, leader, candidate, site, scheduled_at)
 
         if action == 'failover' and not candidate:
             data = 'Failover could be performed only to a specific candidate'
@@ -1246,12 +1288,12 @@ class RestApiHandler(BaseHTTPRequestHandler):
             data = 'Switchover target and source are the same'
 
         if not data and not scheduled_at:
-            data = self.is_failover_possible(cluster, leader, candidate, action)
+            data = self.is_failover_possible(cluster, leader, candidate, site, action)
             if data:
                 status_code = 412
 
         if not data:
-            if self.server.patroni.dcs.manual_failover(leader, candidate, scheduled_at=scheduled_at):
+            if self.server.patroni.dcs.manual_failover(leader, candidate, scheduled_at=scheduled_at, site=site):
                 self.server.patroni.ha.wakeup()
                 if scheduled_at:
                     data = action.title() + ' scheduled'
@@ -1276,7 +1318,6 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         self.do_POST_failover(action='switchover')
 
-    @check_access
     def do_POST_citus(self) -> None:
         """Handle a ``POST`` request to ``/citus`` path.
 
@@ -1285,6 +1326,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         self.do_POST_mpp()
 
+    @check_access
     def do_POST_mpp(self) -> None:
         """Handle a ``POST`` request to ``/mpp`` path.
 
@@ -1323,6 +1365,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         ret = BaseHTTPRequestHandler.parse_request(self)
         if ret:
+            if self.server.interrupter.is_set():
+                self.send_error(503)
+                return False
             urlpath = urlparse(self.path)
             self.path = urlpath.path
             self.path_query = parse_qs(urlpath.query) or {}
@@ -1411,7 +1456,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
                     "FROM (SELECT (SELECT rolname FROM pg_catalog.pg_authid WHERE oid = usesysid) AS usename,"
                     " application_name, client_addr, w.state, sync_state, sync_priority"
                     " FROM pg_catalog.pg_stat_get_wal_senders() w, pg_catalog.pg_stat_get_activity(pid)) AS ri)") +\
-                (" FROM pg_catalog.pg_stat_get_wal_receiver() AS wr" if postgresql.major_version >= 90600 else "")
+                (", rc.last_replayed_tli" if postgresql.major_version >= 190000 else ", NULL") +\
+                (" FROM pg_catalog.pg_stat_get_wal_receiver() AS wr" if postgresql.major_version >= 90600 else "") +\
+                (", pg_catalog.pg_stat_get_recovery() AS rc" if postgresql.major_version >= 190000 else "")
 
             row = self.query(stmt.format(postgresql.wal_name, postgresql.lsn_name,
                                          postgresql.wal_flush), retry=retry)[0]
@@ -1438,6 +1485,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
 
             if row[1] > 0:
                 result['timeline'] = row[1]
+            elif postgresql.major_version >= 190000:  # don't wait for the heartbeat connection
+                result['timeline'] = row[12]
             else:
                 leader_timeline = None\
                     if not cluster or cluster.is_unlocked() or not cluster.leader else cluster.leader.timeline
@@ -1469,14 +1518,33 @@ class RestApiHandler(BaseHTTPRequestHandler):
         result['dcs_last_seen'] = self.server.patroni.dcs.last_seen
         return result
 
+    def setup(self) -> None:
+        """Prepare the connection to handle a request.
+
+        Wrapper for :func:`~socketserver.StreamRequestHandler.setup` that additionally arms a timeout on
+        the connection. Without it a client that connects and then stays silent, or that never reads
+        the response, holds one of the ``restapi.thread_pool_size`` workers forever.
+        """
+        super(RestApiHandler, self).setup()
+        self.connection.settimeout(self.server.request_timeout)
+        if isinstance(self.connection, socket.socket):
+            self.rfile.close()
+            self.rfile = interruptible_reader(self.connection, self.server.interrupter)
+            self.wfile.close()
+            self.wfile = interruptible_writer(self.connection, self.server.interrupter)
+
     def handle_one_request(self) -> None:
         """Parse and dispatch a request to the appropriate ``do_*`` method.
 
         .. note::
             This is only used to keep track of latency when logging messages through :func:`log_message`.
         """
-        self.__start_time = time.time()
-        BaseHTTPRequestHandler.handle_one_request(self)
+        self.__start_time = time.monotonic()
+        try:
+            BaseHTTPRequestHandler.handle_one_request(self)
+        except Exception:
+            self.send_error(503)
+            raise
 
     def log_message(self, format: str, *args: Any) -> None:
         """Log a custom ``debug`` message.
@@ -1486,8 +1554,58 @@ class RestApiHandler(BaseHTTPRequestHandler):
         :param format: printf-style format string message to be logged.
         :param args: arguments to be applied as inputs to *format*.
         """
-        latency = 1000.0 * (time.time() - self.__start_time)
+        latency = 1000.0 * (time.monotonic() - self.__start_time)
         logger.debug("API thread: %s - - %s latency: %0.3f ms", self.client_address[0], format % args, latency)
+
+
+class _AccessPolicy(NamedTuple):
+    """Authorization settings published together on a successful REST API reload.
+
+    :ivar allowlist: IP networks resolved from ``restapi.allowlist``.
+    :ivar allowlist_include_members: ``True`` if ``restapi.allowlist_include_members`` is enabled.
+    :ivar auth_key: base64-encoded ``restapi.auth`` value, or ``None`` if it is not set.
+    :ivar require_client_cert: ``True`` in HTTPS mode when ``restapi.verify_client`` is ``required`` or ``optional``.
+    """
+
+    allowlist: Tuple[Union[IPv4Network, IPv6Network], ...]
+    allowlist_include_members: bool
+    auth_key: Optional[bytes]
+    require_client_cert: bool
+
+    def __repr__(self) -> str:
+        """Represent the policy without exposing the ``restapi.auth`` credentials.
+
+        :returns: the usual named tuple representation, with ``auth_key`` replaced by ``'<hidden>'``.
+        """
+        fields = ('{0}={1!r}'.format(name, '<hidden>' if name == 'auth_key' and value else value)
+                  for name, value in zip(self._fields, self))
+        return '{0}({1})'.format(type(self).__name__, ', '.join(fields))
+
+    def check_basic_auth_key(self, key: str) -> bool:
+        """Check if *key* matches ``auth_key``.
+
+        :param key: base64-encoded credentials from the Basic ``Authorization`` header of an HTTP request.
+
+        :returns: ``True`` if ``auth_key`` is set and matches *key*.
+        """
+        return self.auth_key is not None and hmac.compare_digest(self.auth_key, key.encode('utf-8'))
+
+    def check_auth_header(self, auth_header: Optional[str]) -> Optional[str]:
+        """Validate the HTTP Basic authorization header against ``auth_key``.
+
+        :param auth_header: value of ``Authorization`` HTTP header, if present, else ``None``.
+
+        :returns: an error message if ``auth_key`` is set and *auth_header* does not match it, ``None`` otherwise.
+        """
+        if self.auth_key:
+            if auth_header is None:
+                return 'no auth header received'
+            if not auth_header.startswith('Basic ') or not self.check_basic_auth_key(auth_header[6:]):
+                return 'not authenticated'
+
+
+class RestApiConfigError(OSError):
+    """An expected REST API configuration failure with a message suitable for logging."""
 
 
 class RestApiServer(ThreadingMixIn, HTTPServer):
@@ -1505,13 +1623,15 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         :param config: ``restapi`` section of Patroni configuration.
         """
         self.connection_string: str
-        self.__auth_key = None
-        self.__allowlist_include_members: Optional[bool] = None
-        self.__allowlist: Tuple[Union[IPv4Network, IPv6Network], ...] = ()
+        self.__access_policy: _AccessPolicy
+        self.__handshake_timeout: int = 2
         self.http_extra_headers: Dict[str, str] = {}
         self.patroni = patroni
+        self.interrupter = Interrupter()
         self.__listen = None
+        self.__started = False
         self.request_queue_size = int(config.get('request_queue_size', 5))
+        self.request_timeout: int = 5
         try:
             thread_pool_size = max(5, int(config.get('thread_pool_size', 5)))
         except Exception as e:
@@ -1521,9 +1641,19 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self._executor = PatroniThreadPoolExecutor(max_workers=thread_pool_size + 1, thread_name_prefix='RestAPI')
         self.__ssl_options: Dict[str, Any] = {}
         self.__ssl_serial_number = None
-        self._received_new_cert = False
+        self.__ssl_not_after: Optional[int] = None
+        self.__tls_reload_pending = False
         self.reload_config(config)
         self.daemon = True
+
+    @property
+    def ssl_not_after(self) -> Optional[int]:
+        """Epoch timestamp when the certificate used by the REST API expires.
+
+        It is ``None`` when the REST API is not running in HTTPS mode, or when the expiry could not be read from the
+        certificate.
+        """
+        return self.__ssl_not_after
 
     def construct_server_tokens(self, token_config: str) -> str:
         """Construct the value for the ``Server`` HTTP header based on *server_tokens*.
@@ -1606,10 +1736,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
 
         :returns: ``True`` if *key* matches the password configured for the REST API.
         """
-        # pyright -- ``__auth_key`` was already checked through the caller method (:func:`check_auth_header`).
-        if TYPE_CHECKING:  # pragma: no cover
-            assert self.__auth_key is not None
-        return hmac.compare_digest(self.__auth_key, key.encode('utf-8'))
+        return self.__access_policy.check_basic_auth_key(key)
 
     def check_auth_header(self, auth_header: Optional[str]) -> Optional[str]:
         """Validate HTTP Basic authorization header, if present.
@@ -1618,11 +1745,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
 
         :returns: an error message if any issue is found, ``None`` otherwise.
         """
-        if self.__auth_key:
-            if auth_header is None:
-                return 'no auth header received'
-            if not auth_header.startswith('Basic ') or not self.check_basic_auth_key(auth_header[6:]):
-                return 'not authenticated'
+        return self.__access_policy.check_auth_header(auth_header)
 
     @staticmethod
     def __resolve_ips(host: str, port: int) -> Iterator[Union[IPv4Network, IPv6Network]]:
@@ -1642,13 +1765,10 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
     def __members_ips(self) -> Iterator[Union[IPv4Network, IPv6Network]]:
         """Resolve each Patroni node ``restapi.connect_address`` to IP networks.
 
-        .. note::
-            Only yields object if ``restapi.allowlist_include_members`` setting is enabled.
-
         :yields: each node ``restapi.connect_address`` resolved to an IP network.
         """
         cluster = self.patroni.dcs.cluster
-        if self.__allowlist_include_members and cluster:
+        if cluster:
             for cluster in [cluster] + list(cluster.workers.values()):
                 for member in cluster.members:
                     if member.api_url:
@@ -1664,6 +1784,8 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
     def check_access(self, rh: RestApiHandler, allowlist_check_members: bool = True) -> Optional[bool]:
         """Ensure client has enough privileges to perform a given request.
 
+        Use the access policy in effect when the check begins, even if the configuration is reloaded during the check.
+
         Write a response back to the client if any issue is observed, and the HTTP status may be:
 
             * ``401``: if ``Authorization`` header is missing or contain an invalid password;
@@ -1678,24 +1800,34 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
 
         :returns: ``True`` if client access verification succeeded, otherwise ``None``.
         """
-        allowlist_check_members = allowlist_check_members and bool(self.__allowlist_include_members)
-        if self.__allowlist or allowlist_check_members:
+        policy = self.__access_policy
+        allowlist_check_members = allowlist_check_members and policy.allowlist_include_members
+        if policy.allowlist or allowlist_check_members:
             incoming_ip = ip_address(rh.client_address[0])
 
             members_ips = tuple(self.__members_ips()) if allowlist_check_members else ()
 
-            if not any(incoming_ip in net for net in self.__allowlist + members_ips):
+            if not any(incoming_ip in net for net in policy.allowlist + members_ips):
                 return rh.write_response(403, 'Access is denied')
 
-        if not hasattr(rh.request, 'getpeercert') or not rh.request.getpeercert():  # valid client cert isn't present
-            if self.__protocol == 'https' and self.__ssl_options.get('verify_client') in ('required', 'optional'):
-                return rh.write_response(403, 'client certificate required')
+        if policy.require_client_cert and (not hasattr(rh.request, 'getpeercert') or not rh.request.getpeercert()):
+            return rh.write_response(403, 'client certificate required')
 
-        reason = self.check_auth_header(rh.headers.get('Authorization'))
+        reason = policy.check_auth_header(rh.headers.get('Authorization'))
         if reason:
             headers = {'WWW-Authenticate': 'Basic realm="' + self.patroni.__class__.__name__ + '"'}
             return rh.write_response(401, reason, headers=headers)
         return True
+
+    def server_bind(self) -> None:
+        """Bind the REST API socket without resolving its address to a hostname.
+
+        ``HTTPServer.server_bind`` performs a reverse DNS lookup that Patroni does not need and that can block startup
+        when name resolution is slow.
+        """
+        TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
 
     @staticmethod
     def __has_dual_stack() -> bool:
@@ -1730,10 +1862,8 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         if hostname in ('', '*'):
             hostname = None
 
-        # Filter out unexpected results when python is compiled with --disable-ipv6 and running on IPv6 system.
         info = [(a[0], a[4][0], a[4][1])
-                for a in socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
-                if isinstance(a[4][0], str) and isinstance(a[4][1], int)]
+                for a in getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)]
         # in case dual stack is not supported we want IPv4 to be preferred over IPv6
         info.sort(key=lambda x: x[0] == socket.AF_INET, reverse=not dual_stack)
 
@@ -1746,11 +1876,11 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
             raise
 
     def __initialize(self, listen: str, ssl_options: Dict[str, Any]) -> None:
-        """Configure and start REST API HTTP server.
+        """Configure the REST API listener.
 
         .. note::
-            This method can be called upon first initialization, and also when reloading Patroni. When reloading
-            Patroni, it restarts the HTTP server thread.
+            On reload, the existing listener is stopped after the new TLS configuration has been validated.
+            The caller restarts the request loop after applying the new access policy.
 
         :param listen: IP and port to bind REST API to. It should be a string in the format ``host:port``, where
             ``host`` can be a hostname or IP address. It is the value of ``restapi.listen`` setting.
@@ -1770,6 +1900,8 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
 
         :raises:
             :class:`ValueError`: if any issue is faced while parsing *listen*.
+            :class:`OSError`: if the TLS configuration cannot be loaded, the certificate changes while loading, or
+            the listener cannot be bound.
         """
         try:
             host, port = split_host_port(listen, None)
@@ -1777,29 +1909,28 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
             raise ValueError('Invalid "restapi" config: expected <HOST>:<PORT> for "listen", but got "{0}"'
                              .format(listen))
 
-        reloading_config = self.__listen is not None  # changing config in runtime
-        if reloading_config:
-            HTTPServer.shutdown(self)
-            # Rely on TCPServer.server_close() to have all requests terminate before we continue
-            self.server_close()
-
-        self.__listen = listen
-        self.__ssl_options = ssl_options
-        self._received_new_cert = False  # reset to False after reload_config()
-
-        self.__httpserver_init(host, port)
-        self._set_fd_cloexec(self.socket)
-
-        # wrap socket with ssl if 'certfile' is defined in a config.yaml
-        # Sometime it's also needed to pass reference to a 'keyfile'.
-        self.__protocol = 'https' if ssl_options.get('certfile') else 'http'
-        if self.__protocol == 'https':
+        ctx = None
+        certificate: Tuple[Optional[str], Optional[int]] = (None, None)
+        certfile: Optional[str] = ssl_options.get('certfile')
+        if certfile:
             import ssl
-            ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=ssl_options.get('cafile'))
-            if ssl_options.get('ciphers'):
-                ctx.set_ciphers(ssl_options['ciphers'])
-            ctx.load_cert_chain(certfile=ssl_options['certfile'], keyfile=ssl_options.get('keyfile'),
-                                password=ssl_options.get('keyfile_password'))
+            self.__tls_reload_pending = True
+            try:
+                ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=ssl_options.get('cafile'))
+                if ssl_options.get('ciphers'):
+                    ctx.set_ciphers(ssl_options['ciphers'])
+                certificate = self.parse_certificate(certfile)
+                ctx.load_cert_chain(certfile=certfile, keyfile=ssl_options.get('keyfile'),
+                                    password=ssl_options.get('keyfile_password'))
+            except (OSError, TypeError, ValueError) as e:
+                cause = e if isinstance(e, OSError) else None
+                detail = str(cause) if cause is not None else 'invalid TLS option ({0})'.format(type(e).__name__)
+                raise RestApiConfigError('Failed to load REST API TLS configuration: '
+                                         'certfile={0}, keyfile={1}, cafile={2}: {3}'
+                                         .format(certfile, ssl_options.get('keyfile'), ssl_options.get('cafile'),
+                                                 detail)) from cause
+            if self.parse_certificate(certfile) != certificate:
+                raise RestApiConfigError('REST API certificate changed while loading {0}'.format(certfile))
             verify_client = ssl_options.get('verify_client')
             if verify_client:
                 modes = {'none': ssl.CERT_NONE, 'optional': ssl.CERT_OPTIONAL, 'required': ssl.CERT_REQUIRED}
@@ -1807,13 +1938,31 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
                     ctx.verify_mode = modes[verify_client]
                 else:
                     logger.error('Bad value in the "restapi.verify_client": %s', verify_client)
-            self.__ssl_serial_number = self.get_certificate_serial_number()
-            self.socket = ctx.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
-        if reloading_config:
-            self.start()
+
+        if self.__listen is not None:
+            if self.__started:
+                HTTPServer.shutdown(self)
+            self.__listen = None
+            self.server_close()
+
+        self.__httpserver_init(host, port)
+        try:
+            self._set_fd_cloexec(self.socket)
+            if ctx:
+                self.socket = ctx.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+        except Exception:
+            self.server_close()
+            raise
+
+        self.__listen = listen
+        self.__ssl_options = ssl_options
+        self.__tls_reload_pending = False
+        self.__protocol = 'https' if ctx else 'http'
+        self.__ssl_serial_number, self.__ssl_not_after = certificate
 
     def start(self) -> None:
         self._executor.submit(self.serve_forever)
+        self.__started = True
 
     def process_request_thread(self, request: Union[socket.socket, Tuple[bytes, socket.socket]],
                                client_address: Tuple[str, int]) -> None:
@@ -1832,16 +1981,64 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         if hasattr(request, 'context'):  # SSLSocket
             from ssl import SSLSocket
             if isinstance(request, SSLSocket):  # pyright
-                request.do_handshake()
+                previous_timeout = request.gettimeout()
+                try:
+                    # Without a timeout, a client that opens the connection and never sends a ClientHello
+                    # blocks this worker forever, and `restapi.thread_pool_size`. Such clients are enough
+                    # to make the REST API stop answering until Patroni is restarted.
+                    request.settimeout(self.__handshake_timeout)
+                    interruptible_call(request, self.interrupter, request.do_handshake)
+                except (OSError, RequestInterrupted) as e:
+                    # The client may reset the connection (or otherwise fail the TLS handshake, e.g.
+                    # ssl.SSLError or a timeout -- all OSError subclasses) before we even start handling
+                    # the request. In that case the parent process_request_thread(), which is responsible
+                    # for closing the socket, is never reached, so we shut the request down ourselves and
+                    # log at DEBUG instead of leaking it.
+                    logger.debug('Connection from %s:%s was reset during the SSL handshake: %r',
+                                 client_address[0], client_address[1], e)
+                    self.shutdown_request(request)
+                    return
+                request.settimeout(previous_timeout)
         super(RestApiServer, self).process_request_thread(request, client_address)
 
     def process_request(self, request: Union[socket.socket, Tuple[bytes, socket.socket]],
                         client_address: Tuple[str, int]) -> None:
         self._executor.submit(self.process_request_thread, request, client_address)
 
+    def finish_request(self, request: Union[socket.socket, Tuple[bytes, socket.socket]],
+                       client_address: Tuple[str, int]) -> None:
+        """Finish one request by instantiating the request handler class.
+
+        Wrapper for :func:`~socketserver.BaseServer.finish_request` that intercepts :class:`OSError`
+        exceptions raised while handling the request. A client (typically a load-balancer performing
+        health-checks) may drop the connection before Patroni is done writing the response -- a
+        connection reset or broken pipe on a plain socket, or an :class:`ssl.SSLError` on a TLS one
+        (all :class:`OSError` subclasses). There is nothing we can do about it, and it is not worth
+        letting it propagate to :func:`handle_error`, which would pollute the log with a WARNING and a
+        stack trace, so we just log it at the DEBUG level.
+
+        :param request: socket to handle the client request.
+        :param client_address: tuple containing the client IP and port.
+        """
+        try:
+            super(RestApiServer, self).finish_request(request, client_address)
+        except RequestInterrupted:
+            logger.debug('Request from %s:%s was interrupted', client_address[0], client_address[1])
+        except OSError as e:
+            logger.debug('Connection from %s:%s was reset: %r', client_address[0], client_address[1], e)
+
     def shutdown(self) -> None:
-        super(RestApiServer, self).shutdown()
-        self._executor.shutdown(wait=True)
+        """Stop accepting requests and interrupt client waits without waiting for active handlers."""
+        self.interrupter.interrupt()
+        if self.__started and self.__listen is not None:
+            super(RestApiServer, self).shutdown()
+        self.__started = False
+        self._executor.shutdown(wait=False)
+
+    def wait(self) -> None:
+        """Wait for accepted requests to finish after HA shutdown."""
+        if not self.__started:
+            self._executor.shutdown(wait=True)
 
     def shutdown_request(self, request: Union[socket.socket, Tuple[bytes, socket.socket]]) -> None:
         """Shut down a request to the REST API.
@@ -1856,37 +2053,57 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
             try:
                 from ssl import SSLSocket
                 if isinstance(request, SSLSocket):  # pyright
-                    request.unwrap()
-            except Exception as e:
+                    interruptible_call(request, self.interrupter, request.unwrap)
+            except (Exception, RequestInterrupted) as e:
                 logger.debug('Failed to shutdown SSL connection: %r', e)
         super(RestApiServer, self).shutdown_request(request)
 
-    def get_certificate_serial_number(self) -> Optional[str]:
-        """Get serial number of the certificate used by the REST API.
+    def parse_certificate(self, certfile: Optional[str] = None) -> Tuple[Optional[str], Optional[int]]:
+        """Read the serial number and expiry from a PEM certificate.
 
-        :returns: serial number of the certificate configured through ``restapi.certfile`` setting.
+        :param certfile: certificate path. Defaults to the active ``restapi.certfile`` setting.
+
+        :returns: a tuple composed of 2 items:
+
+            * serial number of the certificate, or ``None`` if it could not be read;
+            * epoch timestamp when that certificate expires, or ``None`` if it could not be read.
         """
-        certfile: Optional[str] = self.__ssl_options.get('certfile')
-        if certfile:
-            import ssl
+        if certfile is None:
+            certfile = self.__ssl_options.get('certfile')
+        if not certfile:
+            return None, None
+
+        import ssl
+        try:
+            crt = cast(Dict[str, Any], ssl._ssl._test_decode_cert(certfile))  # pyright: ignore
+        except ssl.SSLError as e:
+            logger.error('Failed to decode certificate %s: %r', certfile, e)
+            return None, None
+
+        serial_number: Optional[str] = crt.get('serialNumber')
+        not_after = crt.get('notAfter')
+        expiry: Optional[int] = None
+        if isinstance(not_after, str):
             try:
-                crt = cast(Dict[str, Any], ssl._ssl._test_decode_cert(certfile))  # pyright: ignore
-                return crt.get('serialNumber')
-            except ssl.SSLError as e:
-                logger.error('Failed to get serial number from certificate %s: %r', self.__ssl_options['certfile'], e)
+                expiry = ssl.cert_time_to_seconds(not_after)
+            except ValueError as e:
+                logger.error('Failed to get expiry from certificate %s: %r', certfile, e)
+        else:
+            logger.error('Certificate %s does not have the "notAfter" field', certfile)
+        return serial_number, expiry
 
     def reload_local_certificate(self) -> Optional[bool]:
-        """Reload the SSL certificate used by the REST API.
+        """Check whether to restore the listener, retry TLS configuration, or load a changed certificate.
 
-        :return: ``True`` if a different certificate has been configured through ``restapi.certfile` setting, ``None``
-            otherwise.
+        :returns: ``True`` if the listener is unbound, a TLS reload is pending, or the on-disk serial or expiry
+            differs from the active certificate, ``None`` otherwise.
         """
-        if self.__protocol == 'https':
-            on_disk_cert_serial_number = self.get_certificate_serial_number()
-            if on_disk_cert_serial_number != self.__ssl_serial_number:
-                self._received_new_cert = True
-                self.__ssl_serial_number = on_disk_cert_serial_number
-                return True
+        if self.__listen is None:
+            return True
+        if not self.__tls_reload_pending and self.__protocol == 'https':
+            self.__tls_reload_pending = self.parse_certificate() != (self.__ssl_serial_number, self.__ssl_not_after)
+        if self.__tls_reload_pending:
+            return True
 
     def _build_allowlist(self, value: Optional[List[str]]) -> Iterator[Union[IPv4Network, IPv6Network]]:
         """Resolve each entry in *value* to an IP network object.
@@ -1918,22 +2135,33 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         if 'listen' not in config:  # changing config in runtime
             raise ValueError('Can not find "restapi.listen" config')
 
-        self.__allowlist = tuple(self._build_allowlist(config.get('allowlist')))
-        self.__allowlist_include_members = config.get('allowlist_include_members')
+        allowlist = tuple(self._build_allowlist(config.get('allowlist')))
+        auth_key = base64.b64encode(config['auth'].encode('utf-8')) if 'auth' in config else None
 
         ssl_options = {n: config[n] for n in ('certfile', 'keyfile', 'keyfile_password',
                                               'cafile', 'ciphers') if n in config}
 
-        self.http_extra_headers = config.get('http_extra_headers') or {}
-        self.http_extra_headers.update((config.get('https_extra_headers') or {}) if ssl_options.get('certfile') else {})
+        http_extra_headers = dict(config.get('http_extra_headers') or {})
+        if ssl_options.get('certfile'):
+            http_extra_headers.update(config.get('https_extra_headers') or {})
 
         if isinstance(config.get('verify_client'), str):
             ssl_options['verify_client'] = config['verify_client'].lower()
 
-        if self.__listen != config['listen'] or self.__ssl_options != ssl_options or self._received_new_cert:
+        restart = False
+        if self.__listen != config['listen'] or self.__ssl_options != ssl_options or self.__tls_reload_pending:
+            restart = self.__started
             self.__initialize(config['listen'], ssl_options)
 
-        self.__auth_key = base64.b64encode(config['auth'].encode('utf-8')) if 'auth' in config else None
+        self.__access_policy = _AccessPolicy(
+            allowlist, bool(config.get('allowlist_include_members')), auth_key,
+            self.__protocol == 'https' and ssl_options.get('verify_client') in ('required', 'optional'))
+        self.__handshake_timeout = self._parse_timeout(config, 'handshake_timeout', 2)
+        self.request_timeout = self._parse_timeout(config, 'request_timeout', 5)
+        self.http_extra_headers = http_extra_headers
+        if restart:
+            self.start()
+
         # pyright -- ``__listen`` is initially created as ``None``, but right after that it is replaced with a string
         # through :func:`__initialize`.
         if TYPE_CHECKING:  # pragma: no cover
@@ -1943,15 +2171,31 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         # Define the Server header response using the server_tokens option.
         self.server_header = self.construct_server_tokens(config.get('server_tokens', 'original'))
 
+    @staticmethod
+    def _parse_timeout(config: Dict[str, Any], name: str, default: int) -> int:
+        """Get the value of the *name* timeout, in seconds.
+
+        :param config: dictionary representing values under the ``restapi`` configuration section.
+        :param name: name of the timeout setting in *config*.
+        :param default: value to be used if *name* is absent or invalid.
+
+        :returns: value of ``restapi.<name>``, never below one second.
+        """
+        try:
+            return max(1, int(config.get(name, default)))
+        except Exception as e:
+            logger.warning('Failed to parse restapi.%s value "%s": %r', name, config.get(name), e)
+            return default
+
     def handle_error(self, request: Union[socket.socket, Tuple[bytes, socket.socket]],
                      client_address: Tuple[str, int]) -> None:
         """Handle any exception that is thrown while handling a request to the REST API.
 
-        Logs ``WARNING`` messages with the client information, and the stack trace of the faced exception.
+        Logs a ``WARNING`` message with client information and exception details.
+        Traceback formatting is left to the logging handler.
 
         :param request: the request that faced an exception.
         :param client_address: a tuple composed of the IP and port of the client connection.
         """
         logger.warning('Exception happened during processing of request from %s:%s',
-                       client_address[0], client_address[1])
-        logger.warning(traceback.format_exc())
+                       client_address[0], client_address[1], exc_info=True)
