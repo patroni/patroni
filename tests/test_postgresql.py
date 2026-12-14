@@ -9,7 +9,8 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from threading import current_thread, Thread
-from unittest.mock import call, MagicMock, Mock, mock_open, patch, PropertyMock
+from unittest import mock
+from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
 import psutil
 
@@ -156,8 +157,9 @@ class TestPostgresql(BaseTestPostgresql):
         replacement.wait.side_effect = lambda timeout: setattr(replacement.is_running, 'return_value', False)
         with patch('patroni.postgresql.logger.warning', side_effect=AssertionError('guard used the normal logger')):
             self.assertIsNone(self.p.shutdown_fence(5))
-        self.assertEqual(calls.mock_calls, [call.signal_stop('fast', pg_ctl)] * 3 + [call.wait(timeout=5),
-                         call.signal_stop('immediate', pg_ctl), call.wait(timeout=5), call.signal_kill(), call.wait()])
+        self.assertEqual(calls.mock_calls, [mock.call.signal_stop('fast', pg_ctl)] * 3 + [mock.call.wait(timeout=5),
+                         mock.call.signal_stop('immediate', pg_ctl), mock.call.wait(timeout=5),
+                         mock.call.signal_kill(), mock.call.wait()])
         replacement.signal_stop.assert_called_once_with('fast', pg_ctl)
         replacement.wait.assert_called_once_with(timeout=5)
         replacement.signal_kill.assert_not_called()

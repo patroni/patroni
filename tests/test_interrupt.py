@@ -5,7 +5,8 @@ import ssl
 import unittest
 
 from threading import Timer
-from unittest.mock import call, Mock, patch
+from unittest import mock
+from unittest.mock import Mock, patch
 
 import urllib3
 
@@ -114,9 +115,9 @@ class TestInterruptibleWriter(unittest.TestCase):
         self.assertTrue(self.writer.writable())
         self.assertEqual(self.writer.write(b''), 0)
         self.assertEqual(self.writer.write(b'abc'), 3)
-        self.assertEqual(self.sock.send.call_args_list, [call(b'abc')] + [call(b'bc')] * 3)
-        writable = call([wakeup], [fd], None)
-        self.assertEqual(wait.call_args_list, [writable, call([wakeup, fd], [], None), writable])
+        self.assertEqual(self.sock.send.call_args_list, [mock.call(b'abc')] + [mock.call(b'bc')] * 3)
+        writable = mock.call([wakeup], [fd], None)
+        self.assertEqual(wait.call_args_list, [writable, mock.call([wakeup, fd], [], None), writable])
 
     @patch('patroni.interrupt.time.monotonic', Mock(side_effect=[0, 0.5, 1]))
     def test_timeout_includes_partial_sends(self):
@@ -133,7 +134,7 @@ class TestInterruptibleWriter(unittest.TestCase):
         self.assertEqual(self.writer.write(b'abc'), 3)
         self.assertRaises(RequestInterrupted, self.writer.write, b'abc')
         self.assertRaises(BrokenPipeError, self.writer.write, b'abc')
-        self.assertEqual(self.sock.send.call_args_list, [call(b'abc')] * 3)
+        self.assertEqual(self.sock.send.call_args_list, [mock.call(b'abc')] * 3)
 
 
 class TestInterruptibleSocketIO(unittest.TestCase):
