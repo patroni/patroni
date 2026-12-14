@@ -3,6 +3,174 @@
 Release notes
 =============
 
+Version 4.0.12
+--------------
+
+Released 2026-12-14
+
+**Compatibility improvements**
+
+- Compatibility with PostgreSQL 14.25, 15.20, 16.16, 17.12, and 18.7 (Alexander Kukushkin)
+
+  Add validation for the new ``composite_type_mismatch`` parameter.
+
+- Accept ``compute_query_id = regress`` on PostgreSQL 14.3 and later (Junghyun Lee)
+
+  Accept PostgreSQL's ``regress`` value when validating ``compute_query_id``.
+
+**Improvements**
+
+- Write configuration files atomically (Nate O'Farrell)
+
+  Replace configuration files atomically to avoid leaving partial files if a write is interrupted. The temporary file is created in the target directory, which must be writable.
+
+- Build ``patronictl`` with PyInstaller and bundle Citus support (Alexander Kukushkin)
+
+  Include Citus support in the frozen executable so packaged ``patronictl`` builds can manage Citus clusters.
+
+- Keep ``py-consul`` optional on Python 3.7 and later (Suman Michael)
+
+  The packaging fix stops installing ``py-consul`` implicitly on Python 3.7 and newer. Fresh Consul deployments should install Patroni with ``patroni[consul]``.
+
+- Avoid reverse-DNS delays during REST API startup (Alexander Kukushkin)
+
+  Avoid reverse-DNS lookups during startup so the REST API is not delayed by DNS responses.
+
+- Read ``PATRONI_CONSUL_SCHEME`` from the environment (Alexandre Kohler)
+
+  Honor the Consul scheme configured through the environment.
+
+- Validate ``consul.host`` using the client's connection port (Evgeny Kuzin)
+
+  Check the configured host against the port the Consul client actually uses.
+
+- Skip unsupported address families when ``listen`` is ``"*"`` (Evgeny Kuzin)
+
+  Avoid validation errors for wildcard listen addresses on unsupported address families.
+
+**Bugfixes**
+
+- Cache the Kubernetes leader record after confirmed lock acquisition (Alexander Kukushkin)
+
+  Use the latest leader record to release the lock immediately if a write succeeds but its response is lost.
+
+- Preserve quorum semantics after switching synchronous mode (Alexander Kukushkin)
+
+  Respect an existing ``/sync`` quorum in the leader race when synchronous mode changes from 'quorum' to 'on'.
+
+- Prevent deadlocks in the ``SIGTERM`` handler (Alexander Kukushkin)
+
+  After a shutdown request, a guard takes over if the HA loop does not begin stopping PostgreSQL within the grace period. The deadline does not limit how long the stop itself can take. Paused nodes keep PostgreSQL running.
+
+- Avoid restarting PostgreSQL from ``Ha.follow()`` if it stopped mid-cycle (Alexander Kukushkin)
+
+  A replica stopped manually while Patroni is paused stays down. Outside pause mode, Patroni can restart it in the next HA cycle.
+
+- Don't hang if the process starting PostgreSQL exits early (Alexander Kukushkin)
+
+  Handle the startup process exiting before PostgreSQL is ready.
+
+- Fix restart races with offline demotion and forced reinitialization (Alexander Kukushkin)
+
+  Prevent overlapping demotion and reinitialization actions from racing during restart.
+
+- Reset synchronous replication state on demotion (Alexander Kukushkin)
+
+  Clear stale synchronous replication state when a node is demoted.
+
+- Fix quorum resolution when changing ``synchronous_node_count`` (Alexander Kukushkin)
+
+  Resolve quorum correctly while adding nodes and changing the synchronous node count.
+
+- Handle ``primary_slot_name: null`` properly (Polina Bungina)
+
+  Treat ``primary_slot_name: null`` like an omitted slot name. The standby leader does not use an upstream slot in this case.
+
+- Avoid premature failover polling errors during transient unlocked states (Alexander Kukushkin)
+
+  Avoid returning a premature failure while the leader lock is temporarily absent.
+
+- Recheck the Kubernetes leader lock before acquisition (Oleksii Kliukin)
+
+  Check the latest leader record during acquisition instead of relying on a stale read.
+
+- Skip node-name uniqueness checks with the Kubernetes DCS (João Rito)
+
+  Rely on Kubernetes identity rather than making an unnecessary REST API uniqueness check.
+
+- Keep reconnecting to ZooKeeper after session restart timeouts (Alexander Kukushkin)
+
+  Retry ZooKeeper reconnection when a session restart times out.
+
+- Interrupt DCS watch requests portably (Alexander Kukushkin)
+
+  Use a portable interrupter for blocking DCS watch requests.
+
+- Ignore older-timeline peers when choosing the healthiest node (Shrihari Gajanan Danawe)
+
+  When ``check_timeline`` is enabled outside standby clusters, a diverged peer with a WAL lead no longer blocks promotion. An older peer that is still catching up can still block it.
+
+- Write ``restore_command`` before running ``pg_rewind`` (Marin Dzhigarov)
+
+  On PostgreSQL 12 and later, Patroni writes the configured ``restore_command`` to ``postgresql.conf`` so missing WAL can be fetched from the archive during rewind.
+
+- Prevent unintended watchdog resets and unsafe promotions (Alexander Kukushkin, Egor Voynov, zhiqiangwang08)
+
+  Patroni closes the watchdog device if activation fails, retries activation after relevant configuration changes and rechecks the timeout on reload. In ``required`` mode, Patroni refuses promotion if it cannot configure a safe timeout.
+
+  A replica disarms the watchdog if ``pre_promote`` fails or it loses the leader lock and cancels promotion. A primary that reacquires the lock sends a keepalive immediately. Patroni no longer arms the watchdog when bootstrapping a standby cluster.
+
+  If no user backends remain when PostgreSQL starts shutting down, Patroni can disarm the watchdog without waiting for the postmaster to exit.
+
+- Reload the REST API certificate when local configuration changes (Evgeny Kuzin)
+
+  Reload the certificate when its configuration changes, even if the REST API settings are also updated locally.
+
+- Keep the REST API running when TLS settings fail to load (Alexander Kukushkin)
+
+  Keep the server available after a TLS reload error.
+
+- Time out stalled REST API connections (Julien Riou)
+
+  Bound stalled REST API connections with ``restapi.handshake_timeout`` (2 seconds by default) and ``restapi.request_timeout`` (5 seconds by default).
+
+- Protect ``POST /mpp`` requests (Alexander Kukushkin)
+
+  Enforce the configured REST API access controls for ``POST /mpp`` requests.
+
+- Start PostgreSQL shutdown before waiting for REST API handlers (Alexander Kukushkin)
+
+  Patroni interrupts blocked client connections and starts HA shutdown before waiting for active handlers to finish.
+
+- Handle overflowing values in ``parse_int`` (Nikita Aleksandrov)
+
+  Return ``None`` instead of raising ``OverflowError`` when rounding or converting a value such as ``1e999``.
+
+- Handle arithmetic errors in scheduled timestamps (Nikita Aleksandrov)
+
+  Report invalid timestamps when arithmetic overflows during parsing.
+
+- Don't set ``enable_tag_override`` when registering the Consul service (Daniel Elliott)
+
+  Patroni's configured tags and current role take precedence over edits made directly in the Consul catalog. Direct catalog changes may be reverted during the next sync.
+
+- Improve REST API error handling (Alexander Kukushkin)
+
+  Return HTTP 503 for uncaught REST API request-handler exceptions and re-raise the exception so Patroni's server-level error handler logs it.
+
+- Read ``restapi.thread_pool_size`` from the environment (Alexandre Kohler)
+
+  Support the ``PATRONI_RESTAPI_THREAD_POOL_SIZE`` environment variable.
+
+- Format tracebacks in the logger thread (Nikolay Samokhvalov)
+
+  Defer traceback formatting to the logger thread instead of doing it in the calling thread.
+
+- Apply Etcd credentials from environment variables independently (Anand Biju)
+
+  Allow Etcd authentication credentials to be provided through the environment independently of other Etcd settings.
+
+
 Version 4.0.11
 --------------
 
