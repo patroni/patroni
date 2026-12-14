@@ -14,7 +14,7 @@ Patroni is a Python template for building PostgreSQL high availability (HA) clus
 It supports several distributed configuration stores, including `ZooKeeper <https://zookeeper.apache.org/>`__,
 `etcd <https://github.com/coreos/etcd>`__, `Consul <https://github.com/hashicorp/consul>`__, and `Kubernetes <https://kubernetes.io>`__.
 
-Supported PostgreSQL versions: 9.3 to 18.
+Supported PostgreSQL versions: 9.3 to 19.
 
 **Note to Citus users**: Since version 3.0, Patroni integrates with the `Citus <https://github.com/citusdata/citus>`__ extension.
 See the `Citus support page <https://github.com/patroni/patroni/blob/master/docs/citus.rst>`__ for details.
