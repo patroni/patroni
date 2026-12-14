@@ -184,7 +184,7 @@ jobs:
 
     - uses: jakebailey/pyright-action@v3
       with:
-        version: 1.1.411
+        version: 1.1.414
 
   ydiff:
     name: Test compatibility with the latest version of ydiff
