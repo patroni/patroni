@@ -3,6 +3,150 @@
 Release notes
 =============
 
+Version 5.0.0
+-------------
+
+Released 2026-12-16
+
+**New features**
+
+- Add site-aware cluster management (Polina Bungina, András Váczi)
+
+  Set ``site`` or ``PATRONI_SITE`` on every member after upgrading the whole cluster. Patroni prefers local clone sources during bootstrap and ``patronictl reinit``. During automatic failover, it prefers the former leader's site among equally up-to-date candidates, before comparing ``failover_priority``.
+
+  Use ``patronictl switchover --site`` or the ``site`` field of ``POST /switchover`` to prefer a site. It is not a hard placement constraint: if eligible candidates in the requested site disappear during the election, Patroni can promote a member from another site. ``patronictl list --site`` filters members; ``patronictl failover --site`` filters candidates but still requires a specific member. See :ref:`site-aware mode <site_awareness>`.
+
+  Set ``synchronous_cross_site`` to prefer, require or balance synchronous standbys by site. The default is ``any``. ``local_only`` and ``remote_only`` restrict which standbys may acknowledge commits. If none qualify, Patroni falls back to asynchronous replication unless ``synchronous_mode_strict`` is enabled, in which case synchronous commits block. In quorum mode, ``balanced`` does not guarantee that acknowledgements come from different sites.
+
+- Support role-based PostgreSQL configuration (Will Morland)
+
+  Append ``_primary``, ``_replica`` or ``_standby_leader`` to settings under ``postgresql``. Role-specific ``parameters`` override individual unprotected settings, while ``pg_hba``, ``pg_ident`` and ``pg_hosts`` (PostgreSQL 19+) replace their respective lists in full.
+
+- Support multiple databases in the Citus integration (Rike0501, Sophia Ruan, Alexander Kukushkin)
+
+  To manage multiple databases, replace ``citus.database`` with the same ``citus.databases`` list on the coordinator and all workers. Patroni creates missing databases and installs the Citus extension in them. It also maintains ``pg_dist_node`` in each listed database. Changing the list requires restarting Patroni on all nodes. Removing a database name from the list does not drop the database.
+
+- Manage ``synchronized_standby_slots`` dynamically on PostgreSQL 17 and later (Pavel Zaytsev)
+
+  Set ``manage_synchronized_standby_slots: true`` to track the physical slots of synchronous standbys. This option is off by default and requires ``synchronous_mode`` and ``postgresql.use_slots``. In quorum mode, logical failover slots wait for all listed standbys, even if commits require fewer acknowledgements.
+
+- Allow replicas to defer the leader race (Alexander Kukushkin)
+
+  When enabled, replicas initially defer the leader race even if WAL has stopped advancing. The initial deferral lasts at least one ``loop_wait`` interval, even if WAL is not advancing. They continue to defer while WAL streaming advances and the configured delay has not expired. For example, with ``primary_race_backoff: 5`` and ``loop_wait: 10``, replicas still defer at five seconds. Set ``primary_race_backoff`` to the delay in seconds in the dynamic configuration. The default is ``0`` (disabled).
+
+- Add support for custom ``pg_rewind`` options (Israel Barth Rubio)
+
+  Introduce the ``postgresql.rewind`` configuration parameter for passing additional command-line options to ``pg_rewind``.
+
+- Make the standby cluster application name configurable (Polina Bungina)
+
+  Set ``standby_cluster.application_name`` or use ``patronictl demote-cluster --application-name`` to keep a stable name in the upstream primary's ``pg_stat_replication`` when the standby leader changes.
+
+- Support digest ACLs in Patroni ZooKeeper ``set_acls`` configuration (Igor Vasilkov)
+
+  Configure supported ZooKeeper ACL schemes, including digest, directly in the key. The first colon now separates the scheme from the credential. Existing X.509 principals that contain a colon require an explicit ``x509:`` prefix after upgrading.
+
+- Add ``replication_state`` query parameter to ``/replica`` endpoint (Gunnar "Nick" Bluth)
+
+  Filter replicas by replication state, for example to exclude replicas still catching up in archive recovery.
+
+- Add ``patroni_failover_priority`` Prometheus metric (Huseyin Demir)
+
+  Expose each node's failover priority through the ``/metrics`` endpoint.
+
+- Extend failsafe mode Prometheus metrics (Huseyin Demir)
+
+  Add ``patroni_failsafe_mode_enabled`` and ``patroni_failsafe_member`` metrics.
+
+**Improvements**
+
+- Improve ``synchronous_mode_strict`` logic (Alexander Kukushkin)
+
+  When no eligible standby is streaming, Patroni uses the last known eligible synchronous standbys from ``/sync`` instead of the ``*`` wildcard. If none remain, it uses ``__patroni_strict_sync_replica_placeholder__`` to block synchronous commits. Strict mode may discard previously recorded ``/sync`` voters that no longer qualify. Patroni now refuses to start if this reserved value is used as a node name.
+
+- Clean stale logical failover slots on PostgreSQL 17 and later (Alexander Kukushkin)
+
+  On PostgreSQL 17 and later, Patroni drops non-temporary logical slots with ``failover=true`` and ``synced=false`` on a standby when another member holds the leader lock. Active slots are not dropped, and cleanup does not consult ``ignore_slots``. Operators managing their own such slots should account for this behavior. On a former primary, the cleanup allows PostgreSQL to resynchronize the slots from the new primary.
+
+- Follow the new leader sooner during switchovers (Jeffrey Ma, Alexander Kukushkin)
+
+  After requesting promotion, the new leader sends ``POST /wakeup`` to members that can stream directly from it, allowing them to follow it sooner.
+
+- Let the former standby leader take the leader lock in pause (Alexander Kukushkin)
+
+  The former standby leader can reacquire a lost lock if its recovery settings already match the remote upstream. Members tagged ``nostream`` remain ineligible.
+
+- Enable failsafe mode on Etcd3 authentication errors (Alexander Kukushkin)
+
+  Treat authentication failures as a DCS outage so the configured failsafe behavior can take effect.
+
+- Improve switchover unknown-status messaging (Muhammad Umair Ali)
+
+  Include the timeout duration in API timeout responses and report ``result unknown`` in ``patronictl`` when the API cannot determine the outcome.
+
+- Configure TCP keepalives for libpq connections to other members (Alexander Kukushkin)
+
+  Improve detection of stale connections to other cluster members.
+
+- Make Raft DCS timeouts configurable (Marcelo Henrique Neppel)
+
+  Add configuration options for the ``pysyncobj`` timeouts and intervals to support tuning for high-latency networks.
+
+- Make TLS verification configurable for Etcd and Etcd3 DCS backends (Chaitanya Bodlapati)
+
+  Configure certificate-chain and hostname verification for these DCS connections. Setting ``verify: false`` disables both certificate-chain and hostname verification, even when ``verify_hostname`` is true. Hostname verification can be disabled separately. Without overrides, Patroni preserves the existing Etcd client defaults.
+
+- Improve reliability of ``_is_postmaster_process()`` checks (Alexander Kukushkin)
+
+  Use the executable and working directory as fallback checks when the process start time does not establish a match, avoiding misclassification of a running PostgreSQL instance.
+
+- Report the ``promoted`` role in ``patronictl list`` and ``/cluster`` (Agustín Gallego)
+
+  The lock holder is shown as ``promoted`` while PostgreSQL is still in recovery and read-only. The HA loop also reports the unfinished promotion in its ``INFO`` message.
+
+- Add ``DEBUG`` logging for ``pg_rewind`` decisions (Marcelo Henrique Neppel)
+
+  Explain why Patroni cannot use ``pg_rewind``, for example when neither data checksums nor ``wal_log_hints`` are enabled.
+
+- Stream ``pg_rewind`` and ``pg_basebackup`` progress to the log (Alexey Gorovenko, Alexander Kukushkin)
+
+  Add ``progress`` to ``postgresql.rewind`` or ``postgresql.basebackup`` to log output as the command runs.
+
+- Expose REST API certificate expiry in metrics (Evgeny Kuzin)
+
+  ``GET /metrics`` exposes the active HTTPS certificate's expiration time as a Unix timestamp in ``patroni_restapi_certificate_expiry`` when available.
+
+- Add validation for standby cluster ports (Polina Bungina)
+
+  ``patroni --validate-config`` accepts a single port or a comma-separated list in ``standby_cluster.port`` and checks that each port is between 1 and 65535.
+
+- Log changed recovery parameter names (Nikolay Samokhvalov)
+
+  Make recovery configuration changes easier to diagnose.
+
+- Use monotonic clocks for timing operations (Hanguannan Liu)
+
+  Avoid wall-clock adjustments affecting Patroni timing and timeout calculations.
+
+- Add Remco templates as an alternative to Confd (Nicolas Lutic)
+
+  Provide Remco templates for generating configuration files.
+
+**Bugfixes**
+
+- Accept Windows drive-letter paths as socket directories (Khushi Jain)
+
+  Recognize Windows drive-letter paths when validating Unix socket directories.
+
+- Wait for synchronous replication to take effect before confirming the first standby (Alexander Kukushkin)
+
+  PostgreSQL could report a synchronous standby before commits waited for it. Patroni now requests a reload and runs two CHECKPOINT commands in the background. It verifies that the checkpointer has processed a non-empty ``synchronous_standby_names`` value and that the WAL sender counts for commits, then waits for the standby to reach a WAL position sampled after both checks. The extra I/O explains why the first standby may appear in ``/sync`` later than expected.
+
+- Don't relax the ``/sync`` key before standbys catch up in quorum mode (Alexander Kukushkin)
+
+  After a change from ``ANY 2 (a,b,c,d)`` to ``ANY 2 (c,d)``, the last commit may have reached only ``a`` and ``b``. Patroni keeps the stricter failover requirements in ``/sync`` until enough remaining standbys have caught up.
+
+
 Version 4.1.6
 -------------
 
