@@ -1,4 +1,5 @@
-from unittest.mock import ANY, call, Mock, mock_open, patch, PropertyMock
+from unittest import mock
+from unittest.mock import ANY, Mock, mock_open, patch, PropertyMock
 
 from patroni.postgresql import Postgresql
 from patroni.postgresql.cancellable import CancellableSubprocess
@@ -80,7 +81,7 @@ class TestRewind(BaseTestPostgresql):
                 patch.object(Rewind, 'check_leader_is_not_in_recovery', Mock(return_value=True)):
             self.leader.member.data.update(version='4.1.5', role='primary')
             self.r.execute(self.leader)
-        self.assertEqual(calls.mock_calls[:2], [call.write_restore_command(self.leader), call.pg_rewind(ANY)])
+        self.assertEqual(calls.mock_calls[:2], [mock.call.write_restore_command(self.leader), mock.call.pg_rewind(ANY)])
 
     def test_pg_rewind_restore_target_wal(self):
         r = {'user': '', 'host': '', 'port': '', 'database': '', 'password': ''}
