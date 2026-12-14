@@ -49,6 +49,7 @@ class TestConfig(unittest.TestCase):
             'PATRONI_LOG_FILE_NUM': '5',
             'PATRONI_LOG_MODE': '0123',
             'PATRONI_CITUS_DATABASE': 'citus',
+            'PATRONI_CITUS_DATABASES': '[citus]',
             'PATRONI_CITUS_GROUP': '0',
             'PATRONI_CITUS_HOST': '0',
             'PATRONI_RESTAPI_THREAD_POOL_SIZE': '5',
@@ -480,3 +481,10 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
         self.assertEqual(logs.output, 2 * ["WARNING:patroni.global_config:"
                                            "Invalid value of synchronous_cross_site: 'invalid', defaulting to 'any'"])
+
+    def test_build_effective_configuration_invalid_citus(self):
+        for citus in ({'group': 0, 'databases': ['citus', 1]}, {'group': 0, 'databases': 'citus'}, {'group': 0},
+                      {'group': 0, 'databases': []}, {'group': 0, 'database': 'citus', 'databases': ['citus']}):
+            self.assertNotIn('citus', self.config._build_effective_configuration({}, {'citus': citus}))
+        for citus in ({'group': 0, 'databases': ['citus', 'foo']}, {'group': 0, 'database': 'citus'}):
+            self.assertEqual(self.config._build_effective_configuration({}, {'citus': citus})['citus'], citus)

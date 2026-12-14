@@ -10,6 +10,7 @@ from unittest.mock import Mock, mock_open, patch
 
 from patroni.dcs import dcs_modules
 from patroni.exceptions import ConfigParseError
+from patroni.postgresql.mpp.citus import Citus
 from patroni.postgresql.sync import SYNC_STRICT_PLACEHOLDER
 from patroni.validator import Directory, Or, populate_validate_params, schema, Schema, validate_host_port, WithSection
 
@@ -382,6 +383,35 @@ class TestValidator(unittest.TestCase):
         c["tags"]["nofailover"] = False
         errors = schema(c)
         self.assertIn("tags  Multiple of ('nofailover', 'failover_priority') provided", errors)
+
+    def test_citus_database(self, *args):
+        c = copy.deepcopy(config)
+        c["citus"] = {"group": 0}
+        errors = schema(c)
+        self.assertIn("citus.database  is not defined.", errors)
+        self.assertIn("citus.databases  is not defined.", errors)
+        c["citus"]["databases"] = ["citus", 1]
+        errors = schema(c)
+        self.assertIn("citus.databases.1 1 is not a string", errors)
+        c["citus"]["databases"] = ["citus", "foo"]
+        self.assertEqual([e for e in schema(c) if e.startswith("citus")], [])
+        c["citus"]["database"] = "citus"
+        errors = schema(c)
+        self.assertIn("citus  Multiple of ('database', 'databases') provided", errors)
+        del c["citus"]["databases"]
+        self.assertEqual([e for e in schema(c) if e.startswith("citus")], [])
+
+    def test_citus_validate_config(self, *args):
+        # --validate-config and the runtime check of the citus section must agree
+        valid = ({"group": 0, "database": "citus"}, {"group": 1, "databases": ["a", "b"]})
+        invalid = ("citus", {"database": "citus"}, {"group": "1", "database": "citus"},
+                   {"group": -1, "database": "citus"}, {"group": 0}, {"group": 0, "databases": []},
+                   {"group": 0, "databases": ["a", 1]}, {"group": 0, "database": "citus", "databases": ["a"]})
+        for citus in valid + invalid:
+            c = copy.deepcopy(config)
+            c["citus"] = copy.deepcopy(citus)
+            self.assertEqual(not [e for e in schema(c) if e.startswith("citus")], citus in valid, citus)
+            self.assertEqual(Citus.validate_config(citus), citus in valid, citus)
 
     def test_failover_priority_int(self, *args):
         c = copy.deepcopy(config)

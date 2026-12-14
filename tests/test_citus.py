@@ -2,10 +2,11 @@ import time
 import unittest
 
 from copy import deepcopy
+from threading import Thread
 from typing import List
 from unittest.mock import Mock, patch, PropertyMock
 
-from patroni.postgresql.mpp.citus import CitusHandler, PgDistGroup, PgDistNode
+from patroni.postgresql.mpp.citus import CitusDatabaseHandler, CitusHandler, PgDistGroup, PgDistNode
 from patroni.psycopg import ProgrammingError
 
 from . import BaseTestPostgresql, MockCursor, psycopg_connect, SleepException
@@ -14,11 +15,11 @@ from .test_ha import get_cluster_initialized_with_leader
 
 @patch('patroni.postgresql.mpp.citus.Thread', Mock())
 @patch('patroni.psycopg.connect', psycopg_connect)
-class TestCitus(BaseTestPostgresql):
+class TestCitusDatabase(BaseTestPostgresql):
 
     def setUp(self):
-        super(TestCitus, self).setUp()
-        self.c = self.p.mpp_handler
+        super(TestCitusDatabase, self).setUp()
+        self.c = self.p.mpp_handler._citus_database_handlers['citus']
         self.cluster = get_cluster_initialized_with_leader()
         self.cluster.workers[1] = self.cluster
 
@@ -28,6 +29,10 @@ class TestCitus(BaseTestPostgresql):
     @patch('patroni.postgresql.mpp.citus.PgDistTask.wait', Mock())
     def test_run(self, mock_logger_warning):
         self.c._ready_to_run.set()
+        self.c._condition.wait = Mock(side_effect=[Mock(), SleepException])
+        with patch.object(CitusDatabaseHandler, 'bootstrap', Mock(side_effect=Exception)):
+            self.assertRaises(SleepException, self.c.run)
+
         # `before_demote` or `before_promote` REST API calls starting a
         # transaction. We want to make sure that it finishes during
         # certain timeout. In case if it is not, we want to roll it back
@@ -35,6 +40,7 @@ class TestCitus(BaseTestPostgresql):
         # `pg_dist_node`.
         self.c._condition.wait = Mock(side_effect=[Mock(), Mock(), Mock(), SleepException])
 
+        self.c._bootstrapped = True
         self.c.handle_event(self.cluster, {'type': 'before_demote', 'group': 1,
                                            'leader': 'leader', 'timeout': 30, 'cooldown': 10})
         self.c.add_task('after_promote', 2, self.cluster, self.cluster.leader_name, 'postgres://host3:5432/postgres')
@@ -43,15 +49,45 @@ class TestCitus(BaseTestPostgresql):
         self.assertTrue(mock_logger_warning.call_args[0][0].startswith('Rolling back transaction'))
         self.assertTrue(repr(mock_logger_warning.call_args[0][1]).startswith('PgDistTask'))
 
-    @patch.object(CitusHandler, 'start', Mock())
     def test_sync_meta_data(self):
-        with patch.object(CitusHandler, 'is_enabled', Mock(return_value=False)):
-            self.c.sync_meta_data(self.cluster)
         self.c.sync_meta_data(self.cluster)
+        with patch.object(self.c._condition, 'notify') as mock_notify:
+            # tasks didn't change, but run() must be woken up to retry the failed bootstrap
+            self.c.sync_meta_data(self.cluster)
+            mock_notify.assert_called_once()
+            mock_notify.reset_mock()
+            self.c._bootstrapped = True
+            self.c.sync_meta_data(self.cluster)
+            mock_notify.assert_not_called()
+
+    @patch('patroni.postgresql.mpp.citus.logger.exception', Mock(side_effect=SleepException))
+    def test_run_on_worker(self):
+        with patch('patroni.postgresql.mpp.citus.Thread', Thread), \
+                patch.object(CitusDatabaseHandler, 'start') as mock_start:
+            worker = CitusDatabaseHandler(self.p, {'group': 1, 'database': 'citus'})
+        mock_start.assert_called_once()
+
+        worker.sync_meta_data(self.cluster)
+        self.assertTrue(worker._ready_to_run.is_set())
+        self.assertEqual(worker._tasks, [])
+
+        def bootstrap():
+            worker._bootstrapped = True
+
+        worker._condition.wait = Mock(side_effect=SleepException)
+        with patch.object(worker, 'bootstrap', Mock(side_effect=bootstrap)) as mock_bootstrap:
+            worker.run()  # workers only bootstrap the database, they don't maintain pg_dist_node
+        mock_bootstrap.assert_called_once()
 
     def test_handle_event(self):
+        event = {'type': 'before_demote', 'group': 1, 'leader': 'leader', 'timeout': 30, 'cooldown': 10}
         self.c.handle_event(self.cluster, {})
         self.c._ready_to_run.set()
+        # run() doesn't process tasks before the database is bootstrapped
+        self.assertIsNone(self.c.handle_event(self.cluster, event))
+        self.assertEqual(self.c._tasks, [])
+        self.c._bootstrapped = True
+        self.assertIsNotNone(self.c.handle_event(self.cluster, event))
         self.c.handle_event(self.cluster, {'type': 'after_promote', 'group': 2,
                                            'leader': 'leader', 'timeout': 30, 'cooldown': 10})
 
@@ -95,7 +131,7 @@ class TestCitus(BaseTestPostgresql):
 
     def test_pick_task(self):
         self.c.add_task('after_promote', 0, self.cluster, self.cluster.leader_name, 'postgres://host1:5432/postgres')
-        with patch.object(CitusHandler, 'update_node') as mock_update_node:
+        with patch.object(CitusDatabaseHandler, 'update_node') as mock_update_node:
             self.c.process_tasks()
             # process_task() shouldn't be called because pick_task double checks with _pg_dist_group
             mock_update_node.assert_not_called()
@@ -110,7 +146,7 @@ class TestCitus(BaseTestPostgresql):
         # the after_promote should result only in COMMIT
         task = self.c.add_task('after_promote', 1, self.cluster,
                                self.cluster.leader_name, 'postgres://host4:5432/postgres', 30)
-        with patch.object(CitusHandler, 'query') as mock_query:
+        with patch.object(CitusDatabaseHandler, 'query') as mock_query:
             self.c.process_tasks()
             mock_query.assert_called_once()
             self.assertEqual(mock_query.call_args[0][0], 'COMMIT')
@@ -121,7 +157,7 @@ class TestCitus(BaseTestPostgresql):
 
         self.c.add_task('after_promote', 0, self.cluster, self.cluster.leader_name, 'postgres://host3:5432/postgres')
         with patch('patroni.postgresql.mpp.citus.logger.error') as mock_logger, \
-                patch.object(CitusHandler, 'query', Mock(side_effect=Exception)):
+                patch.object(CitusDatabaseHandler, 'query', Mock(side_effect=Exception)):
             self.c.process_tasks()
             mock_logger.assert_called_once()
             self.assertTrue(mock_logger.call_args[0][0].startswith('Exception when working with pg_dist_node: '))
@@ -144,16 +180,6 @@ class TestCitus(BaseTestPostgresql):
                                self.cluster.leader_name, u'postgres://host:5432/postgres', 30)
         task._event.wait = Mock()
         task.wait()
-
-    def test_adjust_postgres_gucs(self):
-        parameters = {'max_connections': 101,
-                      'max_prepared_transactions': 0,
-                      'shared_preload_libraries': 'foo , citus, bar '}
-        self.c.adjust_postgres_gucs(parameters)
-        self.assertEqual(parameters['max_prepared_transactions'], 202)
-        self.assertEqual(parameters['shared_preload_libraries'], 'citus,foo,bar')
-        self.assertEqual(parameters['wal_level'], 'logical')
-        self.assertEqual(parameters['citus.local_hostname'], '/tmp')
 
     def test_ignore_replication_slot(self):
         self.assertFalse(self.c.ignore_replication_slot({'name': 'foo', 'type': 'physical',
@@ -185,6 +211,54 @@ class TestCitus(BaseTestPostgresql):
             self.c.bootstrap()
         mock_logger.assert_called_once()
         self.assertTrue(mock_logger.call_args[0][0].startswith('Exception when creating database'))
+
+
+@patch('patroni.postgresql.mpp.citus.Thread', Mock())
+@patch('patroni.psycopg.connect', psycopg_connect)
+class TestCitus(BaseTestPostgresql):
+
+    def setUp(self):
+        super(TestCitus, self).setUp()
+        self.c = self.p.mpp_handler
+        self.cluster = get_cluster_initialized_with_leader()
+        self.cluster.workers[1] = self.cluster
+
+    def test_init(self):
+        self.assertEqual(self.c._config, {'group': 0, 'database': 'citus'})  # config must not be modified
+        with patch('patroni.postgresql.mpp.citus.Thread', Thread), \
+                patch.object(CitusDatabaseHandler, 'start') as mock_start:
+            handler = CitusHandler(self.p, {'group': 0, 'databases': ['citus', 'foo', 'citus']})
+        self.assertEqual(list(handler._citus_database_handlers), ['citus', 'foo'])
+        self.assertEqual(mock_start.call_count, 2)  # no thread is started for the duplicate
+
+    def test_sync_meta_data(self):
+        with patch.object(CitusDatabaseHandler, 'is_enabled', Mock(return_value=False)):
+            self.c.sync_meta_data(self.cluster)
+        self.c.sync_meta_data(self.cluster)
+
+    def test_handle_event(self):
+        with patch.object(CitusHandler, 'is_coordinator', Mock(return_value=False)):
+            self.c.handle_event(self.cluster, {})
+        self.c.sync_meta_data(self.cluster)
+        self.c._citus_database_handlers['citus']._bootstrapped = True
+        # The task is never processed because the handler thread isn't running, but the REST API thread
+        # must not wait for it longer than the worker waits for the response.
+        thread = Thread(target=self.c.handle_event, daemon=True,
+                        args=(self.cluster, {'type': 'before_demote', 'group': 1,
+                                             'leader': 'leader', 'timeout': 0.01, 'cooldown': 10}))
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    def test_adjust_postgres_gucs(self):
+        parameters = {'max_connections': 101,
+                      'max_prepared_transactions': 0,
+                      'shared_preload_libraries': 'foo , citus, bar '}
+        self.c.adjust_postgres_gucs(parameters)
+        self.assertEqual(parameters['max_prepared_transactions'], 202)
+        self.assertEqual(parameters['shared_preload_libraries'], 'citus,foo,bar')
+        self.assertEqual(parameters['wal_level'], 'logical')
+        self.assertEqual(parameters['citus.local_hostname'], '/tmp')
 
 
 class TestGroupTransition(unittest.TestCase):
