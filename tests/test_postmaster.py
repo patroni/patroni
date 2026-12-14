@@ -5,7 +5,8 @@ import unittest
 from functools import partial
 from pickle import UnpicklingError
 from threading import Thread
-from unittest.mock import call, MagicMock, Mock, mock_open, patch
+from unittest import mock
+from unittest.mock import MagicMock, Mock, mock_open, patch
 
 import psutil
 
@@ -231,11 +232,11 @@ class TestPostmasterProcess(unittest.TestCase):
         handoff = Mock()
         parent.send = handoff.send
         start = partial(PostmasterProcess.start, 'true', '/tmp', '/tmp/test.conf', [])
-        permit = [call.publish(helper), call.send(True)]
-        acknowledged = permit + [call.publish(postmaster), call.send(True)]
+        permit = [mock.call.publish(helper), mock.call.send(True)]
+        acknowledged = permit + [mock.call.publish(postmaster), mock.call.send(True)]
         cases = (
             (321, [True, True], postmaster, acknowledged), (321, [True, False], None, acknowledged),
-            (1, [True], None, permit), (321, [False], None, [call.publish(helper), call.send(False)]),
+            (1, [True], None, permit), (321, [False], None, [mock.call.publish(helper), mock.call.send(False)]),
         )
         for ppid, decisions, result, messages in cases:
             postmaster.ppid.return_value = ppid

@@ -6,7 +6,8 @@ import unittest
 from http.server import HTTPServer
 from io import BytesIO as IO
 from threading import Event, Thread
-from unittest.mock import call, Mock, patch, PropertyMock
+from unittest import mock
+from unittest.mock import Mock, patch, PropertyMock
 
 from patroni import global_config
 from patroni.api import RestApiHandler, RestApiServer
@@ -1168,8 +1169,8 @@ class TestRestApiServer(unittest.TestCase):
         sock = Mock(spec=ssl.SSLSocket)
         with patch.object(HTTPServer, 'shutdown_request') as close, patch.object(self.srv, 'finish_request') as finish:
             self.srv.process_request_thread(sock, ('127.0.0.1', 55555))
-        self.assertEqual(interruptible.call_args_list, [call(sock, self.srv.interrupter, sock.do_handshake),
-                                                        call(sock, self.srv.interrupter, sock.unwrap)])
+        self.assertEqual(interruptible.call_args_list, [mock.call(sock, self.srv.interrupter, sock.do_handshake),
+                                                        mock.call(sock, self.srv.interrupter, sock.unwrap)])
         finish.assert_not_called()
         close.assert_called_once_with(sock)
 
