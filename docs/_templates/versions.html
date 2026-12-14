@@ -1,0 +1,31 @@
+{%- if current_version %}
+{%- set newest_rel = namespace(name='', major=-1, minor=-1) %}
+{%- for item in versions.releases if item.name.startswith('REL_') %}
+  {%- set release_parts = item.name[4:].split('_') %}
+  {%- set release_major = release_parts[0]|int %}
+  {%- set release_minor = release_parts[1]|int %}
+  {%- if release_major > newest_rel.major or (release_major == newest_rel.major and release_minor > newest_rel.minor) %}
+    {%- set newest_rel.name = item.name %}
+    {%- set newest_rel.major = release_major %}
+    {%- set newest_rel.minor = release_minor %}
+  {%- endif %}
+{%- endfor %}
+<div class="rst-versions" data-toggle="rst-versions" role="note" aria-label="versions">
+  <span class="rst-current-version" data-toggle="rst-current-version">
+    <span class="fa fa-book"> Other Versions</span>
+    v: {%- if current_version.name == newest_rel.name %} latest
+    {%- elif current_version.name.startswith('REL_') %} v{{ current_version.name[4:].replace('_', '.') }}.*
+    {%- else %} {{ current_version.name }}
+    {%- endif %}
+    <span class="fa fa-caret-down"></span>
+  </span>
+  <div class="rst-other-versions">
+    <dl>
+      <dt>Versions</dt>
+      {%- for item in versions.releases if item.name.startswith('REL_') %}
+      <dd><a href="{{ item.url }}">{%- if item.name == newest_rel.name %}latest{%- else %}v{{ item.name[4:].replace('_', '.') }}.*{%- endif %}</a></dd>
+      {%- endfor %}
+    </dl>
+  </div>
+</div>
+{%- endif %}

@@ -1,7 +1,8 @@
-sphinx>=4
+sphinx>=4,<8
 sphinx_rtd_theme>1
 sphinxcontrib-apidoc
 sphinx-github-style
+sphinx-multiversion>=0.2.4
 psycopg[binary]
 psycopg2-binary==2.9.9; sys_platform == "darwin"
 psycopg2-binary
