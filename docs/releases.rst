@@ -44,7 +44,7 @@ Released 2026-12-14
 
   Honor the Consul scheme configured through the environment.
 
-- Validate ``consul.host`` using the client's connection port (Evgeny)
+- Validate ``consul.host`` using the client's connection port (Evgeny Kuzin)
 
   Check the configured host against the port the Consul client actually uses.
 
@@ -52,7 +52,7 @@ Released 2026-12-14
 
   Validate the configured port values for standby cluster hosts.
 
-- Skip unsupported address families when ``listen`` is ``"*"`` (Evgeny)
+- Skip unsupported address families when ``listen`` is ``"*"`` (Evgeny Kuzin)
 
   Avoid validation errors for wildcard listen addresses on unsupported address families.
 
@@ -110,7 +110,7 @@ Released 2026-12-14
 
   Check the latest leader record during acquisition instead of relying on a stale read.
 
-- Skip node-name uniqueness checks with the Kubernetes DCS (Rito (João Rito))
+- Skip node-name uniqueness checks with the Kubernetes DCS (João Rito)
 
   Rely on Kubernetes identity rather than making an unnecessary REST API uniqueness check.
 
@@ -182,7 +182,7 @@ Released 2026-12-14
 
   Report invalid timestamps when arithmetic overflows during parsing.
 
-- Accept Windows drive-letter paths as socket directories (Khushi)
+- Accept Windows drive-letter paths as socket directories (Khushi Jain)
 
   Recognize Windows drive-letter paths when validating Unix socket directories.
 
