@@ -88,7 +88,7 @@ Released 2026-12-14
 
 - Handle ``primary_slot_name: null`` properly (Polina Bungina)
 
-  Treat ``primary_slot_name: null`` like an omitted slot name. The standby leader does not use an upstream slot in this case.
+  Treat a null ``standby_cluster.primary_slot_name`` in the DCS as an omitted setting instead of trying to convert it to a replication slot name.
 
 - Avoid premature failover polling errors during transient unlocked states (Alexander Kukushkin)
 
