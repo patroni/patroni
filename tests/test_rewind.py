@@ -1,4 +1,5 @@
-from unittest.mock import ANY, call, Mock, mock_open, patch, PropertyMock
+from unittest import mock
+from unittest.mock import ANY, Mock, mock_open, patch, PropertyMock
 
 from patroni.postgresql import Postgresql
 from patroni.postgresql.cancellable import CancellableSubprocess
@@ -116,7 +117,7 @@ class TestRewind(BaseTestPostgresql):
                 patch.object(Rewind, 'check_leader_is_not_in_recovery', Mock(return_value=True)):
             self.leader.member.data.update(version='4.1.5', role='primary')
             self.r.execute(self.leader)
-        self.assertEqual(calls.mock_calls[:2], [call.write_restore_command(self.leader), call.pg_rewind(ANY)])
+        self.assertEqual(calls.mock_calls[:2], [mock.call.write_restore_command(self.leader), mock.call.pg_rewind(ANY)])
 
     def test_pg_rewind_restore_target_wal(self):
         r = {'user': '', 'host': '', 'port': '', 'database': '', 'password': ''}
@@ -219,7 +220,7 @@ class TestRewind(BaseTestPostgresql):
             with patch('patroni.postgresql.rewind.logger.info') as mock_info:
                 self.assertTrue(self.r.pg_rewind(r))
                 self.assertEqual(mock_info.call_args_list[-2:],
-                                 [call(' stdout=%s', ''), call(' stderr=%s', '')])
+                                 [mock.call(' stdout=%s', ''), mock.call(' stderr=%s', '')])
             self.assertIsNone(mock_call_with_stream_cb.stream_cb)
 
         with patch('patroni.postgresql.rewind.logger.info') as mock_info:

@@ -11,7 +11,8 @@ from http.server import HTTPServer
 from runpy import run_path
 from threading import current_thread, Event, Thread, Timer
 from types import SimpleNamespace
-from unittest.mock import call, Mock, patch, PropertyMock
+from unittest import mock
+from unittest.mock import Mock, patch, PropertyMock
 
 import etcd
 
@@ -70,8 +71,8 @@ class TestShutdownGuard(unittest.TestCase):
     def test_fork_hooks(self):
         guard, calls = self.make_guard(), Mock()
         calls.detach.side_effect = guard.detach
-        block = call.mask(signal.SIG_BLOCK, {signal.SIGTERM})
-        unblock = call.mask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        block = mock.call.mask(signal.SIG_BLOCK, {signal.SIGTERM})
+        unblock = mock.call.mask(signal.SIG_UNBLOCK, {signal.SIGTERM})
         with patch.object(patroni_main, '_guard', guard), patch.object(guard, 'detach', calls.detach), \
                 patch.object(signal, 'pthread_sigmask', calls.mask), patch.object(signal, 'signal', calls.handler), \
                 patch.object(signal, 'set_wakeup_fd', calls.wakeup_fd):
@@ -85,8 +86,8 @@ class TestShutdownGuard(unittest.TestCase):
             with patch.object(patroni_main, 'current_thread', return_value=object()):
                 patroni_main._before_fork()
                 patroni_main._after_fork()
-        reset = call.handler(signal.SIGTERM, signal.SIG_DFL)
-        expected = [block, block, call.wakeup_fd(-1), reset, call.detach(), unblock, block, unblock]
+            reset = mock.call.handler(signal.SIGTERM, signal.SIG_DFL)
+            expected = [block, block, mock.call.wakeup_fd(-1), reset, mock.call.detach(), unblock, block, unblock]
         self.assertEqual(calls.mock_calls, expected)
 
     @patch('patroni.__main__.main')
@@ -383,8 +384,8 @@ class TestPatroni(unittest.TestCase):
             self.p.ha.shutdown()
         popen.assert_not_called()
         guard._closed.wait.assert_called_once_with(0.1)
-        self.assertEqual(calls.mock_calls, [call.notify('EXTEND_TIMEOUT_USEC=30000000'), call.report(),
-                                            call.fence(None), call.fence(None), call.disarm()])
+        self.assertEqual(calls.mock_calls, [mock.call.notify('EXTEND_TIMEOUT_USEC=30000000'), mock.call.report(),
+                                            mock.call.fence(None), mock.call.fence(None), mock.call.disarm()])
         exit_process.assert_called_once_with(1)
 
     def test_guard_with_busy_logger_and_watchdog(self):
@@ -441,8 +442,8 @@ class TestPatroni(unittest.TestCase):
 
             reader.recv.side_effect = wakeup
             self.p.ha.shutdown()
-        self.assertEqual(calls.mock_calls, [call.fence()])
-        self.assertEqual(reader.settimeout.call_args_list, [call(1), call(3)])
+        self.assertEqual(calls.mock_calls, [mock.call.fence()])
+        self.assertEqual(reader.settimeout.call_args_list, [mock.call(1), mock.call(3)])
 
     @unittest.skipUnless(os.name == 'posix', 'requires POSIX signal delivery')
     def test_sigterm_wakes_idle_cycle(self):
@@ -714,9 +715,9 @@ class TestPatroni(unittest.TestCase):
                 calls.pool.shutdown.side_effect = [stop_error, None]
                 calls.ha.side_effect = cleanup_error
                 self.p.shutdown()
-                self.assertEqual(calls.mock_calls, [call.http(), call.pool.shutdown(wait=False), call.ha(),
-                                                    call.pool.shutdown(wait=True),
-                                                    call.global_pool.shutdown(wait=False), call.logger()])
+                self.assertEqual(calls.mock_calls, [mock.call.http(), mock.call.pool.shutdown(wait=False),
+                                                    mock.call.ha(), mock.call.pool.shutdown(wait=True),
+                                                    mock.call.global_pool.shutdown(wait=False), mock.call.logger()])
 
     def test_check_psycopg(self):
         with patch('builtins.__import__', Mock(side_effect=ImportError)):
