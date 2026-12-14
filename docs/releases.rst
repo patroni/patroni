@@ -3,6 +3,210 @@
 Release notes
 =============
 
+Version 4.1.6
+-------------
+
+Released 2026-12-14
+
+**Compatibility improvements**
+
+- Full compatibility with PostgreSQL 19 (Alexander Kukushkin)
+
+  Add PostgreSQL 19 GUC validation, auxiliary backend handling, ``CHECKPOINT (FLUSH_UNLOGGED)`` support, updated ``pg_waldump`` LSN parsing, and standby timeline detection through ``pg_stat_recovery``. PostgreSQL 19 introduces ``pg_hosts.conf``; manage it like ``pg_ident.conf`` through ``postgresql.pg_hosts``, with ``pg_hosts_primary``, ``pg_hosts_replica``, and ``pg_hosts_standby_leader`` role-specific overrides. Patroni will also safely generate configuration for older PostgreSQL versions.
+
+- Compatibility with PostgreSQL 14.25, 15.20, 16.16, 17.12, and 18.7 (Alexander Kukushkin)
+
+  Update PostgreSQL parameter validators for these minor releases.
+
+- Accept ``compute_query_id = regress`` on PostgreSQL 14.3 and later (Junghyun Lee)
+
+  Accept PostgreSQL's ``regress`` value when validating ``compute_query_id``.
+
+**Improvements**
+
+- Write configuration files atomically (Nate O'Farrell)
+
+  Replace configuration files atomically to avoid leaving partial files if a write is interrupted.
+
+- Build ``patronictl`` with PyInstaller and bundle Citus support (Alexander Kukushkin)
+
+  Include Citus support in the frozen executable so packaged ``patronictl`` builds can manage Citus clusters.
+
+- Expose REST API certificate expiry in metrics (Evgeny Kuzin)
+
+  Publish the REST API certificate's expiration time so monitoring can alert before renewal is needed.
+
+- Avoid reverse-DNS delays during REST API startup (Alexander Kukushkin)
+
+  Avoid reverse-DNS lookups during startup so the REST API is not delayed by DNS responses.
+
+- Read ``PATRONI_CONSUL_SCHEME`` from the environment (Alexandre Kohler)
+
+  Honor the Consul scheme configured through the environment.
+
+- Validate ``consul.host`` using the client's connection port (Evgeny)
+
+  Check the configured host against the port the Consul client actually uses.
+
+- Add validation for standby cluster ports (Polina Bungina)
+
+  Validate the configured port values for standby cluster hosts.
+
+- Skip unsupported address families when ``listen`` is ``"*"`` (Evgeny)
+
+  Avoid validation errors for wildcard listen addresses on unsupported address families.
+
+- Log changed recovery parameter names (Nikolay Samokhvalov)
+
+  Make recovery configuration changes easier to diagnose.
+
+**Bugfixes**
+
+- Cache the Kubernetes leader record after confirmed lock acquisition (Alexander Kukushkin)
+
+  Use the latest leader record to release the lock immediately if a write succeeds but its response is lost.
+
+- Preserve quorum semantics after switching synchronous mode (Alexander Kukushkin)
+
+  Respect an existing ``/sync`` quorum in the leader race when synchronous mode changes from 'quorum' to 'on'.
+
+- Prevent SIGTERM deadlocks and stop PostgreSQL if the HA loop stalls (Alexander Kukushkin)
+
+  Ensure shutdown signals cannot deadlock and PostgreSQL is stopped if Patroni's HA loop stops progressing.
+
+- Don't start PostgreSQL stopped mid-cycle from ``Ha.follow()`` (Alexander Kukushkin)
+
+  Keep PostgreSQL stopped when it was shut down during the HA cycle.
+
+- Don't hang if the process starting PostgreSQL exits early (Alexander Kukushkin)
+
+  Handle the startup process exiting before PostgreSQL is ready.
+
+- Handle shutdown with no user backends (zhiqiangwang08)
+
+  Treat an empty backend list as a completed shutdown.
+
+- Fix restart races with offline demotion and forced reinitialization (Alexander Kukushkin)
+
+  Prevent overlapping demotion and reinitialization actions from racing during restart.
+
+- Reset synchronous replication state on demotion (Alexander Kukushkin)
+
+  Clear stale synchronous replication state when a node is demoted.
+
+- Fix quorum resolution when changing ``synchronous_node_count`` (Alexander Kukushkin)
+
+  Resolve quorum correctly while adding nodes and changing the synchronous node count.
+
+- Handle ``primary_slot_name: null`` properly (Polina Bungina)
+
+  Preserve an explicitly null ``primary_slot_name`` value.
+
+- Avoid premature failover polling errors during transient unlocked states (Alexander Kukushkin)
+
+  Avoid returning a premature failure while the leader lock is temporarily absent.
+
+- Recheck the Kubernetes leader lock before acquisition (Oleksii Kliukin)
+
+  Check the latest leader record during acquisition instead of relying on a stale read.
+
+- Skip node-name uniqueness checks with the Kubernetes DCS (Rito (João Rito))
+
+  Rely on Kubernetes identity rather than making an unnecessary REST API uniqueness check.
+
+- Keep reconnecting to ZooKeeper after session restart timeouts (Alexander Kukushkin)
+
+  Retry ZooKeeper reconnection when a session restart times out.
+
+- Interrupt DCS watch requests portably (Alexander Kukushkin)
+
+  Use a portable interrupter for blocking DCS watch requests.
+
+- Ignore older-timeline peers when choosing the healthiest node (Shrihari Gajanan Danawe)
+
+  Exclude peers on an older timeline from healthiest-node selection.
+
+- Write ``restore_command`` before running ``pg_rewind`` (Marin Dzhigarov)
+
+  Ensure ``pg_rewind`` can use the configured WAL restore command.
+
+- Disable the watchdog after a failed ``pre_promote`` script (Egor Voynov)
+
+  Disarm the watchdog when the ``pre_promote`` script fails.
+
+- Retry watchdog activation after configuration changes (Alexander Kukushkin)
+
+  Retry activation when a configuration change makes the watchdog usable.
+
+- Apply watchdog timing changes safely on reload (Alexander Kukushkin)
+
+  Apply updated watchdog timing without leaving an unsafe timeout active.
+
+- Don't promote with an unsafe watchdog timeout in required mode (Alexander Kukushkin)
+
+  Prevent promotion unless the required watchdog timeout is safe.
+
+- Close the watchdog device if activation fails (Alexander Kukushkin)
+
+  Close the device after a failed activation attempt.
+
+- Fix watchdog cleanup gaps in the HA loop (Alexander Kukushkin)
+
+  Keep watchdog handling safe across leader-lock acquisition and HA-loop transitions.
+
+- Reload the REST API certificate when local configuration changes (Evgeny Kuzin)
+
+  Reload the certificate when its configuration changes, even if the REST API settings are also updated locally.
+
+- Keep the REST API running when TLS settings fail to load (Alexander Kukushkin)
+
+  Keep the server available after a TLS reload error.
+
+- Time out stalled REST API connections (Julien Riou)
+
+  Close connections that remain stalled.
+
+- Protect ``POST /mpp`` requests (Alexander Kukushkin)
+
+  Validate MPP requests before processing them.
+
+- Don't wait for REST API clients when stopping Patroni (Alexander Kukushkin)
+
+  Avoid delaying shutdown while waiting for active API clients to disconnect.
+
+- Handle overflowing values in ``parse_int`` (Nikita Aleksandrov)
+
+  Handle values outside the supported integer range during configuration parsing.
+
+- Handle arithmetic errors in scheduled timestamps (Nikita Aleksandrov)
+
+  Report invalid timestamps when arithmetic overflows during parsing.
+
+- Accept Windows drive-letter paths as socket directories (Khushi)
+
+  Recognize Windows drive-letter paths when validating Unix socket directories.
+
+- Don't set ``enable_tag_override`` when registering the Consul service (Daniel Elliott)
+
+  Preserve Consul service tags supplied by the user.
+
+- Improve REST API error handling (Alexander Kukushkin)
+
+  Handle API errors more consistently and retry transient PATCH failures.
+
+- Read ``restapi.thread_pool_size`` from the environment (Alexandre Kohler)
+
+  Support the ``PATRONI_RESTAPI_THREAD_POOL_SIZE`` environment variable.
+
+- Format tracebacks in the logger thread (Nikolay Samokhvalov)
+
+  Defer traceback formatting to the logger thread instead of doing it in the calling thread.
+
+- Apply Etcd credentials from environment variables independently (Anand Biju)
+
+  Allow Etcd authentication credentials to be provided through the environment independently of other Etcd settings.
+
+
 Version 4.1.5
 -------------
 
