@@ -10,13 +10,13 @@ Released 2026-12-14
 
 **Compatibility improvements**
 
-- Full compatibility with PostgreSQL 19 (Alexander Kukushkin)
+- Full compatibility with PostgreSQL 19 (Alexander Kukushkin, Alexandre Kohler)
 
-  Add PostgreSQL 19 GUC validation, auxiliary backend handling, ``CHECKPOINT (FLUSH_UNLOGGED)`` support, updated ``pg_waldump`` LSN parsing, and standby timeline detection through ``pg_stat_recovery``. PostgreSQL 19 introduces ``pg_hosts.conf``; manage it like ``pg_ident.conf`` through ``postgresql.pg_hosts``, with ``pg_hosts_primary``, ``pg_hosts_replica``, and ``pg_hosts_standby_leader`` role-specific overrides. Patroni will also safely generate configuration for older PostgreSQL versions.
+  Add PostgreSQL 19 GUC validation, auxiliary backend handling, ``CHECKPOINT (FLUSH_UNLOGGED)`` support, updated ``pg_waldump`` LSN parsing, and standby timeline detection through ``pg_stat_get_recovery()``. Manage ``pg_hosts.conf`` through ``postgresql.pg_hosts``. ``patroni --generate-config`` skips ``hosts_file`` on older PostgreSQL versions.
 
 - Compatibility with PostgreSQL 14.25, 15.20, 16.16, 17.12, and 18.7 (Alexander Kukushkin)
 
-  Update PostgreSQL parameter validators for these minor releases.
+  Add validation for the new ``composite_type_mismatch`` parameter.
 
 - Accept ``compute_query_id = regress`` on PostgreSQL 14.3 and later (Junghyun Lee)
 
@@ -26,15 +26,15 @@ Released 2026-12-14
 
 - Write configuration files atomically (Nate O'Farrell)
 
-  Replace configuration files atomically to avoid leaving partial files if a write is interrupted.
+  Replace configuration files atomically to avoid leaving partial files if a write is interrupted. The temporary file is created in the target directory, which must be writable.
 
 - Build ``patronictl`` with PyInstaller and bundle Citus support (Alexander Kukushkin)
 
   Include Citus support in the frozen executable so packaged ``patronictl`` builds can manage Citus clusters.
 
-- Expose REST API certificate expiry in metrics (Evgeny Kuzin)
+- Keep ``py-consul`` optional on Python 3.7 and later (Suman Michael)
 
-  Publish the REST API certificate's expiration time so monitoring can alert before renewal is needed.
+  The packaging fix stops installing ``py-consul`` implicitly on Python 3.7 and newer. Fresh Consul deployments should install Patroni with ``patroni[consul]``.
 
 - Avoid reverse-DNS delays during REST API startup (Alexander Kukushkin)
 
@@ -48,17 +48,9 @@ Released 2026-12-14
 
   Check the configured host against the port the Consul client actually uses.
 
-- Add validation for standby cluster ports (Polina Bungina)
-
-  Validate the configured port values for standby cluster hosts.
-
 - Skip unsupported address families when ``listen`` is ``"*"`` (Evgeny Kuzin)
 
   Avoid validation errors for wildcard listen addresses on unsupported address families.
-
-- Log changed recovery parameter names (Nikolay Samokhvalov)
-
-  Make recovery configuration changes easier to diagnose.
 
 **Bugfixes**
 
@@ -70,21 +62,17 @@ Released 2026-12-14
 
   Respect an existing ``/sync`` quorum in the leader race when synchronous mode changes from 'quorum' to 'on'.
 
-- Prevent SIGTERM deadlocks and stop PostgreSQL if the HA loop stalls (Alexander Kukushkin)
+- Prevent deadlocks in the ``SIGTERM`` handler (Alexander Kukushkin)
 
-  Ensure shutdown signals cannot deadlock and PostgreSQL is stopped if Patroni's HA loop stops progressing.
+  After a shutdown request, a guard takes over if the HA loop does not begin stopping PostgreSQL within the grace period. The deadline does not limit how long the stop itself can take. Paused nodes keep PostgreSQL running.
 
-- Don't start PostgreSQL stopped mid-cycle from ``Ha.follow()`` (Alexander Kukushkin)
+- Avoid restarting PostgreSQL from ``Ha.follow()`` if it stopped mid-cycle (Alexander Kukushkin)
 
-  Keep PostgreSQL stopped when it was shut down during the HA cycle.
+  A replica stopped manually while Patroni is paused stays down. Outside pause mode, Patroni can restart it in the next HA cycle.
 
 - Don't hang if the process starting PostgreSQL exits early (Alexander Kukushkin)
 
   Handle the startup process exiting before PostgreSQL is ready.
-
-- Handle shutdown with no user backends (zhiqiangwang08)
-
-  Treat an empty backend list as a completed shutdown.
 
 - Fix restart races with offline demotion and forced reinitialization (Alexander Kukushkin)
 
@@ -100,7 +88,7 @@ Released 2026-12-14
 
 - Handle ``primary_slot_name: null`` properly (Polina Bungina)
 
-  Preserve an explicitly null ``primary_slot_name`` value.
+  Treat ``primary_slot_name: null`` like an omitted slot name. The standby leader does not use an upstream slot in this case.
 
 - Avoid premature failover polling errors during transient unlocked states (Alexander Kukushkin)
 
@@ -124,35 +112,19 @@ Released 2026-12-14
 
 - Ignore older-timeline peers when choosing the healthiest node (Shrihari Gajanan Danawe)
 
-  Exclude peers on an older timeline from healthiest-node selection.
+  When ``check_timeline`` is enabled outside standby clusters, a diverged peer with a WAL lead no longer blocks promotion. An older peer that is still catching up can still block it.
 
 - Write ``restore_command`` before running ``pg_rewind`` (Marin Dzhigarov)
 
   Ensure ``pg_rewind`` can use the configured WAL restore command.
 
-- Disable the watchdog after a failed ``pre_promote`` script (Egor Voynov)
+- Prevent unintended watchdog resets and unsafe promotions (Alexander Kukushkin, Egor Voynov, zhiqiangwang08)
 
-  Disarm the watchdog when the ``pre_promote`` script fails.
+  Patroni closes the watchdog device if activation fails, retries activation after relevant configuration changes and rechecks the timeout on reload. In ``required`` mode, Patroni refuses promotion if it cannot configure a safe timeout.
 
-- Retry watchdog activation after configuration changes (Alexander Kukushkin)
+  A replica disarms the watchdog if ``pre_promote`` fails or it loses the leader lock and cancels promotion. A primary that reacquires the lock sends a keepalive immediately. Patroni no longer arms the watchdog when bootstrapping a standby cluster.
 
-  Retry activation when a configuration change makes the watchdog usable.
-
-- Apply watchdog timing changes safely on reload (Alexander Kukushkin)
-
-  Apply updated watchdog timing without leaving an unsafe timeout active.
-
-- Don't promote with an unsafe watchdog timeout in required mode (Alexander Kukushkin)
-
-  Prevent promotion unless the required watchdog timeout is safe.
-
-- Close the watchdog device if activation fails (Alexander Kukushkin)
-
-  Close the device after a failed activation attempt.
-
-- Fix watchdog cleanup gaps in the HA loop (Alexander Kukushkin)
-
-  Keep watchdog handling safe across leader-lock acquisition and HA-loop transitions.
+  If no user backends remain when PostgreSQL starts shutting down, Patroni can disarm the watchdog without waiting for the postmaster to exit.
 
 - Reload the REST API certificate when local configuration changes (Evgeny Kuzin)
 
@@ -164,15 +136,15 @@ Released 2026-12-14
 
 - Time out stalled REST API connections (Julien Riou)
 
-  Close connections that remain stalled.
+  Bound stalled REST API connections with ``restapi.handshake_timeout`` (2 seconds by default) and ``restapi.request_timeout`` (5 seconds by default).
 
 - Protect ``POST /mpp`` requests (Alexander Kukushkin)
 
-  Validate MPP requests before processing them.
+  Enforce the configured REST API access controls for ``POST /mpp`` requests.
 
-- Don't wait for REST API clients when stopping Patroni (Alexander Kukushkin)
+- Start PostgreSQL shutdown before waiting for REST API handlers (Alexander Kukushkin)
 
-  Avoid delaying shutdown while waiting for active API clients to disconnect.
+  Patroni interrupts blocked client connections and starts HA shutdown before waiting for active handlers to finish.
 
 - Handle overflowing values in ``parse_int`` (Nikita Aleksandrov)
 
@@ -182,17 +154,13 @@ Released 2026-12-14
 
   Report invalid timestamps when arithmetic overflows during parsing.
 
-- Accept Windows drive-letter paths as socket directories (Khushi Jain)
-
-  Recognize Windows drive-letter paths when validating Unix socket directories.
-
 - Don't set ``enable_tag_override`` when registering the Consul service (Daniel Elliott)
 
-  Preserve Consul service tags supplied by the user.
+  Patroni's configured tags and current role take precedence over edits made directly in the Consul catalog. Direct catalog changes may be reverted during the next sync.
 
 - Improve REST API error handling (Alexander Kukushkin)
 
-  Handle API errors more consistently and retry transient PATCH failures.
+  Return HTTP 503 for uncaught REST API request-handler exceptions and re-raise the exception so Patroni's server-level error handler logs it.
 
 - Read ``restapi.thread_pool_size`` from the environment (Alexandre Kohler)
 
