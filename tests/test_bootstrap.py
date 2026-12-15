@@ -170,6 +170,18 @@ class TestBootstrap(BaseTestPostgresql):
     @patch.object(Postgresql, 'controldata', Mock(return_value={'max_connections setting': 100,
                                                                 'max_prepared_xacts setting': 0,
                                                                 'max_locks_per_xact setting': 64}))
+    def test_append_pg_hba_is_durable(self):
+        self.p.config._config.pop('pg_hba', None)
+        os.makedirs(self.p.data_dir, exist_ok=True)
+        hba = os.path.join(self.p.data_dir, 'pg_hba.conf')
+        with open(hba, 'w') as f:
+            f.write('local all all trust\n')
+        with patch('os.fsync', Mock(wraps=os.fsync)) as mock_fsync:
+            self.assertTrue(self.p.config.append_pg_hba(['host all all 0.0.0.0/0 md5']))
+        mock_fsync.assert_called_once()
+        with open(hba) as f:
+            self.assertIn('host all all 0.0.0.0/0 md5\n', f.readlines())
+
     def test_bootstrap(self):
         with patch('subprocess.call', Mock(return_value=1)):
             self.assertFalse(self.b.bootstrap({}))
