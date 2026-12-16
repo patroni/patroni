@@ -6,63 +6,20 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: github-pages
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
-  build:
+  dispatch:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: pip
-
-      - name: Install documentation dependencies
-        run: |
-          python -m pip install \
-            -r requirements.txt \
-            -r requirements.docs.txt \
-            'sphinx>=4,<8' \
-            'sphinx-multiversion>=0.2.4'
-
-      - name: Build all documentation versions
+      - name: Trigger organization documentation build
         env:
-          PAGES_BUILD: '1'
-        run: sphinx-multiversion docs _site
-
-      - name: Add documentation aliases and root redirect
+          GH_TOKEN: ${{ secrets.PAGES_DISPATCH_TOKEN }}
         run: |
-          latest_rel=$(git for-each-ref --sort=-version:refname --format='%(refname:short)' 'refs/remotes/origin/REL_*' | head -n 1)
-          latest_rel=${latest_rel#origin/}
-          test -d "_site/$latest_rel"
-          cp -R "_site/$latest_rel" _site/latest
-          cp .github/pages-index.html _site/index.html
-          touch _site/.nojekyll
-
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: _site
-
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    needs: build
-    permissions:
-      pages: write
-      id-token: write
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header 'Accept: application/vnd.github+json' \
+            --header "Authorization: Bearer ${GH_TOKEN}" \
+            --header 'X-GitHub-Api-Version: 2022-11-28' \
+            --data '{"event_type":"patroni-docs-release"}' \
+            https://api.github.com/repos/patroni/patroni.github.io/dispatches
