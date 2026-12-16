@@ -1,8 +1,4 @@
-# .readthedocs.yaml
-# Read the Docs configuration file
-# See https://docs.readthedocs.io/en/stable/config-file/v2.html for details
-
-# Required
+# Temporary dual-hosting configuration; remove when the RTD transition is complete.
 version: 2
 
 # Set the version of Python and other tools you might need

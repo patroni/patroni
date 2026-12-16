@@ -8,7 +8,7 @@ Patroni: A Template for PostgreSQL HA with ZooKeeper, etcd or Consul
 ====================================================================
 
 You can find a searchable version of this documentation at
-`patroni.readthedocs.io <https://patroni.readthedocs.io>`__.
+`patroni.github.io <https://patroni.github.io/latest/>`__.
 
 Patroni is a Python template for building PostgreSQL high availability (HA) clusters.
 It supports several distributed configuration stores, including `ZooKeeper <https://zookeeper.apache.org/>`__,

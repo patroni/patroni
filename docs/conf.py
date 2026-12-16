@@ -17,11 +17,17 @@
 # add these directories to sys.path here. If the directory is relative to the
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
+import mimetypes
 import os
+from pathlib import Path
 
 import sys
 
 from sphinx.application import ENV_PICKLE_FILENAME
+
+mimetypes.add_type('application/xml', '.drawio')
+
+from sphinx_github_style.utils.linkcode import get_linkcode_resolve
 
 sys.path.insert(0, os.path.abspath('..'))
 
@@ -30,6 +36,16 @@ from patroni.version import __version__
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 module_dir = os.path.abspath(os.path.join(project_root, 'patroni'))
 excludes = ['tests', 'setup.py', 'conf']
+on_rtd = os.environ.get('READTHEDOCS') == 'True'
+pages_build = os.environ.get('PAGES_BUILD') == '1'
+_linkcode_resolver = get_linkcode_resolve(
+    'https://github.com/patroni/patroni/blob/master/{filepath}#L{linestart}-L{linestop}',
+    Path(project_root),
+)
+
+
+def linkcode_resolve(domain, info):
+    return _linkcode_resolver(domain, info)
 
 # -- General configuration ------------------------------------------------
 
@@ -51,6 +67,14 @@ extensions = [
     'sphinx.ext.autodoc',  # For generating module docs from docstrings
     'sphinx.ext.napoleon',  # For Google and Numpy formatted docstrings
 ]
+if pages_build:
+    extensions.append('sphinx_multiversion')
+    smv_tag_whitelist = r'^$'
+    smv_branch_whitelist = r'^REL_\d+_\d+$'
+    smv_remote_whitelist = r'^origin$'
+    smv_released_pattern = r'^refs/remotes/origin/REL_\d+_\d+$'
+    smv_outputdir_format = '{ref.name}'
+    smv_prefer_remote_refs = True
 apidoc_module_dir = module_dir
 apidoc_output_dir = 'modules'
 apidoc_excluded_paths = excludes
@@ -62,9 +86,10 @@ autodoc_default_options = {
     "undoc-members": True,
     "private-members": True,
 }
+autodoc_mock_imports = ['cdiff']
 
 # Add any paths that contain templates here, relative to this directory.
-templates_path = ['_templates']
+templates_path = ['_templates'] if pages_build else []
 
 # The suffix(es) of source filenames.
 # You can specify multiple suffix as a list of string:
@@ -115,7 +140,6 @@ todo_include_todos = True
 #
 
 html_theme = 'sphinx_rtd_theme'
-on_rtd = os.environ.get('READTHEDOCS', None) == 'True'
 
 # Theme options are theme-specific and customize the look and feel of a theme
 # further.  For a list of options available for each theme, see the
@@ -136,7 +160,6 @@ html_context = {
     'github_version': 'master',
     'conf_py_path': '/docs/',
 }
-
 # sphinx-github-style options, https://sphinx-github-style.readthedocs.io/en/latest/index.html
 
 # The name of the top-level package.
@@ -250,14 +273,29 @@ _docs_to_remove = []
 
 
 def config_inited(app, config):
-    """Run during Sphinx `config-inited` phase.
+    """Configure version-specific imports and source links before reading docs."""
+    global _linkcode_resolver
 
-    rtd reuses the environment, and there is no way to customize this behavior.
-    Thus we remove the saved env.
-    """
-    pickle_file = os.path.join(app.doctreedir, ENV_PICKLE_FILENAME)
-    if on_rtd and os.path.exists(pickle_file):
-        os.remove(pickle_file)
+    if on_rtd:
+        pickle_file = os.path.join(app.doctreedir, ENV_PICKLE_FILENAME)
+        if os.path.exists(pickle_file):
+            os.remove(pickle_file)
+
+    root = os.path.dirname(os.path.abspath(app.srcdir))
+    github_version = 'master'
+    if pages_build:
+        github_version = getattr(config, 'smv_current_version', None) or 'master'
+        if root != project_root:
+            for name in [name for name in sys.modules if name == 'patroni' or name.startswith('patroni.')]:
+                del sys.modules[name]
+            sys.path.insert(0, root)
+            config.apidoc_module_dir = os.path.join(root, 'patroni')
+
+    config.html_context['github_version'] = github_version
+    _linkcode_resolver = get_linkcode_resolve(
+        f'https://github.com/patroni/patroni/blob/{github_version}/{{filepath}}#L{{linestart}}-L{{linestop}}',
+        Path(root),
+    )
 
 
 def builder_inited(app):
@@ -317,7 +355,6 @@ def autodoc_skip(app, what, name, obj, would_skip, options):
     return would_skip
 
 
-
 # A possibility to have an own stylesheet, to add new rules or override existing ones
 # For the latter case, the CSS specificity of the rules should be higher than the default ones
 def setup(app):
@@ -327,7 +364,7 @@ def setup(app):
         app.add_stylesheet('custom.css')
 
     # Run extra steps to remove module docs when running with a non-html builder
-    app.connect('config-inited', config_inited)
+    app.connect('config-inited', config_inited, priority=100)
     app.connect('builder-inited', builder_inited)
     app.connect('env-get-outdated', env_get_outdated)
     app.connect('doctree-read', doctree_read)
