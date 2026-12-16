@@ -252,7 +252,8 @@ class PatroniController(AbstractController):
         if 'bootstrap' in config:
             config['bootstrap']['post_bootstrap'] = 'psql -w -c "SELECT 1"'
             if 'initdb' in config['bootstrap']:
-                config['bootstrap']['initdb'].extend([{'auth': 'md5'}, {'auth-host': 'md5'}])
+                auth = 'scram-sha-256' if postgres_version_to_int(get_postgres_version()) >= 100000 else 'md5'
+                config['bootstrap']['initdb'].extend([{'auth': auth}, {'auth-host': auth}])
 
         if custom_config is not None:
             self.recursive_update(config, custom_config)
