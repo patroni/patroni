@@ -89,7 +89,7 @@ Options:
 - `psycopg2-binary`
 
 Installing with pip
-^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^
 
 Install Patroni with optional dependency groups:
 
