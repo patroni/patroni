@@ -2111,6 +2111,26 @@ def apply_config_changes(before_editing: str, data: Dict[str, Any], kvpairs: Lis
     return format_config_for_editing(changed_data), changed_data
 
 
+def parse_yaml_config(content: Any) -> Dict[str, Any]:
+    """Parse *content* as a YAML document that holds Patroni configuration.
+
+    An empty document is rejected, so that an empty file or input never replaces the existing configuration. An
+    explicit ``{}`` is accepted.
+
+    :param content: YAML string or stream to parse.
+
+    :returns: the parsed configuration.
+
+    :raises:
+        :class:`PatroniCtlException`: if the document is empty or is not a mapping.
+    """
+    data = yaml.safe_load(content)
+    if not isinstance(data, dict):
+        raise PatroniCtlException('Configuration must be a YAML mapping, but the provided document is {0}'.format(
+            'empty' if data is None else 'a ' + type(data).__name__))
+    return cast(Dict[str, Any], data)
+
+
 def apply_yaml_file(data: Dict[str, Any], filename: str) -> Tuple[str, Dict[str, Any]]:
     """Apply changes from a YAML file to configuration.
 
@@ -2118,14 +2138,17 @@ def apply_yaml_file(data: Dict[str, Any], filename: str) -> Tuple[str, Dict[str,
     :param filename: name of the YAML file, ``-`` is taken to mean standard input.
 
     :returns: tuple of human-readable and parsed data structure after changes.
+
+    :raises:
+        :class:`PatroniCtlException`: if the YAML document is empty or is not a mapping.
     """
     changed_data = copy.deepcopy(data)
 
     if filename == '-':
-        new_options = yaml.safe_load(sys.stdin)
+        new_options = parse_yaml_config(sys.stdin)
     else:
         with open(filename) as fd:
-            new_options = yaml.safe_load(fd)
+            new_options = parse_yaml_config(fd)
 
     patch_config(changed_data, new_options)
 
@@ -2149,7 +2172,8 @@ def invoke_editor(before_editing: str, cluster_name: str) -> Tuple[str, Dict[str
     :raises:
         :class:`PatroniCtlException`: if
             * No suitable editor can be found; or
-            * Editor call exits with unexpected return code.
+            * Editor call exits with unexpected return code; or
+            * The edited document is empty or is not a mapping.
     """
     editor_cmd = os.environ.get('EDITOR')
     if not editor_cmd:
@@ -2172,7 +2196,7 @@ def invoke_editor(before_editing: str, cluster_name: str) -> Tuple[str, Dict[str
         with open(tmpfile, encoding='utf-8') as fd:
             after_editing = fd.read()
 
-        return after_editing, yaml.safe_load(after_editing)
+        return after_editing, parse_yaml_config(after_editing)
 
 
 @ctl.command('edit-config', help="Edit cluster configuration")
