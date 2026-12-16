@@ -46,6 +46,8 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
       -  **- mapname1 systemname1 pguser1**
       -  **- mapname1 systemname2 pguser2**
 
+    -  **pg\_hosts**: (PostgreSQL 19+ only) list of lines that Patroni will use to generate ``pg_hosts.conf``. Patroni ignores this parameter if ``hosts_file`` PostgreSQL parameter is set to a non-default value.
+
 -  **standby\_cluster**: if this section is defined, we want to bootstrap a standby cluster.
 
    -  **host**: an address of remote node

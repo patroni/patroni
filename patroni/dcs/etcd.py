@@ -23,11 +23,12 @@ from urllib3 import Timeout
 from urllib3.exceptions import HTTPError, ProtocolError, ReadTimeoutError
 
 from ..exceptions import DCSError
+from ..interrupt import make_interruptible, WatchInterrupted
 from ..postgresql.mpp import AbstractMPP
 from ..request import get as requests_get
-from ..utils import Retry, RetryFailedError, split_host_port, uri, USER_AGENT
-from . import AbstractDCS, catch_return_false_exception, Cluster, ClusterConfig, \
-    Failover, Leader, Member, ReturnFalseException, Status, SyncState, TimelineHistory
+from ..utils import AddrInfo, getaddrinfo, Retry, RetryFailedError, split_host_port, uri, USER_AGENT
+from . import AbstractDCS, AbstractLongPollingDCS, catch_return_false_exception, Cluster, \
+    ClusterConfig, Failover, Leader, Member, ReturnFalseException, Status, SyncState, TimelineHistory
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..config import Config
@@ -47,15 +48,11 @@ class EtcdError(DCSError):
     pass
 
 
-_AddrInfo = Tuple[socket.AddressFamily, socket.SocketKind, int, str,
-                  Union[Tuple[str, int], Tuple[str, int, int, int], Tuple[int, bytes]]]
-
-
 class DnsCachingResolver(Thread):
 
     def __init__(self, cache_time: float = 600.0, cache_fail_time: float = 30.0) -> None:
         super(DnsCachingResolver, self).__init__()
-        self._cache: Dict[Tuple[str, int], Tuple[float, List[_AddrInfo]]] = {}
+        self._cache: Dict[Tuple[str, int], Tuple[float, List[AddrInfo]]] = {}
         self._cache_time = cache_time
         self._cache_fail_time = cache_fail_time
         self._resolve_queue: Queue[Tuple[Tuple[str, int], int]] = Queue()
@@ -73,7 +70,7 @@ class DnsCachingResolver(Thread):
                     self.resolve_async(host, port, attempt + 1)
                     time.sleep(1)
 
-    def resolve(self, host: str, port: int) -> List[_AddrInfo]:
+    def resolve(self, host: str, port: int) -> List[AddrInfo]:
         current_time = time.time()
         cached_time, response = self._cache.get((host, port), (0, []))
         time_passed = current_time - cached_time
@@ -91,9 +88,9 @@ class DnsCachingResolver(Thread):
         self._cache.pop((host, port), None)
 
     @staticmethod
-    def _do_resolve(host: str, port: int) -> List[_AddrInfo]:
+    def _do_resolve(host: str, port: int) -> List[AddrInfo]:
         try:
-            return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+            return getaddrinfo(host, port, 0, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         except Exception as e:
             logger.warning('failed to resolve host %s: %s', host, e)
             return []
@@ -150,6 +147,7 @@ class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
         kwargs = {p: config.get(p) for p in ('host', 'port', 'protocol', 'use_proxies', 'version_prefix',
                                              'username', 'password', 'cert', 'ca_cert') if config.get(p)}
         super(AbstractEtcdClientWithFailover, self).__init__(read_timeout=config['retry_timeout'], **kwargs)
+        make_interruptible(self.http)
         # For some reason python3-etcd on debian and ubuntu are not based on the latest version
         # Workaround for the case when https://github.com/jplana/python-etcd/pull/196 is not applied
         self.http.connection_pool_kw.pop('ssl_version', None)
@@ -266,6 +264,11 @@ class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
     def set_read_timeout(self, timeout: float) -> None:
         self._read_timeout = timeout
 
+    def _on_successful_retry(self, base_uri: str) -> None:
+        """Select the responding node and refresh cluster membership."""
+        self.set_base_uri(base_uri)
+        self._refresh_machines_cache()
+
     def _do_http_request(self, retry: Optional[Retry], machines_cache: List[str],
                          request_executor: Callable[..., urllib3.response.HTTPResponse],
                          method: str, path: str, fields: Optional[Dict[str, Any]] = None,
@@ -281,8 +284,7 @@ class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
                 response = request_executor(method, base_uri + path, **kwargs)
                 response.data.decode('utf-8')
                 if some_request_failed:
-                    self.set_base_uri(base_uri)
-                    self._refresh_machines_cache()
+                    self._on_successful_retry(base_uri)
                 return self._handle_server_response(response)
             except (HTTPError, HTTPException, socket.error, socket.timeout, StaleEtcdNode) as e:
                 self.http.clear()
@@ -397,9 +399,7 @@ class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
     def _get_machines_cache_from_dns(self, host: str, port: int) -> List[str]:
         """One host might be resolved into multiple ip addresses. We will make list out of it"""
         if self.protocol == 'http':
-            # Filter out unexpected results when python is compiled with --disable-ipv6 and running on IPv6 system.
-            ret = [uri(self.protocol, (res[4][0], res[4][1])) for res in self._dns_resolver.resolve(host, port)
-                   if isinstance(res[4][0], str) and isinstance(res[4][1], int)]
+            ret = [uri(self.protocol, (res[4][0], res[4][1])) for res in self._dns_resolver.resolve(host, port)]
             if ret:
                 return list(set(ret))
         return [uri(self.protocol, (host, port))]
@@ -701,7 +701,7 @@ def catch_etcd_errors(func: Callable[..., Any]) -> Any:
     return wrapper
 
 
-class Etcd(AbstractEtcd):
+class Etcd(AbstractEtcd, AbstractLongPollingDCS):
 
     def __init__(self, config: Dict[str, Any], mpp: AbstractMPP) -> None:
         super(Etcd, self).__init__(config, mpp, EtcdClient, (etcd.EtcdLeaderElectionInProgress, EtcdRaftInternal))
@@ -897,17 +897,23 @@ class Etcd(AbstractEtcd):
             self.__do_not_watch = False
             return True
 
-        if leader_version:
+        # wakeup() sets the event before it interrupts, so dropping old interruptions can't miss a new wakeup
+        self._watch_interrupter.clear()
+        if leader_version and not self.event.is_set():
             end_time = time.time() + timeout
 
             while timeout >= 1:  # when timeout is too small urllib3 doesn't have enough time to connect
                 try:
-                    result = self._client.watch(self.leader_path, index=leader_version, timeout=timeout + 0.5)
+                    with self._watch_interrupter.armed():
+                        result = self._client.watch(self.leader_path, index=leader_version, timeout=timeout + 0.5)
                     self._has_failed = False
                     if result.action == 'compareAndSwap':
                         time.sleep(0.01)
                     # Synchronous work of all cluster members with etcd is less expensive
                     # than reestablishing http connection every time from every replica.
+                    return True
+                except WatchInterrupted:
+                    self.event.clear()
                     return True
                 except etcd.EtcdWatchTimedOut:
                     self._has_failed = False

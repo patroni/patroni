@@ -9,6 +9,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from threading import current_thread, Thread
+from unittest import mock
 from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
 import psutil
@@ -24,7 +25,7 @@ from patroni.file_perm import pg_perm
 from patroni.postgresql import PgIsReadyStatus, Postgresql
 from patroni.postgresql.bootstrap import Bootstrap
 from patroni.postgresql.callback_executor import CallbackAction
-from patroni.postgresql.config import _false_validator, get_param_diff
+from patroni.postgresql.config import _false_validator, ConfigHandler, ConfigWriter, get_param_diff
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.postgresql.postmaster import PostmasterProcess
 from patroni.postgresql.validator import _get_postgres_guc_validators, _load_postgres_gucs_validators, \
@@ -109,6 +110,7 @@ Data page checksum version:           0
 class TestPostgresql(BaseTestPostgresql):
 
     @patch('subprocess.call', Mock(return_value=0))
+    @patch('subprocess.check_output', Mock(return_value=b'postgres (PostgreSQL) 19.0'))
     @patch('os.rename', Mock())
     @patch('patroni.postgresql.CallbackExecutor', Mock())
     @patch.object(Postgresql, 'get_major_version', Mock(return_value=140000))
@@ -117,6 +119,83 @@ class TestPostgresql(BaseTestPostgresql):
     def setUp(self):
         super(TestPostgresql, self).setUp()
         self.p.config.write_postgresql_conf()
+
+    @patch('patroni.postgresql.time.sleep', Mock())
+    @patch.object(PostmasterProcess, 'from_pidfile')
+    def test_shutdown_fence_during_launch(self, lookup):
+        launcher, postmaster = Mock(spec=psutil.Process), Mock(spec=PostmasterProcess)
+        self.assertTrue(self.p._publish_launch(launcher))
+        self.p._postmaster_proc = Mock(is_running=Mock(return_value=False))
+        lookup.side_effect = [psutil.AccessDenied(), None, postmaster, None, None]
+        launcher.is_running.side_effect = [True, True, False]
+        postmaster.is_running.side_effect = [True, False]
+        postmaster.signal_stop.return_value = None
+        self.p.shutdown_fence(0)
+        lookup.assert_called_with(self.p.data_dir)
+        postmaster.signal_stop.assert_called_once_with('fast', self.p.pgcommand('pg_ctl'))
+        postmaster.wait.assert_called_once_with(timeout=None)
+        self.assertEqual(launcher.is_running.call_count, 3)
+
+    @patch.object(PostmasterProcess, 'from_pidfile')
+    @patch('patroni.postgresql.time.sleep', Mock())
+    def test_shutdown_fence_timeout(self, lookup):
+        calls = Mock()
+        postmaster = Mock(spec=PostmasterProcess, signal_stop=calls.signal_stop, signal_kill=calls.signal_kill,
+                          wait=calls.wait)
+        replacement = Mock(spec=PostmasterProcess)
+        pg_ctl = self.p.pgcommand('pg_ctl')
+        lookup.side_effect = [postmaster, None]
+        calls.signal_stop.side_effect = [False, OSError, None, None]
+        calls.signal_kill.return_value = False
+
+        def wait(timeout=None):
+            if timeout is not None:
+                self.p._publish_launch(replacement)
+                raise psutil.TimeoutExpired(timeout)
+            postmaster.is_running.return_value = False
+
+        calls.wait.side_effect = wait
+        replacement.signal_stop.return_value = None
+        replacement.wait.side_effect = lambda timeout: setattr(replacement.is_running, 'return_value', False)
+        with patch('patroni.postgresql.logger.warning', side_effect=AssertionError('guard used the normal logger')):
+            self.assertIsNone(self.p.shutdown_fence(5))
+        self.assertEqual(calls.mock_calls, [mock.call.signal_stop('fast', pg_ctl)] * 3 + [mock.call.wait(timeout=5),
+                         mock.call.signal_stop('immediate', pg_ctl), mock.call.wait(timeout=5),
+                         mock.call.signal_kill(), mock.call.wait()])
+        replacement.signal_stop.assert_called_once_with('fast', pg_ctl)
+        replacement.wait.assert_called_once_with(timeout=5)
+        replacement.signal_kill.assert_not_called()
+
+    @patch('patroni.postgresql.time.sleep', Mock())
+    def test_shutdown_fence_during_handoff(self):
+        helper, postmaster = Mock(spec=psutil.Process), Mock(spec=PostmasterProcess)
+        self.p._publish_launch(helper)
+
+        def handoff():
+            self.p._publish_launch(postmaster)
+            raise psutil.NoSuchProcess(123)
+
+        helper.is_running.side_effect = handoff
+        postmaster.status.side_effect = [psutil.AccessDenied(), psutil.STATUS_ZOMBIE, psutil.STATUS_ZOMBIE]
+        postmaster.signal_stop.return_value = False
+        self.p.shutdown_fence()
+        postmaster.signal_stop.assert_called_once_with('fast', self.p.pgcommand('pg_ctl'))
+
+    def test_shutdown_command_admission(self):
+        def finish_initdb(cmd):
+            self.p.stopping = lambda: True
+            self.p.cancellable.cancel()
+            return 0
+
+        with patch('subprocess.call', side_effect=finish_initdb) as initdb:
+            self.assertTrue(self.p.initdb('--nosync'))
+            self.p.cancellable.reset_is_cancelled()
+            self.assertFalse(self.p.initdb('--nosync'))
+            initdb.assert_called_once_with([self.p.pgcommand('initdb'), '--nosync', self.p.data_dir])
+        self.p.connection_pool.close = self.p.stop = self.p._pre_promote = Mock(side_effect=AssertionError)
+        self.assertFalse(self.p.start())
+        self.assertFalse(self.p.restart())
+        self.assertFalse(self.p.promote(0, CriticalTask()))
 
     @patch('subprocess.Popen')
     @patch.object(Postgresql, 'wait_for_startup')
@@ -135,7 +214,7 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertIsNone(self.p.start())
 
         mock_postmaster = MockPostmaster()
-        with patch.object(PostmasterProcess, 'start', return_value=mock_postmaster):
+        with patch.object(PostmasterProcess, 'start', return_value=mock_postmaster) as launch:
             pg_conf = os.path.join(self.p.data_dir, 'postgresql.conf')
             open(pg_conf, 'w').close()
             self.assertFalse(self.p.start(task=CriticalTask()))
@@ -154,6 +233,17 @@ class TestPostgresql(BaseTestPostgresql):
             task.cancel()
             self.assertFalse(self.p.start(task=task))
 
+            launch.reset_mock()
+            self.p.stopping = Mock(side_effect=[False, True])
+            self.assertFalse(self.p.start())
+            launch.assert_not_called()
+            target = Mock(spec=PostmasterProcess)
+            self.p.stopping.side_effect = [False, False, True]
+            launch.side_effect = lambda cmd, data, conf, opts, publish: self.assertFalse(publish(target))
+            self.assertFalse(self.p.start())
+            self.assertIs(self.p._postmaster_proc, target)
+
+        self.p.stopping = lambda: False
         self.p.cancellable.cancel()
         self.assertFalse(self.p.start())
         with patch('patroni.postgresql.config.ConfigHandler.effective_configuration',
@@ -204,13 +294,18 @@ class TestPostgresql(BaseTestPostgresql):
         # Timed out waiting for fast shutdown triggers immediate shutdown
         mock_postmaster.wait.side_effect = [psutil.TimeoutExpired(30), psutil.TimeoutExpired(30), Mock()]
         mock_callback.reset_mock()
-        self.assertTrue(self.p.stop(on_safepoint=mock_callback, stop_timeout=30))
+        with patch('patroni.postgresql.logger.warning') as warning:
+            self.assertTrue(self.p.stop(on_safepoint=mock_callback, stop_timeout=30))
+        warning.assert_any_call('Sending SIGKILL to Postmaster and its children')
         mock_callback.assert_called()
-        mock_postmaster.signal_stop.assert_called()
+        mock_postmaster.signal_stop.assert_called_with('immediate', self.p.pgcommand('pg_ctl'))
+        mock_postmaster.signal_kill.assert_called_once_with()
 
         # Immediate shutdown succeeded
         mock_postmaster.wait.side_effect = [psutil.TimeoutExpired(30), Mock()]
+        mock_postmaster.signal_kill.reset_mock()
         self.assertTrue(self.p.stop(on_safepoint=mock_callback, stop_timeout=30))
+        mock_postmaster.signal_kill.assert_not_called()
 
         # Ensure before_stop script is called when configured to
         self.p.config._config['before_stop'] = ':'
@@ -239,6 +334,22 @@ class TestPostgresql(BaseTestPostgresql):
         mock_postmaster.wait.side_effect = [psutil.TimeoutExpired(30), Mock()]
         mock_postmaster.signal_stop.side_effect = [None, True]
         self.assertTrue(self.p.stop(on_safepoint=mock_callback, stop_timeout=30))
+
+    @patch.object(Postgresql, '_wait_for_connection_close', Mock())
+    @patch.object(Postgresql, 'is_running')
+    def test_stop_without_user_backends(self, mock_is_running):
+        postmaster = mock_is_running.return_value = MockPostmaster()
+        postmaster.children = Mock(return_value=[])
+        postmaster.wait_for_user_backends_to_close = lambda timeout: \
+            PostmasterProcess.wait_for_user_backends_to_close(postmaster, timeout)
+        on_safepoint = Mock()
+        # The watchdog must be disabled before waiting for PostgreSQL to finish shutting down.
+        postmaster.wait.side_effect = lambda **kwargs: on_safepoint.assert_called_once_with()
+        for stop_timeout in (None, 30):
+            with self.subTest(stop_timeout=stop_timeout):
+                on_safepoint.reset_mock()
+                self.assertTrue(self.p.stop(on_safepoint=on_safepoint, stop_timeout=stop_timeout))
+                postmaster.wait.assert_called_with(timeout=stop_timeout)
 
     @patch('time.sleep', Mock())
     @patch.object(Postgresql, 'is_running', MockPostmaster)
@@ -282,6 +393,8 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertIsNone(self.p.checkpoint())
         self.assertEqual(self.p.checkpoint(timeout=10), 'not accessible or not healthy')
 
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
+    @patch.object(MockPostmaster, 'create_time', Mock(return_value=1234567), create=True)
     @patch('patroni.postgresql.config.mtime', mock_mtime)
     @patch('patroni.postgresql.config.ConfigHandler._get_pg_settings')
     def test_check_recovery_conf(self, mock_get_pg_settings):
@@ -334,6 +447,21 @@ class TestPostgresql(BaseTestPostgresql):
         mock_get_pg_settings.side_effect = PostgresConnectionException('')
         with patch('patroni.postgresql.config.mtime', mock_mtime):
             self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
+            with patch.object(Postgresql, 'is_running', Mock(return_value=MockPostmaster())) as mock_is_running:
+                # Postgres was stopped while we were querying it, it must not be started
+                def stop_postgres(*args):
+                    mock_is_running.return_value = None
+                    raise PostgresConnectionException('')
+
+                mock_get_pg_settings.side_effect = stop_postgres
+                self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+                # Postgres is already stopped, we don't even try to query it
+                mock_get_pg_settings.reset_mock()
+                self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+                mock_get_pg_settings.assert_not_called()
+                # Config files changed, therefore current values are unknown
+                self.assertEqual(self.p.config._read_recovery_params(), (None, True))
+            mock_get_pg_settings.side_effect = PostgresConnectionException('')
 
         # Config files didn't change, but postgres crashed or in crash recovery
         with patch.object(MockPostmaster, 'create_time', Mock(return_value=1234568), create=True):
@@ -347,6 +475,7 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
 
     @patch.object(Postgresql, 'major_version', PropertyMock(return_value=100000))
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
     @patch.object(Postgresql, 'primary_conninfo', Mock(return_value='host=1'))
     def test__read_recovery_params_pre_v12(self):
         self.p.config.write_recovery_conf({'standby_mode': 'off', 'primary_conninfo': {'password': 'foo'}})
@@ -363,14 +492,150 @@ class TestPostgresql(BaseTestPostgresql):
 
         mock_read_auto = mock_open(read_data=read_data)
         mock_read_auto.return_value.__iter__ = lambda o: iter(o.readline, '')
-        with patch('builtins.open', Mock(side_effect=[mock_open()(), mock_read_auto(), IOError])), \
+        with patch('builtins.open', Mock(side_effect=[mock_read_auto(), IOError])), \
                 patch('os.chmod', Mock()):
             self.p.config.write_postgresql_conf()
 
-        with patch('builtins.open', Mock(side_effect=[mock_open()(), IOError])), patch('os.chmod', Mock()):
+        with patch('builtins.open', Mock(side_effect=IOError)), patch('os.chmod', Mock()):
             self.p.config.write_postgresql_conf()
         self.p.config.write_recovery_conf({'foo': 'bar'})
         self.p.config.write_postgresql_conf()
+
+    def test_write_restore_command(self):
+        def postgresql_conf():
+            with open(self.p.config.postgresql_conf) as f:
+                return f.read()
+
+        self.p.config.remove_recovery_conf()
+        self.p.config._config['recovery_conf'] = {'restore_command': 'cp /archive/%f %p'}
+        self.p.config.write_restore_command(self.leader)
+        self.assertIn("restore_command = 'cp /archive/%f %p'", postgresql_conf())
+
+        # the standby cluster leader uses restore_command of the remote member
+        self.p.config.write_restore_command(RemoteMember('remote', {'restore_command': 'cp /remote/%f %p'}))
+        content = postgresql_conf()
+        self.assertIn("restore_command = 'cp /remote/%f %p'", content)
+        self.assertNotIn('/archive/', content)
+        self.p.config.write_restore_command(RemoteMember('remote', {}))
+        self.assertIn("restore_command = 'cp /archive/%f %p'", postgresql_conf())
+
+        # nothing configured: postgresql.conf is not rewritten
+        self.p.config._config['recovery_conf'] = {}
+        with patch.object(ConfigHandler, 'write_postgresql_conf') as mock_write:
+            self.p.config.write_restore_command(self.leader)
+            mock_write.assert_not_called()
+
+        # before 12 restore_command lives in recovery.conf: postgresql.conf is not rewritten
+        self.p.config._config['recovery_conf'] = {'restore_command': 'cp /archive/%f %p'}
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=110000)), \
+                patch.object(ConfigHandler, 'write_postgresql_conf') as mock_write:
+            self.p.config.write_restore_command(self.leader)
+            mock_write.assert_not_called()
+
+    def test_config_writer(self):
+        config_dir = os.path.join(self.p.data_dir, 'config_writer')
+        os.makedirs(config_dir)
+        filename = os.path.join(config_dir, 'postgresql.conf')
+        with open(filename, 'w') as f:
+            f.write('old content\n')
+
+        def read():
+            with open(filename) as f:
+                return f.read()
+
+        # Success: the writer replaces the target and removes the temporary file.
+        with ConfigWriter(filename) as f:
+            f.write_param('foo', 'bar')
+        self.assertTrue(read().endswith("foo = 'bar'\n"))
+        self.assertEqual(os.listdir(config_dir), ['postgresql.conf'])
+
+        # A write fails (for example ENOSPC on fsync): the writer keeps the target and removes the temporary file.
+        with open(filename, 'w') as f:
+            f.write('old content\n')
+        with patch('os.fsync', Mock(side_effect=OSError)):
+            with self.assertRaises(OSError):
+                with ConfigWriter(filename) as f:
+                    f.write_param('foo', 'baz')
+        self.assertEqual(read(), 'old content\n')
+        self.assertEqual(os.listdir(config_dir), ['postgresql.conf'])
+
+        # The fsync of the directory fails after the rename: the writer logs a warning and does not raise.
+        with patch('patroni.postgresql.config.fsync_dir', Mock(side_effect=OSError)), \
+                patch('patroni.postgresql.config.logger.warning') as mock_warning:
+            with ConfigWriter(filename) as f:
+                f.write_param('foo', 'qux')
+            mock_warning.assert_called_once()
+        self.assertTrue(read().endswith("foo = 'qux'\n"))
+        with open(filename, 'w') as f:
+            f.write('old content\n')
+
+        # The caller raises an exception: the writer keeps the target.
+        with self.assertRaises(ValueError):
+            with ConfigWriter(filename) as f:
+                f.write_param('foo', 'baz')
+                raise ValueError
+        self.assertEqual(read(), 'old content\n')
+        self.assertEqual(os.listdir(config_dir), ['postgresql.conf'])
+
+        # The write of the header fails: the writer keeps the target.
+        with patch.object(ConfigWriter, 'writeline', Mock(side_effect=OSError)):
+            self.assertRaises(OSError, ConfigWriter(filename).__enter__)
+        self.assertEqual(read(), 'old content\n')
+        self.assertEqual(os.listdir(config_dir), ['postgresql.conf'])
+
+        # The writer does not raise errors from the cleanup.
+        writer = ConfigWriter(filename)
+        writer._fd = Mock(close=Mock(side_effect=OSError))
+        writer._tmpfile = os.path.join(config_dir, 'does_not_exist')
+        with patch('patroni.postgresql.config.logger.error') as mock_error:
+            writer._discard()
+            mock_error.assert_called_once()
+
+    @unittest.skipIf(os.name == 'nt', "Windows not supported")
+    def test_config_writer_permissions(self):
+        config_dir = os.path.join(self.p.data_dir, 'config_writer')
+        os.makedirs(config_dir)
+        filename = os.path.join(config_dir, 'postgresql.conf')
+
+        # The writer sets the permissions of the temporary file before it writes data.
+        def set_permissions(tmpfile):
+            self.assertEqual(os.path.dirname(tmpfile), os.path.realpath(config_dir))
+            self.assertEqual(os.path.getsize(tmpfile), 0)
+            os.chmod(tmpfile, 0o604)
+
+        with ConfigWriter(filename, set_permissions) as f:
+            f.write_param('foo', 'bar')
+        self.assertEqual(stat.S_IMODE(os.stat(filename).st_mode), 0o604)
+
+        # config_writer() sets the permissions with set_file_permissions().
+        with self.p.config.config_writer(filename) as f:
+            f.write_param('foo', 'baz')
+        self.assertEqual(stat.S_IMODE(os.stat(filename).st_mode), pg_perm.file_create_mode)
+
+        # The function that sets the permissions fails: the writer keeps the target.
+        with patch('os.chmod', Mock(side_effect=OSError)):
+            with self.assertRaises(OSError):
+                with self.p.config.config_writer(filename) as f:
+                    f.write_param('foo', 'qux')
+        with open(filename) as fd:
+            self.assertTrue(fd.read().endswith("foo = 'baz'\n"))
+        self.assertEqual(os.listdir(config_dir), ['postgresql.conf'])
+
+    @unittest.skipIf(os.name == 'nt', "Windows not supported")
+    def test_config_writer_symlink(self):
+        config_dir = os.path.join(self.p.data_dir, 'config_writer')
+        os.makedirs(config_dir)
+        target = os.path.join(config_dir, 'real.conf')
+        link = os.path.join(self.p.data_dir, 'link.conf')
+        open(target, 'w').close()
+        os.symlink(os.path.abspath(target), link)
+
+        with ConfigWriter(link) as f:
+            f.write_param('foo', 'bar')
+        self.assertTrue(os.path.islink(link))
+        with open(target) as f:
+            self.assertTrue(f.read().endswith("foo = 'bar'\n"))
+        self.assertEqual(os.listdir(config_dir), ['real.conf'])
 
     @patch.object(Postgresql, 'is_running', Mock(return_value=False))
     @patch.object(Postgresql, 'start', Mock())
@@ -453,9 +718,22 @@ class TestPostgresql(BaseTestPostgresql):
         self.assertTrue(self.p.promote(0, task))
 
         self.p.set_role(PostgresqlRole.REPLICA)
+        with patch('subprocess.call', return_value=1) as pg_ctl:
+            self.assertIs(self.p.promote(0, CriticalTask()), False)
+            with patch.object(self.p, 'stopping', return_value=False) as stopping:
+                self.assertFalse(self.p.promote(0, CriticalTask(), lambda: setattr(stopping, 'return_value', True)))
+            pg_ctl.assert_called_once_with([self.p.pgcommand('pg_ctl'), 'promote', '-D', self.p.data_dir, '-W'])
         self.p.config._config['pre_promote'] = 'test'
         with patch('patroni.postgresql.cancellable.CancellableSubprocess.is_cancelled', PropertyMock(return_value=1)):
+            with patch('patroni.postgresql.logger.info') as mock_info:
+                self.assertFalse(self.p.promote(0, task))
+            mock_info.assert_called_with('PostgreSQL promote cancelled.')
+        self.assertIsNone(task.result)
+        # cancelled after the pre_promote script succeeded
+        with patch('patroni.postgresql.cancellable.CancellableSubprocess.is_cancelled',
+                   PropertyMock(side_effect=[False, True])):
             self.assertFalse(self.p.promote(0, task))
+        self.assertTrue(task.result)
 
         mock_popen.side_effect = Exception
         self.assertFalse(self.p.promote(0, task))
@@ -483,6 +761,15 @@ class TestPostgresql(BaseTestPostgresql):
         mock_frompidfile.return_value = mock_postmaster2 = MockPostmaster()
         self.assertEqual(self.p.is_running(), mock_postmaster2)
         self.assertEqual(self.p._postmaster_proc, mock_postmaster2)
+
+        replacement = Mock(spec=PostmasterProcess)
+
+        def late_miss(*args):
+            self.p._publish_launch(replacement)
+
+        mock_postmaster2.is_running.return_value = False
+        mock_frompidfile.side_effect = late_miss
+        self.assertIs(self.p.is_running(), replacement)
 
     @patch('shlex.split', Mock(side_effect=OSError))
     def test_call_nowait(self):
@@ -571,6 +858,36 @@ class TestPostgresql(BaseTestPostgresql):
     def test_restore_configuration_files(self):
         self.p.config.restore_configuration_files()
 
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=180000)), \
+                patch.object(type(self.p.config), '_configuration_to_save',
+                             PropertyMock(return_value=['pg_hosts.conf'])), \
+                patch('os.path.isfile', Mock(return_value=False)), \
+                patch('builtins.open') as mock_open_file:
+            self.p.config.restore_configuration_files()
+            mock_open_file.assert_not_called()
+
+    def test_replace_pg_hosts(self):
+        self.p.config._config['pg_hosts'] = ['192.0.2.1 example.com']
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=190000)):
+            self.assertTrue(self.p.config.replace_pg_hosts())
+            with open(self.p.config._pg_hosts_conf) as f:
+                self.assertIn('192.0.2.1 example.com', f.read())
+            self.p.config.write_postgresql_conf()
+            with open(self.p.config.postgresql_conf) as f:
+                self.assertIn("hosts_file = '{}'".format(ConfigWriter.escape(self.p.config._pg_hosts_conf)), f.read())
+
+            self.p.config._server_parameters['hosts_file'] = '/tmp/custom_pg_hosts.conf'
+            self.assertIsNone(self.p.config.replace_pg_hosts())
+
+        os.unlink(self.p.config._pg_hosts_conf)
+        self.p.config._server_parameters.pop('hosts_file')
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=180000)):
+            self.assertIsNone(self.p.config.replace_pg_hosts())
+            self.assertFalse(os.path.exists(self.p.config._pg_hosts_conf))
+            self.p.config.write_postgresql_conf()
+            with open(self.p.config.postgresql_conf) as f:
+                self.assertNotIn('hosts_file', f.read())
+
     def test_can_create_replica_without_replication_connection(self):
         self.p.config._config['create_replica_method'] = []
         self.assertFalse(self.p.can_create_replica_without_replication_connection(None))
@@ -618,10 +935,12 @@ class TestPostgresql(BaseTestPostgresql):
         mock_info.reset_mock()
         config = deepcopy(self.p.config._config)
 
-        # hba/ident_changed
+        # hba/ident/pg_hosts_changed
         config['pg_hba'] = ['']
         config['pg_ident'] = ['']
-        self.p.reload_config(config)
+        config['pg_hosts'] = ['']
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=190000)):
+            self.p.reload_config(config)
         mock_info.assert_called_once_with('Reloading PostgreSQL configuration.')
         self.assertEqual(self.p.pending_restart_reason, CaseInsensitiveDict())
 
@@ -859,6 +1178,10 @@ class TestPostgresql(BaseTestPostgresql):
 
     def test_replica_cached_timeline(self):
         self.assertEqual(self.p.replica_cached_timeline(2), 3)
+        self.p._major_version = 190000
+        with patch.object(Postgresql, '_query', Mock(side_effect=[[(4,)], PostgresConnectionException('')])):
+            self.assertEqual(self.p.replica_cached_timeline(2), 4)
+            self.assertIsNone(self.p.replica_cached_timeline(2))
 
     def test_get_primary_timeline(self):
         self.assertEqual(self.p.get_primary_timeline(), 1)
@@ -930,6 +1253,7 @@ class TestPostgresql(BaseTestPostgresql):
             ("allow_in_place_tablespaces", 'true', 130008),
             ("restrict_nonsystem_relation_kind", 'view', 160005),
             ('fork_specific_param', 'no_validation_file', 170001),
+            ('compute_query_id', 'regress', 140003),
         )
         for i in not_none_values:
             self.assertIsNotNone(
@@ -940,6 +1264,7 @@ class TestPostgresql(BaseTestPostgresql):
             ("archive_cleanup_command", 'foo', 160003, False),  # name, value, version, unexpected param
             ("allow_in_place_tablespaces", 'true', 130005, True),
             ("restrict_nonsystem_relation_kind", 'view', 160001, True),
+            ('compute_query_id', 'regress', 140002, False),
         )
         for i in none_values:
             self.assertIsNone(
@@ -1188,6 +1513,7 @@ class TestPostgresql(BaseTestPostgresql):
 class TestPostgresql2(BaseTestPostgresql):
 
     @patch('subprocess.call', Mock(return_value=0))
+    @patch('subprocess.check_output', Mock(return_value=b'postgres (PostgreSQL) 19.0'))
     @patch('os.rename', Mock())
     @patch('patroni.postgresql.CallbackExecutor', Mock())
     @patch.object(Postgresql, 'get_major_version', Mock(return_value=140000))
@@ -1214,6 +1540,11 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertNotIn('WHERE NOT temporary', self.p.cluster_info_query)
         self.p._major_version = 180000
         self.assertIn('WHERE NOT temporary AND NOT failover', self.p.cluster_info_query)
+        self.p.set_role(PostgresqlRole.STANDBY_LEADER)
+        self.assertIn('_replay_paused(), timeline_id, CASE', self.p.cluster_info_query)
+        self.p._major_version = 190000
+        self.assertIn('_replay_paused(), last_replayed_tli, CASE', self.p.cluster_info_query)
+        self.assertTrue(self.p.cluster_info_query.endswith('_wal_receiver(), pg_catalog.pg_stat_get_recovery()'))
 
     @patch.object(Postgresql, 'is_primary', Mock(return_value=False))
     @patch.object(Postgresql, '_query', Mock(return_value=[('primary_conninfo', 'host=a port=5433 passfile=/blabla')]))

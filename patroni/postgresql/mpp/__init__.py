@@ -5,10 +5,10 @@ supported MPP cluster. However, we may consider adapting other databases such as
 """
 import abc
 
-from typing import Any, Dict, Iterator, Optional, Tuple, Type, TYPE_CHECKING, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type, TYPE_CHECKING, Union
 
 from ...dcs import Cluster
-from ...dynamic_loader import iter_classes
+from ...dynamic_loader import iter_classes, iter_modules
 from ...exceptions import PatroniException
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -287,6 +287,17 @@ class NullHandler(Null, AbstractMPPHandler):
         :returns: always ``False``.
         """
         return False
+
+
+def iter_mpp_modules() -> List[str]:
+    """Get names of MPP modules, depending on execution environment.
+
+    :returns: list of known module names with absolute python module path namespace,
+              e.g. ``patroni.postgresql.mpp.citus``.
+    """
+    if TYPE_CHECKING:  # pragma: no cover
+        assert isinstance(__package__, str)
+    return iter_modules(__package__)
 
 
 def iter_mpp_classes(
