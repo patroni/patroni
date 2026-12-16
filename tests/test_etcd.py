@@ -313,6 +313,20 @@ class TestEtcd(unittest.TestCase):
             self.assertRaises(SleepException, self.etcd.get_etcd_client,
                               {'proxy': 'https://user:password@test:2379', 'retry_timeout': 10}, EtcdClient)
 
+    @patch.object(EtcdClient, '_get_machines_list', Mock(return_value=['https://localhost:2379']))
+    def test_get_etcd_client_credentials(self):
+        for config, expected in (
+            ({'url': 'https://localhost:2379', 'username': 'user', 'password': 'pass'}, ('user', 'pass')),
+            ({'url': 'https://user:pass@localhost:2379'}, ('user', 'pass')),
+            ({'proxy': 'https://user:pass@localhost:2379'}, ('user', 'pass')),
+            ({'url': 'https://user@localhost:2379', 'username': 'foo', 'password': 'pass'}, ('user', 'pass')),
+            ({'host': 'localhost:2379', 'username': 'user', 'password': 'pass'}, ('user', 'pass')),
+        ):
+            client = self.etcd.get_etcd_client(dict(config, retry_timeout=10), EtcdClient)
+            self.assertEqual((client.username, client.password), expected)
+            client.reload_config(config)
+            self.assertEqual((client.username, client.password), expected)
+
     def test_get_cluster(self):
         cluster = self.etcd.get_cluster()
         self.assertIsInstance(cluster, Cluster)
