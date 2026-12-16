@@ -13,8 +13,6 @@ Feature: dcs failsafe mode
     And I receive a response postgres-0 http://127.0.0.1:8008/patroni
     When I issue a PATCH request to http://127.0.0.1:8008/config with {"postgresql": {"parameters": {"wal_level": "logical"}},"slots":{"dcs_slot_1": null,"postgres_0":null}}
     Then I receive a response code 200
-    When I issue a PATCH request to http://127.0.0.1:8008/config with {"slots": {"dcs_slot_0": {"type": "logical", "database": "postgres", "plugin": "test_decoding"}}}
-    Then I receive a response code 200
 
   @dcs-failsafe
   Scenario: check one-node cluster is functioning while DCS is down
@@ -36,6 +34,9 @@ Feature: dcs failsafe mode
     Then "members/postgres-0" key in DCS has state=running after 10 seconds
     And "members/postgres-1" key in DCS has state=running after 2 seconds
     And postgres-0 role is the primary after 10 seconds
+    # postgres-1 has no WAL from before the backup of postgres-0 and can't advance a copy of an older slot
+    When I issue a PATCH request to http://127.0.0.1:8008/config with {"slots": {"dcs_slot_0": {"type": "logical", "database": "postgres", "plugin": "test_decoding"}}}
+    Then I receive a response code 200
     And Response on GET http://127.0.0.1:8009/failsafe contains postgres-1 after 10 seconds
     When I issue a GET request to http://127.0.0.1:8009/failsafe
     Then I receive a response code 200
