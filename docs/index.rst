@@ -79,6 +79,7 @@ Currently supported PostgreSQL versions: 9.3 to 19.
    replication_modes
    standby_cluster
    watchdog
+   ha_data_safety
    pause
    ha_multi_dc
    dcs_failsafe_mode
