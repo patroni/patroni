@@ -28,9 +28,16 @@ jobs:
           cache: pip
 
       - name: Install documentation dependencies
-        run: python -m pip install -r requirements.txt -r requirements.docs.txt
+        run: |
+          python -m pip install \
+            -r requirements.txt \
+            -r requirements.docs.txt \
+            'sphinx>=4,<8' \
+            'sphinx-multiversion>=0.2.4'
 
       - name: Build all documentation versions
+        env:
+          PAGES_BUILD: '1'
         run: sphinx-multiversion docs _site
 
       - name: Add documentation aliases and root redirect

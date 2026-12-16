@@ -23,6 +23,8 @@ from pathlib import Path
 
 import sys
 
+from sphinx.application import ENV_PICKLE_FILENAME
+
 mimetypes.add_type('application/xml', '.drawio')
 
 from sphinx_github_style.utils.linkcode import get_linkcode_resolve
@@ -34,6 +36,8 @@ from patroni.version import __version__
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 module_dir = os.path.abspath(os.path.join(project_root, 'patroni'))
 excludes = ['tests', 'setup.py', 'conf']
+on_rtd = os.environ.get('READTHEDOCS') == 'True'
+pages_build = os.environ.get('PAGES_BUILD') == '1'
 
 # -- General configuration ------------------------------------------------
 
@@ -54,14 +58,15 @@ extensions = [
     'sphinxcontrib.apidoc',  # For generating module docs from code
     'sphinx.ext.autodoc',  # For generating module docs from docstrings
     'sphinx.ext.napoleon',  # For Google and Numpy formatted docstrings
-    'sphinx_multiversion',
 ]
-smv_tag_whitelist = r'^$'
-smv_branch_whitelist = r'^REL_\d+_\d+$'
-smv_remote_whitelist = r'^origin$'
-smv_released_pattern = r'^refs/remotes/origin/REL_\d+_\d+$'
-smv_outputdir_format = '{ref.name}'
-smv_prefer_remote_refs = True
+if pages_build:
+    extensions.append('sphinx_multiversion')
+    smv_tag_whitelist = r'^$'
+    smv_branch_whitelist = r'^REL_\d+_\d+$'
+    smv_remote_whitelist = r'^origin$'
+    smv_released_pattern = r'^refs/remotes/origin/REL_\d+_\d+$'
+    smv_outputdir_format = '{ref.name}'
+    smv_prefer_remote_refs = True
 apidoc_module_dir = module_dir
 apidoc_output_dir = 'modules'
 apidoc_excluded_paths = excludes
@@ -75,7 +80,7 @@ autodoc_default_options = {
 }
 
 # Add any paths that contain templates here, relative to this directory.
-templates_path = ['_templates']
+templates_path = ['_templates'] if pages_build else []
 
 # The suffix(es) of source filenames.
 # You can specify multiple suffix as a list of string:
@@ -263,6 +268,17 @@ exclude_from_builder = {
 _docs_to_remove = []
 
 
+def config_inited(app, config):
+    """Run during Sphinx `config-inited` phase.
+
+    rtd reuses the environment, and there is no way to customize this behavior.
+    Thus we remove the cached environment on Read the Docs builds."""
+    if on_rtd:
+        pickle_file = os.path.join(app.doctreedir, ENV_PICKLE_FILENAME)
+        if os.path.exists(pickle_file):
+            os.remove(pickle_file)
+
+
 def builder_inited(app):
     """Run during Sphinx `builder-inited` phase.
 
@@ -326,7 +342,6 @@ def set_github_version(app, pagename, templatename, context, doctree):
         context['github_version'] = current_version.name
 
 
-
 # A possibility to have an own stylesheet, to add new rules or override existing ones
 # For the latter case, the CSS specificity of the rules should be higher than the default ones
 def setup(app):
@@ -343,8 +358,11 @@ def setup(app):
         app.add_stylesheet('custom.css')
 
     # Run extra steps to remove module docs when running with a non-html builder
+    if on_rtd:
+        app.connect('config-inited', config_inited)
     app.connect('builder-inited', builder_inited)
-    app.connect('html-page-context', set_github_version)
+    if pages_build:
+        app.connect('html-page-context', set_github_version)
     app.connect('env-get-outdated', env_get_outdated)
     app.connect('doctree-read', doctree_read)
     app.connect("autodoc-skip-member", autodoc_skip)
