@@ -87,6 +87,7 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
 
    -  **host**: an address of remote node
    -  **port**: a port of remote node
+   -  **application\_name**: application name used by the standby leader when connecting to the remote primary. If omitted, Patroni uses the standby leader's node name.
    -  **primary\_slot\_name**: which slot on the remote node to use for replication. This parameter is optional, the default value is derived from the instance name (see function `slot_name_from_member_name`).
    -  **create\_replica\_methods**: an ordered list of methods that can be used to bootstrap standby leader from the remote primary, can be different from the list defined in :ref:`postgresql_settings`
    -  **restore\_command**: command to restore WAL records from the remote primary to nodes in a standby cluster, can be different from the list defined in :ref:`postgresql_settings`
@@ -103,7 +104,7 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
       -  **plugin**: the plugin name for the logical slot.
       -  **cluster_type**: the type of cluster (``primary`` or ``standby``) the slot should only be created on, otherwise it will not be created or an already existing slot will be dropped.
 
--  **ignore\_slots**: list of sets of replication slot properties for which Patroni should ignore matching slots. This configuration/feature/etc. is useful when some replication slots are managed outside of Patroni. Any subset of matching properties will cause a slot to be ignored.
+-  **ignore\_slots**: list of sets of replication slot properties for which Patroni should ignore matching slots. This configuration/feature/etc. is useful when some replication slots are managed outside of Patroni. Any subset of matching properties will cause a slot to be ignored. On PostgreSQL 17 and later, this does not prevent Patroni from dropping inactive, non-temporary logical slots with ``failover=true`` and ``synced=false`` on a standby when another member holds the leader lock, even in pause mode.
 
    -  **name**: the name of the replication slot.
    -  **type**: slot type. Can be ``physical`` or ``logical``. If the slot is logical, you may additionally define ``database`` and/or ``plugin``.

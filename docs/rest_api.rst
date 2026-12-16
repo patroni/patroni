@@ -18,6 +18,8 @@ Health check endpoints
 ----------------------
 For all health check ``GET`` requests Patroni returns a JSON document with the status of the node, along with the HTTP status code. If you don't want or don't need the JSON document, you might consider using the ``HEAD`` or ``OPTIONS`` method instead of ``GET``.
 
+The ``replication_state=<required state>`` query parameter filters replica health checks by replication state. It applies to ``/replica``, ``/read-only``, ``/sync`` (or ``/synchronous``), ``/async`` (or ``/asynchronous``), ``/quorum``, ``/read-only-sync`` and ``/read-only-quorum``. The replica must report the requested state, such as ``streaming`` or ``in archive recovery``. On read-only endpoints, this filter does not affect the primary or standby leader response.
+
 - The following requests to Patroni REST API will return HTTP status code **200** only when the Patroni node is running as the primary with leader lock:
 
   - ``GET /``
@@ -30,7 +32,6 @@ For all health check ``GET`` requests Patroni returns a JSON document with the s
 
 - ``GET /replica``: replica health check endpoint. It returns HTTP status code **200** only when the Patroni node is in the state ``running``, the role is ``replica`` and ``noloadbalance`` tag is not set.
 
-- ``GET /replica?replication_state=<required state>``: replica check endpoint. In addition to checks from ``replica``, it also checks if the replication state matches the required one. Mainly useful with ``replication_state=streaming``, to exclude replicas still catching up in archive recovery.
 - ``GET /replica?lag=<max-lag>``: replica check endpoint. In addition to checks from ``replica``, it also checks replication latency and returns status code **200** only when it is below specified value. The key cluster.last_leader_operation from DCS is used for Leader wal position and compute latency on replica for performance reasons. max-lag can be specified in bytes (integer) or in human readable values, for e.g. 16kB, 64MB, 1GB.
 
   - ``GET /replica?lag=1048576``
