@@ -823,6 +823,26 @@ class TestCtl(unittest.TestCase):
             assert result.exit_code == 1
             assert 'The config key does not exist in the cluster dummy' in result.output
 
+    @patch('patroni.dcs.etcd.Etcd.set_config_value')
+    def test_edit_config_not_a_mapping(self, mock_set_config_value):
+        for option in ('--apply', '--replace'):
+            for content, kind in (('', 'empty'), ('# only a comment\n', 'empty'), ('- foo\n', 'a list')):
+                with self.subTest(option=option, content=content):
+                    result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force', option, '-'], input=content)
+                    self.assertEqual(result.exit_code, 1)
+                    self.assertIn('the provided document is ' + kind, result.output)
+
+        def clear_file(args):
+            with open(args[1], 'w'):
+                return 0
+
+        with patch('subprocess.call', Mock(side_effect=clear_file)), patch.dict(os.environ, {'EDITOR': 'true'}):
+            result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force'])
+            self.assertEqual(result.exit_code, 1)
+            self.assertIn('the provided document is empty', result.output)
+
+        mock_set_config_value.assert_not_called()
+
     @patch('patroni.ctl.request_patroni')
     def test_version(self, mock_request):
         result = self.runner.invoke(ctl, ['version'])
