@@ -38,6 +38,14 @@ module_dir = os.path.abspath(os.path.join(project_root, 'patroni'))
 excludes = ['tests', 'setup.py', 'conf']
 on_rtd = os.environ.get('READTHEDOCS') == 'True'
 pages_build = os.environ.get('PAGES_BUILD') == '1'
+_linkcode_resolver = get_linkcode_resolve(
+    'https://github.com/patroni/patroni/blob/master/{filepath}#L{linestart}-L{linestop}',
+    Path(project_root),
+)
+
+
+def linkcode_resolve(domain, info):
+    return _linkcode_resolver(domain, info)
 
 # -- General configuration ------------------------------------------------
 
@@ -78,6 +86,7 @@ autodoc_default_options = {
     "undoc-members": True,
     "private-members": True,
 }
+autodoc_mock_imports = ['cdiff']
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates'] if pages_build else []
@@ -151,11 +160,6 @@ html_context = {
     'github_version': 'master',
     'conf_py_path': '/docs/',
 }
-linkcode_resolve = get_linkcode_resolve(
-    'https://github.com/patroni/patroni/blob/master/{filepath}#L{linestart}-L{linestop}',
-    Path(project_root),
-)
-
 # sphinx-github-style options, https://sphinx-github-style.readthedocs.io/en/latest/index.html
 
 # The name of the top-level package.
@@ -269,14 +273,29 @@ _docs_to_remove = []
 
 
 def config_inited(app, config):
-    """Run during Sphinx `config-inited` phase.
+    """Configure version-specific imports and source links before reading docs."""
+    global _linkcode_resolver
 
-    rtd reuses the environment, and there is no way to customize this behavior.
-    Thus we remove the cached environment on Read the Docs builds."""
     if on_rtd:
         pickle_file = os.path.join(app.doctreedir, ENV_PICKLE_FILENAME)
         if os.path.exists(pickle_file):
             os.remove(pickle_file)
+
+    root = os.path.dirname(os.path.abspath(app.srcdir))
+    github_version = 'master'
+    if pages_build:
+        github_version = getattr(config, 'smv_current_version', None) or 'master'
+        if root != project_root:
+            for name in [name for name in sys.modules if name == 'patroni' or name.startswith('patroni.')]:
+                del sys.modules[name]
+            sys.path.insert(0, root)
+            config.apidoc_module_dir = os.path.join(root, 'patroni')
+
+    config.html_context['github_version'] = github_version
+    _linkcode_resolver = get_linkcode_resolve(
+        f'https://github.com/patroni/patroni/blob/{github_version}/{{filepath}}#L{{linestart}}-L{{linestop}}',
+        Path(root),
+    )
 
 
 def builder_inited(app):
@@ -336,33 +355,17 @@ def autodoc_skip(app, what, name, obj, would_skip, options):
     return would_skip
 
 
-def set_github_version(app, pagename, templatename, context, doctree):
-    current_version = context.get('current_version')
-    if current_version:
-        context['github_version'] = current_version.name
-
-
 # A possibility to have an own stylesheet, to add new rules or override existing ones
 # For the latter case, the CSS specificity of the rules should be higher than the default ones
 def setup(app):
-    github_version = getattr(app.config, 'smv_current_version', None) or 'master'
-    app.config.html_context['github_version'] = github_version
-    app.config.linkcode_resolve = get_linkcode_resolve(
-        f'https://github.com/patroni/patroni/blob/{github_version}/{{filepath}}#L{{linestart}}-L{{linestop}}',
-        Path(project_root),
-    )
-
     if hasattr(app, 'add_css_file'):
         app.add_css_file('custom.css')
     else:
         app.add_stylesheet('custom.css')
 
     # Run extra steps to remove module docs when running with a non-html builder
-    if on_rtd:
-        app.connect('config-inited', config_inited)
+    app.connect('config-inited', config_inited, priority=100)
     app.connect('builder-inited', builder_inited)
-    if pages_build:
-        app.connect('html-page-context', set_github_version)
     app.connect('env-get-outdated', env_get_outdated)
     app.connect('doctree-read', doctree_read)
     app.connect("autodoc-skip-member", autodoc_skip)
