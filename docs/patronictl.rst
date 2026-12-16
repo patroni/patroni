@@ -393,7 +393,7 @@ Synopsis
     failover
       [ CLUSTER_NAME ]
       [ --group CITUS_GROUP ]
-    [ --candidate CANDIDATE_NAME | --site SITE_NAME ]
+      [ --candidate CANDIDATE_NAME | --site SITE_NAME ]
       [ --force ]
 
 .. _patronictl_failover_description:
