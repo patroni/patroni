@@ -393,8 +393,7 @@ Synopsis
     failover
       [ CLUSTER_NAME ]
       [ --group CITUS_GROUP ]
-      --candidate CANDIDATE_NAME
-      [ --site SITE_NAME ]
+      [ --candidate CANDIDATE_NAME | --site SITE_NAME ]
       [ --force ]
 
 .. _patronictl_failover_description:
@@ -411,7 +410,7 @@ It is designed to be used when the cluster is not healthy, e.g.:
 
 It also allows to fail over to an asynchronous node if synchronous mode is enabled.
 
-If ``--site`` is supplied, only members belonging to that site are considered when listing failover candidates for selection. Because failover requires an explicit candidate, the command still needs a candidate value to complete the operation.
+If ``--site`` is supplied, only members belonging to that site are considered when listing failover candidates for selection. ``--site`` and ``--candidate`` are mutually exclusive. Failover requires a specific candidate, which can be selected interactively.
 
 .. note::
     Nothing prevents you from running ``patronictl failover`` in a healthy cluster. However, we recommend using ``patronictl switchover`` in those cases.

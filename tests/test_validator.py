@@ -210,6 +210,30 @@ class TestValidator(unittest.TestCase):
         output = "\n".join(errors)
         self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
 
+    def test_nested_or_results(self, mock_out, mock_err):
+        results = list(Schema(Or(str, dict)).validate('progress'))
+        self.assertEqual([result.status for result in results], [True])
+
+        validator = Schema(Or([Or(str, dict)], dict))
+        self.assertEqual(validator(['progress', {'checkpoint': 'fast'}]), [])
+        self.assertTrue(validator(['progress', 42]))
+        self.assertTrue(Schema(Or([int], dict))([1, 'invalid']))
+        self.assertTrue(Schema(Or(Directory(), str))(42))
+
+    def test_basebackup_options(self, mock_out, mock_err):
+        for section in ('postgresql', 'bootstrap.dcs.postgresql'):
+            for options, valid in (({'checkpoint': 'fast'}, True), ({}, True),
+                                   (['progress', {'checkpoint': 'fast'}], True),
+                                   ([], False), (42, False), ([42], False), (['progress', 42], False)):
+                with self.subTest(section=section, options=options):
+                    config_copy = copy.deepcopy(config)
+                    postgresql = (config_copy['postgresql'] if section == 'postgresql'
+                                  else config_copy['bootstrap']['dcs'].setdefault('postgresql', {}))
+                    postgresql['basebackup'] = options
+                    errors = schema(config_copy)
+                    self.assertEqual(valid, not any(error.startswith(section + '.basebackup') for error in errors),
+                                     errors)
+
     def test_bin_dir_is_file(self, mock_out, mock_err):
         files.append(config["postgresql"]["data_dir"])
         files.append(config["postgresql"]["bin_dir"])

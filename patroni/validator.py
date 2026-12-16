@@ -963,6 +963,8 @@ class Schema(object):
                     break
                 max_level = v.level
                 yield Result(v.status, v.error, path=v.path, level=v.level, data=v.data)
+        else:
+            yield Result(True, data=self.data)
 
     def _data_key(self, key: Union[str, Optional, Or, AtMostOne]) -> Iterator[str]:
         """Map a key from the ``validator`` dictionary to the corresponding key(s) in the ``data`` dictionary.
@@ -1313,7 +1315,7 @@ schema = Schema({
                 },
                 Optional("use_pg_rewind"): bool,
                 Optional("rewind"): [Or(str, dict)],
-                Optional("basebackup"): [Or(str, dict)],
+                Optional("basebackup"): Or([Or(str, dict)], dict),
                 Optional("pg_hba"): [str],
                 Optional("pg_ident"): [str],
                 Optional("pg_hosts"): [str],
@@ -1451,7 +1453,7 @@ schema = Schema({
         Optional("pg_ctl_timeout"): IntValidator(min=0, raise_assert=True),
         Optional("use_pg_rewind"): bool,
         Optional("rewind"): [Or(str, dict)],
-        Optional("basebackup"): [Or(str, dict)],
+        Optional("basebackup"): Or([Or(str, dict)], dict),
     },
     Optional("watchdog"): {
         Optional("mode"): validate_watchdog_mode,
