@@ -174,6 +174,17 @@ class TestConfig(unittest.TestCase):
                 env_config = Config._build_environment_configuration()
             self.assertEqual(env_config, {'zookeeper': {'hosts': ['host1:2181'], 'use_ssl': expected}})
 
+    def test_consul_service_parameters_from_environment(self):
+        with patch.dict('os.environ', {
+            'PATRONI_CONSUL_HOST': '127.0.0.1:8501',
+            'PATRONI_CONSUL_SERVICE_PARAMETERS': '{"meta": {"environment": "production"}, "kind": "connect-proxy"}',
+        }, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config, {'consul': {
+            'host': '127.0.0.1:8501',
+            'service_parameters': {'meta': {'environment': 'production'}, 'kind': 'connect-proxy'},
+        }})
+
     @patch('tempfile.mkstemp', Mock(return_value=[3000, 'blabla']))
     @patch('os.path.exists', Mock(return_value=True))
     @patch('os.remove', Mock(side_effect=IOError))

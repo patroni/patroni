@@ -115,6 +115,23 @@ Most of the parameters are optional, but you have to specify one of the **host**
 -  **service\_tags**: (optional) additional static tags to add to the Consul service apart from the role (``primary``/``replica``/``standby-leader``). By default an empty list is used.
 -  **service\_check\_interval**: (optional) how often to perform health check against registered url. Defaults to '5s'.
 -  **service\_check\_tls\_server\_name**: (optional) override SNI host when connecting via TLS, see also `consul agent check API reference <https://www.consul.io/api-docs/agent/check#tlsservername>`__.
+-  **service\_parameters**: (optional) mapping of additional parameters passed to Consul when registering the service. Supported keys are ``meta``, ``weights``, ``tagged_addresses``, ``connect``, ``kind``, ``proxy``, and ``locality``. See the `Consul service registration API <https://developer.hashicorp.com/consul/api-docs/agent/service#register-service>`__ for the expected structure of each parameter. By default no additional parameters are sent.
+
+For example, to attach metadata and a Connect sidecar service:
+
+.. code-block:: yaml
+
+    consul:
+      host: localhost:8500
+      register_service: true
+      service_parameters:
+        meta:
+          environment: production
+        weights:
+          Passing: 10
+          Warning: 1
+        connect:
+          sidecar_service: {}
 
 The ``token`` needs to have the following ACL permissions:
 

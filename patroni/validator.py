@@ -188,6 +188,42 @@ def validate_host_port(host_port: str, listen: bool = False, multiple_hosts: boo
     return True
 
 
+def validate_consul_service_parameters(value: Any) -> bool:
+    """Check if ``consul.service_parameters`` contains supported registration fields.
+
+    :param value: value of ``consul.service_parameters`` to be validated.
+
+    :returns: ``True`` if *value* is a mapping of supported parameters with valid types.
+
+    :raises:
+        :class:`~patroni.exceptions.ConfigParseError` if *value* contains unsupported parameters or invalid values.
+    """
+    if not isinstance(value, dict):
+        raise ConfigParseError('must be a mapping')
+    value = cast(Dict[str, Any], value)
+    for key, param in value.items():
+        if key not in CONSUL_SERVICE_PARAMETERS:
+            raise ConfigParseError("contains unsupported parameter '{0}'".format(key))
+        if key == 'kind':
+            if not isinstance(param, str):
+                raise ConfigParseError("'kind' must be a string")
+        elif not isinstance(param, dict):
+            raise ConfigParseError("'{0}' must be a mapping".format(key))
+    meta = value.get('meta')
+    if meta is not None:
+        for key, item in cast(Dict[Any, Any], meta).items():
+            if not isinstance(key, str) or not isinstance(item, str):
+                raise ConfigParseError("'meta' keys and values must be strings")
+    weights = value.get('weights')
+    if weights is not None:
+        for key, item in cast(Dict[str, Any], weights).items():
+            if key not in ('Passing', 'Warning'):
+                raise ConfigParseError("'weights' keys must be 'Passing' or 'Warning'")
+            if not isinstance(item, int) or isinstance(item, bool) or item < 0:
+                raise ConfigParseError("'weights' values must be non-negative integers")
+    return True
+
+
 def validate_consul_host(host: str, consul: Dict[str, Any]) -> bool:
     """Check if the Consul agent configured with ``consul.host`` is reachable.
 
@@ -1211,6 +1247,7 @@ class RealValidator(object):
 
 userattributes = {"username": "", Optional("password"): ""}
 available_dcs = [m.split(".")[-1] for m in dcs_modules()]
+CONSUL_SERVICE_PARAMETERS = ('meta', 'weights', 'tagged_addresses', 'connect', 'kind', 'proxy', 'locality')
 setattr(validate_host_port_list, 'expected_type', list)
 setattr(comma_separated_host_port, 'expected_type', str)
 setattr(validate_connect_address, 'expected_type', str)
@@ -1365,6 +1402,7 @@ schema = Schema({
             Optional("service_tags"): [str],
             Optional("service_check_interval"): str,
             Optional("service_check_tls_server_name"): str,
+            Optional("service_parameters"): validate_consul_service_parameters,
             Optional("consistency"): EnumValidator(('default', 'consistent', 'stale'),
                                                    case_sensitive=True, raise_assert=True)
         },
