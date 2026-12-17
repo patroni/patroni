@@ -516,6 +516,50 @@ class TestValidator(unittest.TestCase):
         # consul.host is not probed when consul.url is set, as the client takes the address from the URL
         self.assertEqual(consul_errors({'url': 'http://127.0.0.1:500', 'host': '127.0.0.1:500'}), [])
 
+    def test_consul_service_parameters(self, mock_out, mock_err):
+        from patroni.dcs.consul import CONSUL_SERVICE_PARAMETERS as consul_parameters
+        from patroni.validator import CONSUL_SERVICE_PARAMETERS as validator_parameters
+        self.assertEqual(consul_parameters, validator_parameters)
+
+        def consul_errors(service_parameters):
+            c = copy.deepcopy(config)
+            c['consul']['service_parameters'] = service_parameters
+            return [e for e in schema(c) if e.startswith('consul.')]
+
+        valid = {
+            'meta': {'environment': 'production'},
+            'weights': {'Passing': 10, 'Warning': 1},
+            'tagged_addresses': {'lan': '127.0.0.1'},
+            'connect': {'sidecar_service': {}},
+            'kind': 'connect-proxy',
+            'proxy': {'destination_service_name': 'web'},
+            'locality': {'region': 'us-west'},
+        }
+        self.assertEqual(consul_errors(valid), [])
+        self.assertEqual(consul_errors([]),
+                         ["consul.service_parameters [] didn't pass validation: must be a mapping"])
+        self.assertEqual(consul_errors({'service_id': 'foo'}),
+                         ["consul.service_parameters {'service_id': 'foo'} didn't pass validation: "
+                          "contains unsupported parameter 'service_id'"])
+        self.assertEqual(consul_errors({'kind': 1}),
+                         ["consul.service_parameters {'kind': 1} didn't pass validation: 'kind' must be a string"])
+        for meta in ({'environment': 1}, {1: 'production'}):
+            self.assertEqual(consul_errors({'meta': meta}),
+                             ["consul.service_parameters {0} didn't pass validation: "
+                              "'meta' keys and values must be strings".format({'meta': meta})])
+        self.assertEqual(consul_errors({'weights': {'passing': 10}}),
+                         ["consul.service_parameters {'weights': {'passing': 10}} didn't pass validation: "
+                          "'weights' keys must be 'Passing' or 'Warning'"])
+        for weight in (-1, True):
+            self.assertEqual(
+                consul_errors({'weights': {'Passing': weight}}),
+                ["consul.service_parameters {0} didn't pass validation: "
+                 "'weights' values must be non-negative integers".format(
+                     {'weights': {'Passing': weight}})])
+        self.assertEqual(consul_errors({'connect': []}),
+                         ["consul.service_parameters {'connect': []} didn't pass validation: "
+                          "'connect' must be a mapping"])
+
     def test_with_section(self, mock_out, mock_err):
         def validate_equals_other(value, section):
             if value != section['other']:
