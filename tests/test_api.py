@@ -546,6 +546,11 @@ class TestRestApiHandler(unittest.TestCase):
         for value in ('-1', 'abc'):
             self.assertTrue(send_request(base + value + '\n\n{}').startswith(b'HTTP/1.0 400'), value)
 
+        # an unparsable value on reload falls back to the default instead of raising
+        server = MockRestApiServer(Mock(), '', config)
+        server.reload_config(dict(config, max_request_body_size='abc'))
+        self.assertEqual(server.max_request_body_size, 1048576)
+
     @patch.object(MockPatroni, 'dcs')
     def test_do_PUT_config(self, mock_dcs):
         mock_dcs.get_cluster.return_value.config = ClusterConfig.from_node(1, '{}')

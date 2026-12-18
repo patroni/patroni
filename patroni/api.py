@@ -812,8 +812,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
         if content_length < 0:
             return self.send_error(400)
         if content_length > self.server.max_request_body_size:
-            # send_error() only sends the Connection header; the body is not read, so the connection must be closed.
-            self.close_connection = True
+            # send_error() sends "Connection: close", which also closes the connection, so the unread body is dropped.
             return self.send_error(413)
         try:
             if content_length == 0 and body_is_optional:
@@ -2168,9 +2167,10 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.__access_policy = _AccessPolicy(
             allowlist, bool(config.get('allowlist_include_members')), auth_key,
             self.__protocol == 'https' and ssl_options.get('verify_client') in ('required', 'optional'))
-        self.__handshake_timeout = self._parse_timeout(config, 'handshake_timeout', 2)
-        self.request_timeout = self._parse_timeout(config, 'request_timeout', 5)
-        self.max_request_body_size = max(1024, int(config.get('max_request_body_size', DEFAULT_MAX_REQUEST_BODY_SIZE)))
+        self.__handshake_timeout = self._parse_int(config, 'handshake_timeout', 2)
+        self.request_timeout = self._parse_int(config, 'request_timeout', 5)
+        self.max_request_body_size = self._parse_int(config, 'max_request_body_size', DEFAULT_MAX_REQUEST_BODY_SIZE,
+                                                     minimum=1024)
         self.http_extra_headers = http_extra_headers
         if restart:
             self.start()
@@ -2185,17 +2185,18 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.server_header = self.construct_server_tokens(config.get('server_tokens', 'original'))
 
     @staticmethod
-    def _parse_timeout(config: Dict[str, Any], name: str, default: int) -> int:
-        """Get the value of the *name* timeout, in seconds.
+    def _parse_int(config: Dict[str, Any], name: str, default: int, minimum: int = 1) -> int:
+        """Get an integer value of the *name* setting from the ``restapi`` configuration section.
 
         :param config: dictionary representing values under the ``restapi`` configuration section.
-        :param name: name of the timeout setting in *config*.
+        :param name: name of the setting in *config*.
         :param default: value to be used if *name* is absent or invalid.
+        :param minimum: lowest value that is accepted; smaller values are raised to it.
 
-        :returns: value of ``restapi.<name>``, never below one second.
+        :returns: value of ``restapi.<name>``, never below *minimum*, or *default* if it cannot be parsed.
         """
         try:
-            return max(1, int(config.get(name, default)))
+            return max(minimum, int(config.get(name, default)))
         except Exception as e:
             logger.warning('Failed to parse restapi.%s value "%s": %r', name, config.get(name), e)
             return default
