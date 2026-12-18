@@ -12,6 +12,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import time
@@ -35,6 +36,9 @@ from .utils import cluster_as_json, deep_compare, enable_keepalive, getaddrinfo,
     parse_int, patch_config, Retry, RetryFailedError, split_host_port, tzutc, uri
 
 logger = logging.getLogger(__name__)
+
+_CONTENT_LENGTH_RE = re.compile(r'[0-9]+')
+DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576
 
 
 def check_access(*args: Any, **kwargs: Any) -> Callable[..., Any]:
@@ -803,8 +807,21 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         if 'content-length' not in self.headers:
             return self.send_error(411) if not body_is_optional else {}
+        raw_length = (self.headers.get('content-length') or '0').strip()
+        if not _CONTENT_LENGTH_RE.fullmatch(raw_length):
+            logger.debug('Invalid Content-Length header received: %r', raw_length)
+            # The body length is unknown, so the unread bytes must not be parsed as the next request.
+            self.close_connection = True
+            return self.send_error(400)
         try:
-            content_length = int(self.headers.get('content-length') or 0)
+            content_length = int(raw_length)
+        except ValueError:  # Python refuses to convert absurdly long digit strings; such a body is over any limit
+            content_length = self.server.max_request_body_size + 1
+        if content_length > self.server.max_request_body_size:
+            # Do not read the body and do not keep the connection: the unread data must not be parsed as a request.
+            self.close_connection = True
+            return self.send_error(413)
+        try:
             if content_length == 0 and body_is_optional:
                 return {}
             request = json.loads(self.rfile.read(content_length).decode('utf-8'))
@@ -1632,6 +1649,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.__started = False
         self.request_queue_size = int(config.get('request_queue_size', 5))
         self.request_timeout: int = 5
+        self.max_request_body_size: int = DEFAULT_MAX_REQUEST_BODY_SIZE
         try:
             thread_pool_size = max(5, int(config.get('thread_pool_size', 5)))
         except Exception as e:
@@ -2158,6 +2176,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
             self.__protocol == 'https' and ssl_options.get('verify_client') in ('required', 'optional'))
         self.__handshake_timeout = self._parse_timeout(config, 'handshake_timeout', 2)
         self.request_timeout = self._parse_timeout(config, 'request_timeout', 5)
+        self.max_request_body_size = self._parse_body_limit(config)
         self.http_extra_headers = http_extra_headers
         if restart:
             self.start()
@@ -2186,6 +2205,22 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         except Exception as e:
             logger.warning('Failed to parse restapi.%s value "%s": %r', name, config.get(name), e)
             return default
+
+    @staticmethod
+    def _parse_body_limit(config: Dict[str, Any]) -> int:
+        """Get the maximum accepted size of a request body, in bytes.
+
+        :param config: dictionary representing values under the ``restapi`` configuration section.
+
+        :returns: value of ``restapi.max_request_body_size``, never below 1024 bytes, or the default if it is absent or
+            invalid.
+        """
+        try:
+            return max(1024, int(config.get('max_request_body_size', DEFAULT_MAX_REQUEST_BODY_SIZE)))
+        except Exception as e:
+            logger.warning('Failed to parse restapi.max_request_body_size value "%s": %r',
+                           config.get('max_request_body_size'), e)
+            return DEFAULT_MAX_REQUEST_BODY_SIZE
 
     def handle_error(self, request: Union[socket.socket, Tuple[bytes, socket.socket]],
                      client_address: Tuple[str, int]) -> None:

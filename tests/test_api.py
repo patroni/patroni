@@ -195,6 +195,31 @@ class MockRequest(object):
         pass
 
 
+class CapturingRequest(MockRequest):
+    """A :class:`MockRequest` that also records everything the handler sends back."""
+
+    def __init__(self, request):
+        super(CapturingRequest, self).__init__(request)
+        self.sent = b''
+
+    def sendall(self, data, *args, **kwargs):
+        self.sent += bytes(data)
+
+
+def send_request(request, config=None):
+    """Run *request* through :class:`RestApiHandler` and return the raw response bytes."""
+    holder = {}
+    real = CapturingRequest
+
+    def factory(req):
+        holder['r'] = real(req)
+        return holder['r']
+
+    with patch(__name__ + '.MockRequest', factory):
+        MockRestApiServer(RestApiHandler, request, config)
+    return holder['r'].sent
+
+
 class MockRestApiServer(RestApiServer):
 
     def __init__(self, Handler, request, config=None):
@@ -497,6 +522,37 @@ class TestRestApiHandler(unittest.TestCase):
         MockRestApiServer(RestApiHandler, request)
         mock_dcs.get_cluster.return_value.config = None
         MockRestApiServer(RestApiHandler, request)
+
+    @patch.object(MockPatroni, 'dcs')
+    def test_request_body_limit(self, mock_dcs):
+        mock_dcs.get_cluster.return_value.config = ClusterConfig.from_node(1, '{}')
+        base = 'PUT /config HTTP/1.0' + self._authorization + '\nContent-Length: '
+        body = '{"a": "' + 'x' * 1091 + '"}'
+        self.assertEqual(len(body), 1100)
+        config = {'listen': '127.0.0.1:8008', 'auth': 'test:test', 'max_request_body_size': len(body)}
+        self.assertTrue(send_request(base + str(len(body)) + '\n\n' + body, config).startswith(b'HTTP/1.0 200'))
+        config['max_request_body_size'] = len(body) - 1  # the limit is one byte below the body size
+        out = send_request(base + str(len(body)) + '\n\n' + body, config)
+        self.assertTrue(out.startswith(b'HTTP/1.0 413'), out[:40])
+        self.assertIn(b'Connection: close', out)
+
+    @patch.object(MockPatroni, 'dcs')
+    def test_request_body_default_limit(self, mock_dcs):
+        base = 'PUT /config HTTP/1.0' + self._authorization + '\nContent-Length: '
+        self.assertTrue(send_request(base + '1048577\n\n').startswith(b'HTTP/1.0 413'))
+        self.assertTrue(send_request(base + '9' * 5000 + '\n\n').startswith(b'HTTP/1.0 413'))
+
+    def test_invalid_content_length(self):
+        base = 'PUT /config HTTP/1.0' + self._authorization + '\nContent-Length: '
+        for value in ('-1', 'abc', '1_0', '+5', '\u00b2', '1.5', '0x10'):
+            out = send_request(base + value + '\n\n{}')
+            self.assertTrue(out.startswith(b'HTTP/1.0 400'), (value, out[:40]))
+
+    def test_request_body_limit_setting(self):
+        for value, expected in ((5000, 5000), (10, 1024), ('abc', 1048576), (None, 1048576)):
+            config = {} if value is None else {'max_request_body_size': value}
+            with patch('patroni.api.logger.warning', Mock()):
+                self.assertEqual(RestApiServer._parse_body_limit(config), expected)
 
     @patch.object(MockPatroni, 'dcs')
     def test_do_PUT_config(self, mock_dcs):

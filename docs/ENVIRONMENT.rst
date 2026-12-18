@@ -227,6 +227,7 @@ REST API
 -  **PATRONI\_RESTAPI\_REQUEST\_QUEUE\_SIZE**: (optional): Sets request queue size for TCP socket used by Patroni REST API.  Once the queue is full, further requests get a "Connection denied" error. The default value is 5.
 -  **PATRONI\_RESTAPI\_HANDSHAKE\_TIMEOUT**: (optional): Maximum time in seconds a single client is given to complete the TLS handshake. Connections that do not complete it in time are closed. It only applies when ``PATRONI_RESTAPI_CERTFILE`` is set. The default value is 2.
 -  **PATRONI\_RESTAPI\_REQUEST\_TIMEOUT**: (optional): Maximum time in seconds a single client is given to send its request, and to read the response. Connections that stay silent for longer are closed. The default value is 5.
+-  **PATRONI\_RESTAPI\_MAX\_REQUEST\_BODY\_SIZE**: (optional): Maximum size in bytes of a request body accepted by the REST API. Larger requests get HTTP 413. The value must be at least 1024. The default value is 1048576 (1 MiB).
 -  **PATRONI\_RESTAPI\_SERVER\_TOKENS**: (optional) Configures the value of the ``Server`` HTTP header.  ``Original`` (default) will expose the original behaviour and display the BaseHTTP and Python versions, e.g. ``BaseHTTP/0.6 Python/3.12.3``. ``Minimal``: The header will contain only the Patroni version, e.g. ``Patroni/4.0.0``. ``ProductOnly``: The header will contain only the product name, e.g. ``Patroni``.
 
 .. warning::
