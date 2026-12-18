@@ -18,7 +18,7 @@ from .dcs import ClusterConfig
 from .exceptions import ConfigParseError
 from .file_perm import pg_perm
 from .postgresql.config import ConfigHandler
-from .postgresql.misc import PostgresqlRole
+from .postgresql.misc import fsync_dir, PostgresqlRole
 from .postgresql.mpp import get_mpp
 from .utils import deep_compare, parse_bool, parse_int, parse_real, patch_config
 from .validator import IntValidator, validate_name
@@ -256,9 +256,16 @@ class Config(object):
                 with os.fdopen(fd, 'w') as f:
                     fd = None
                     json.dump(self.dynamic_configuration, f)
+                    f.flush()
+                    os.fsync(f.fileno())
                 tmpfile = shutil.move(tmpfile, self._cache_file)
                 os.chmod(self._cache_file, pg_perm.file_create_mode)
                 self._cache_needs_saving = False
+                try:
+                    fsync_dir(self._data_dir)
+                except OSError as e:
+                    # The new file is already in place, only its directory entry may not be durable yet.
+                    logger.warning('Failed to fsync directory %s: %r', self._data_dir, e)
             except Exception:
                 logger.exception('Exception when saving file: %s', self._cache_file)
                 if fd:

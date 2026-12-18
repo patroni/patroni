@@ -181,6 +181,26 @@ class TestConfig(unittest.TestCase):
         with patch('os.fdopen', MagicMock()):
             self.config.save_cache()
 
+    @patch('shutil.move', Mock(return_value=None))
+    @patch('json.dump', Mock())
+    @patch('os.chmod', Mock())
+    @patch('tempfile.mkstemp', Mock(return_value=(99, 'foo/patroni.dynamic.json.tmp')))
+    @patch('patroni.config.fsync_dir')
+    @patch('os.fsync')
+    def test_save_cache_is_durable(self, mock_fsync, mock_fsync_dir):
+        self.config.set_dynamic_configuration({'ttl': 30, 'postgresql': {'foo': 'bar'}})
+        with patch('os.fdopen', MagicMock()):
+            self.config.save_cache()
+        mock_fsync.assert_called_once()
+        mock_fsync_dir.assert_called_once_with(self.config._data_dir)
+        # a failed directory fsync does not undo the save
+        self.config.set_dynamic_configuration({'ttl': 31, 'postgresql': {'foo': 'bar'}})
+        mock_fsync_dir.side_effect = OSError
+        with patch('os.fdopen', MagicMock()), patch('os.remove') as mock_remove:
+            self.config.save_cache()
+        mock_remove.assert_not_called()
+        self.assertFalse(self.config._cache_needs_saving)
+
     def test_standby_cluster_parameters(self):
         dynamic_configuration = {
             'standby_cluster': {
