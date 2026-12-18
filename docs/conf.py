@@ -70,9 +70,9 @@ extensions = [
 if pages_build:
     extensions.append('sphinx_multiversion')
     smv_tag_whitelist = r'^$'
-    smv_branch_whitelist = r'^REL_\d+_\d+$'
+    smv_branch_whitelist = r'^REL_(?:[4-9]|[1-9]\d+)_\d+$'
     smv_remote_whitelist = r'^origin$'
-    smv_released_pattern = r'^refs/remotes/origin/REL_\d+_\d+$'
+    smv_released_pattern = r'^refs/remotes/origin/REL_(?:[4-9]|[1-9]\d+)_\d+$'
     smv_outputdir_format = '{ref.name}'
     smv_prefer_remote_refs = True
 apidoc_module_dir = module_dir
