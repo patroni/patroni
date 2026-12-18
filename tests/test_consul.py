@@ -302,6 +302,82 @@ class TestConsul(unittest.TestCase):
         d['role'] = PostgresqlRole.PRIMARY
         self.assertTrue(self.c.update_service({}, d))
 
+    def test_update_service_parameters(self):
+        d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
+             'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
+        base_config = {'host': 'localhost:1', 'register_service': True,
+                       'service_parameters': {'meta': {'environment': 'production'},
+                                              'weights': {'Passing': 10, 'Warning': 1},
+                                              'connect': {'sidecar_service': {}}}}
+        reload_config = {'consul': base_config, 'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
+
+        # Without service_parameters the registration payload keeps only Patroni-managed fields
+        with patch.object(Agent.Service, 'register', return_value=True) as mock_register:
+            self.assertTrue(self.c.update_service(d, d, force=True))
+            self.assertEqual(set(mock_register.call_args[1]),
+                             {'service_id', 'address', 'port', 'check', 'tags'})
+
+        self.c.reload_config(reload_config)
+        with patch.object(Agent.Service, 'register', return_value=True) as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            mock_register.assert_called_once()
+            kwargs = mock_register.call_args[1]
+            self.assertEqual(kwargs['service_id'], 'test/postgresql1')
+            self.assertEqual(kwargs['address'], 'c')
+            self.assertEqual(kwargs['port'], 5432)
+            self.assertEqual(kwargs['tags'], ['replica'])
+            self.assertEqual(kwargs['meta'], {'environment': 'production'})
+            self.assertEqual(kwargs['weights'], {'Passing': 10, 'Warning': 1})
+            self.assertEqual(kwargs['connect'], {'sidecar_service': {}})
+
+        # Unchanged parameters do not trigger re-registration
+        with patch.object(Agent.Service, 'register', return_value=True) as mock_register:
+            self.assertIsNone(self.c.update_service(d, d))
+            mock_register.assert_not_called()
+
+        # Same parameters with another key order do not trigger re-registration
+        base_config['service_parameters'] = {'connect': {'sidecar_service': {}},
+                                             'weights': {'Warning': 1, 'Passing': 10},
+                                             'meta': {'environment': 'production'}}
+        self.c.reload_config(reload_config)
+        with patch.object(Agent.Service, 'register', return_value=True) as mock_register:
+            self.assertIsNone(self.c.update_service(d, d))
+            mock_register.assert_not_called()
+
+        # Changed parameters trigger re-registration
+        base_config['service_parameters'] = {'meta': {'environment': 'staging'}}
+        self.c.reload_config(reload_config)
+        with patch.object(Agent.Service, 'register', return_value=True) as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            kwargs = mock_register.call_args[1]
+            self.assertEqual(kwargs['meta'], {'environment': 'staging'})
+            self.assertNotIn('connect', kwargs)
+            self.assertNotIn('weights', kwargs)
+
+        # Disallowed parameters never override or reach the Consul registration
+        base_config['service_parameters'] = {'meta': {'environment': 'production'}, 'service_id': 'other',
+                                             'address': 'evil', 'port': 9999, 'tags': ['evil'], 'check': {},
+                                             'token': 'secret', 'enable_tag_override': True, 'socket_path': '/tmp/s'}
+        self.c.reload_config(reload_config)
+        with patch.object(Agent.Service, 'register', return_value=True) as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            kwargs = mock_register.call_args[1]
+            self.assertEqual(kwargs['service_id'], 'test/postgresql1')
+            self.assertEqual(kwargs['address'], 'c')
+            self.assertEqual(kwargs['port'], 5432)
+            self.assertEqual(kwargs['tags'], ['replica'])
+            self.assertEqual(kwargs['meta'], {'environment': 'production'})
+            for key in ('token', 'enable_tag_override', 'socket_path'):
+                self.assertNotIn(key, kwargs)
+
+        # A non-mapping value is ignored
+        base_config['service_parameters'] = []
+        self.c.reload_config(reload_config)
+        with patch.object(Agent.Service, 'register', return_value=True) as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            self.assertEqual(set(mock_register.call_args[1]),
+                             {'service_id', 'address', 'port', 'check', 'tags'})
+
     @patch.object(KV, 'put', Mock(side_effect=ConsulException))
     def test_reload_config(self):
         self.assertEqual([], self.c._service_tags)
