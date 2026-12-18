@@ -1,4 +1,9 @@
+import os
 import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
 
 from unittest.mock import Mock, patch
@@ -26,6 +31,37 @@ class TestCancellableSubprocess(unittest.TestCase):
         self.c._kill_children()
         self.c._process_children[0].kill.side_effect = psutil.NoSuchProcess(123)
         self.c._kill_children()
+
+    def test_cancel_kills_children_of_a_parent_that_exits_on_sigterm(self):
+        # The parent starts a long running child and exits on SIGTERM without stopping it,
+        # the way a wrapper around pgbackrest can. The child must not outlive cancel().
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = os.path.join(tmp, 'child.pid')
+            script = ('import subprocess, sys, time\n'
+                      'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+                      'open(sys.argv[1], "w").write(str(child.pid))\n'
+                      'time.sleep(60)\n')
+            result = []
+            child = None
+            thread = threading.Thread(target=lambda: result.append(
+                self.c.call([sys.executable, '-c', script, pid_file], close_fds=True)))
+            thread.start()
+            try:
+                for _ in range(100):
+                    if os.path.exists(pid_file) and os.path.getsize(pid_file):
+                        break
+                    time.sleep(0.1)
+                with open(pid_file) as f:
+                    child = psutil.Process(int(f.read()))
+                self.c.cancel()
+                thread.join(30)
+                self.assertFalse(thread.is_alive())
+                gone, alive = psutil.wait_procs([child], timeout=5)
+                self.assertEqual(alive, [], 'the child of the cancelled process is still running')
+            finally:
+                thread.join(1)
+                if child is not None and child.is_running():
+                    child.kill()
 
     @patch('patroni.postgresql.cancellable.polling_loop', Mock(return_value=[0, 0]))
     def test_cancel(self):
