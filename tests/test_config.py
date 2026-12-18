@@ -107,6 +107,11 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(config.reload_local_configuration())
             self.assertIsNone(config.reload_local_configuration())
 
+    def test_restapi_max_request_body_size_from_environment(self):
+        with patch.dict('os.environ', {'PATRONI_RESTAPI_MAX_REQUEST_BODY_SIZE': '4096'}, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config['restapi']['max_request_body_size'], 4096)
+
     def test_etcd_auth_from_environment_without_other_etcd_settings(self):
         """Credentials-only PATRONI_ETCD(3)_USERNAME/PASSWORD must reach the config."""
         for dcs in ('etcd', 'etcd3'):

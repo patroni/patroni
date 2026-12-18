@@ -1293,6 +1293,7 @@ schema = Schema({
         Optional("request_queue_size"): IntValidator(min=0, max=4096, expected_type=int, raise_assert=True),
         Optional("handshake_timeout"): IntValidator(min=1, expected_type=int, raise_assert=True),
         Optional("request_timeout"): IntValidator(min=1, expected_type=int, raise_assert=True),
+        Optional("max_request_body_size"): IntValidator(min=1024, expected_type=int, raise_assert=True),
         Optional("server_tokens"): EnumValidator(('minimal', 'productonly', 'original'),
                                                  case_sensitive=False, raise_assert=True)
     },
