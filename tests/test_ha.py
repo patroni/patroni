@@ -30,7 +30,7 @@ from patroni.thread_pool import PatroniThreadPoolExecutor
 from patroni.utils import SyncCrossSiteMode, tzutc
 from patroni.watchdog import Watchdog
 
-from . import MockPostmaster, PostgresInit, psycopg_connect, requests_get
+from . import mock_available_gucs, MockPostmaster, PostgresInit, psycopg_connect, requests_get
 from .test_etcd import etcd_read, etcd_write, socket_getaddrinfo
 from .test_sync import checkpointer_jobs
 
@@ -212,6 +212,7 @@ def run_async(self, action, func, args=()):
 @patch.object(ConfigHandler, 'write_pgpass', Mock(return_value={}))
 @patch.object(ConfigHandler, 'write_recovery_conf', Mock())
 @patch.object(ConfigHandler, 'write_postgresql_conf', Mock())
+@patch.object(Postgresql, 'available_gucs', mock_available_gucs)
 @patch.object(Postgresql, 'query', Mock())
 @patch.object(Postgresql, 'checkpoint', Mock())
 @patch.object(CancellableSubprocess, 'call', Mock(return_value=0))
