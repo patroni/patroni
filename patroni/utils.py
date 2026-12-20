@@ -892,8 +892,14 @@ def split_host_port(value: str, default_port: Optional[int]) -> Tuple[str, int]:
 
         >>> split_host_port('127.0.0.1,www.mydomain.com,[fe80:0:0:0:213:72ff:fe3c:21bf], 0:0:0:0:0:0:0:0:5400', 5432)
         ('127.0.0.1,www.mydomain.com,fe80:0:0:0:213:72ff:fe3c:21bf,0:0:0:0:0:0:0:0', 5400)
+
+        >>> split_host_port('[::1]', 5432)
+        ('::1', 5432)
     """
     t = value.rsplit(':', 1)
+    # A ``:`` inside square brackets belongs to an IPv6 address, so there is no port in *value*
+    if ']' in t[-1]:
+        t = [value]
     # If *value* contains ``:`` we consider it to be an IPv6 address, so we attempt to remove possible square brackets
     if ':' in t[0]:
         t[0] = ','.join([h.strip().strip('[]') for h in t[0].split(',')])

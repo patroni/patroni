@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from patroni.exceptions import PatroniException
 from patroni.utils import apply_keepalive_limit, enable_keepalive, get_major_version, \
     get_postgres_version, getaddrinfo, keepalive_libpq_params, parse_int, polling_loop, \
-    process_user_options, Retry, RetryFailedError, unquote, validate_directory
+    process_user_options, Retry, RetryFailedError, split_host_port, unquote, validate_directory
 
 
 class TestUtils(unittest.TestCase):
@@ -203,6 +203,14 @@ class TestUtils(unittest.TestCase):
             mock_getaddrinfo.assert_called_once_with('localhost', 5432, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
         with patch('socket.getaddrinfo', Mock(side_effect=socket.gaierror)):
             self.assertRaises(socket.gaierror, getaddrinfo, 'localhost', 5432)
+
+    def test_split_host_port(self):
+        self.assertEqual(split_host_port('127.0.0.1', 5432), ('127.0.0.1', 5432))
+        self.assertEqual(split_host_port('127.0.0.1:5400', 5432), ('127.0.0.1', 5400))
+        self.assertEqual(split_host_port('[::1]:5400', 5432), ('::1', 5400))
+        self.assertEqual(split_host_port('[::1]', 5432), ('::1', 5432))
+        self.assertEqual(split_host_port('127.0.0.1,[::1]', 5432), ('127.0.0.1,::1', 5432))
+        self.assertEqual(split_host_port('[::1],127.0.0.1', 5432), ('::1,127.0.0.1', 5432))
 
 
 @patch('time.sleep', Mock())
