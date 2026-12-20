@@ -132,7 +132,8 @@ class Enum(_Transformable):
 class EnumBool(Enum):
 
     def transform(self, name: str, value: Optional[Any]) -> Optional[Any]:
-        if parse_bool(value) is not None:
+        # PostgreSQL accepts only whole words here, prefixes are valid only for bool parameters
+        if str(value).lower() in ('on', 'off', 'true', 'false', 'yes', 'no', '1', '0'):
             return value
         return super(EnumBool, self).transform(name, value)
 

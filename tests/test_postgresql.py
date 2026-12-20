@@ -1091,7 +1091,7 @@ class TestPostgresql(BaseTestPostgresql):
         with patch('patroni.postgresql.Postgresql._query', Mock(side_effect=[GET_PG_SETTINGS_RESULT, Exception])):
             # Invalid values, just to increase silly coverage in postgresql.validator.
             # One day we will have proper tests there.
-            config['parameters']['autovacuum'] = 'of'  # Bool.transform()
+            config['parameters']['autovacuum'] = 'o'  # Bool.transform()
             config['parameters']['vacuum_cost_limit'] = 'smth'  # Number.transform()
             self.p.reload_config(config, True)
             self.assertEqual(mock_warning.call_args_list[-1][0][0], 'Exception %r when running query')
@@ -1349,7 +1349,10 @@ class TestPostgresql(BaseTestPostgresql):
         self.assertRaises(PostgresConnectionException, self.p.received_timeline)
 
     def test__write_recovery_params(self):
-        self.p.config._write_recovery_params(Mock(), {'pause_at_recovery_target': 'false'})
+        for value in ('false', 'f'):
+            mock_fd = Mock()
+            self.p.config._write_recovery_params(mock_fd, {'pause_at_recovery_target': value})
+            mock_fd.write_param.assert_called_once_with('recovery_target_action', 'promote')
         with patch.object(Postgresql, 'major_version', PropertyMock(return_value=90400)):
             self.p.config._write_recovery_params(Mock(), {'recovery_target_action': 'PROMOTE'})
 
@@ -1370,6 +1373,7 @@ class TestPostgresql(BaseTestPostgresql):
             ("restrict_nonsystem_relation_kind", 'view', 160005),
             ('fork_specific_param', 'no_validation_file', 170001),
             ('compute_query_id', 'regress', 140003),
+            ('autovacuum', 'f', 140003),
         )
         for i in not_none_values:
             self.assertIsNotNone(
@@ -1381,6 +1385,8 @@ class TestPostgresql(BaseTestPostgresql):
             ("allow_in_place_tablespaces", 'true', 130005, True),
             ("restrict_nonsystem_relation_kind", 'view', 160001, True),
             ('compute_query_id', 'regress', 140002, False),
+            ('compute_query_id', 'f', 140003, False),  # enum parameters don't accept prefixes of boolean values
+            ('autovacuum', 'o', 140003, False),
         )
         for i in none_values:
             self.assertIsNone(

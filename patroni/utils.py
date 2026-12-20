@@ -185,9 +185,13 @@ def parse_bool(value: Any) -> Optional[bool]:
 
     .. note::
 
-        The parsing is case-insensitive, and takes into consideration these values:
-            * ``on``, ``true``, ``yes``, and ``1`` as ``True``.
-            * ``off``, ``false``, ``no``, and ``0`` as ``False``.
+        Like PostgreSQL, the parsing is case-insensitive, and takes into consideration these values:
+            * ``on``, ``1``, and unambiguous prefixes of ``true`` and ``yes`` as ``True``.
+            * ``off``, ``0``, and unambiguous prefixes of ``false``, ``no``, and ``off`` (at least ``of``) as
+              ``False``.
+
+        PostgreSQL doesn't accept prefixes for ``enum`` parameters with boolean aliases, these are validated by
+        :class:`~patroni.postgresql.validator.EnumBool`.
 
     :param value: value to be parsed to :class:`bool`.
 
@@ -201,12 +205,16 @@ def parse_bool(value: Any) -> Optional[bool]:
         >>> parse_bool('off')
         False
 
-        >>> parse_bool('foo')
+        >>> parse_bool('T'), parse_bool('ye'), parse_bool('fals'), parse_bool('n'), parse_bool('of')
+        (True, True, False, False, False)
+
+        >>> parse_bool('foo'), parse_bool('o'), parse_bool(''), parse_bool('truee'), parse_bool(' on')
+        (None, None, None, None, None)
     """
     value = str(value).lower()
-    if value in ('on', 'true', 'yes', '1'):
+    if value and ('true'.startswith(value) or 'yes'.startswith(value) or value in ('on', '1')):
         return True
-    if value in ('off', 'false', 'no', '0'):
+    if value and ('false'.startswith(value) or 'no'.startswith(value) or value in ('of', 'off', '0')):
         return False
 
 
