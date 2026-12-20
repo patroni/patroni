@@ -27,7 +27,7 @@ from patroni.file_perm import pg_perm
 from patroni.postgresql import PgIsReadyStatus, Postgresql
 from patroni.postgresql.bootstrap import Bootstrap
 from patroni.postgresql.callback_executor import CallbackAction
-from patroni.postgresql.config import _false_validator, ConfigHandler, ConfigWriter, get_param_diff
+from patroni.postgresql.config import _conninfo_dsn_parse, _false_validator, ConfigHandler, ConfigWriter, get_param_diff
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.postgresql.postmaster import PostmasterProcess
 from patroni.postgresql.validator import _get_postgres_guc_validators, _load_postgres_gucs_validators, \
@@ -1658,6 +1658,13 @@ class TestPostgresql2(BaseTestPostgresql):
         params = self.p.config.primary_conninfo_params(remote_member)
         self.assertEqual(params['application_name'], 'standby_cluster')
 
+        # empty values are dropped, defaults still apply
+        conn_kwargs = {'host': 'remote.example', 'sslmode': '', 'sslrootcert': ''}
+        remote_member = RemoteMember('remote', {'conn_kwargs': conn_kwargs})
+        params = self.p.config.primary_conninfo_params(remote_member)
+        self.assertNotIn('sslrootcert', params)
+        self.assertEqual(params['sslmode'], 'prefer')
+
     def test_cluster_info_query(self):
         self.assertIn('diff(pg_catalog.pg_current_wal_flush_lsn(', self.p.cluster_info_query)
         self.assertIn('WHERE NOT temporary', self.p.cluster_info_query)
@@ -1710,6 +1717,15 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertEqual(self.p.config.format_dsn(params),
                          'host=1 port=2 sslpassword=pwd sslcrldir=/ gssencmode=prefer channel_binding=prefer '
                          'target_session_attrs=read-write sslnegotiation=postgres tcp_user_timeout=30000')
+
+        # values that need to be escaped, the result must be the same after parsing; empty values are skipped
+        self.p._major_version = 90600
+        params = {'user': "it's", 'password': '', 'host': '1', 'sslcert': 'a b',
+                  'sslkey': 'a\tb\nc\r', 'sslcrl': 'a\\b'}
+        dsn = self.p.config.format_dsn(params)
+        self.assertEqual(dsn, "user=it\\'s host=1 sslcert=a\\ b sslkey=a\\\tb\\\nc\\\r sslcrl=a\\\\b")
+        del params['password']
+        self.assertEqual(_conninfo_dsn_parse(dsn), params)
 
     def test_keepalive_params(self):
         self.p.config._config.update(ttl=60, loop_wait=5, retry_timeout=10)
