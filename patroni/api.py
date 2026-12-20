@@ -31,7 +31,7 @@ from .exceptions import PostgresConnectionException, PostgresException
 from .interrupt import Interrupter, interruptible_call, interruptible_reader, interruptible_writer, RequestInterrupted
 from .postgresql.misc import postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .thread_pool import PatroniThreadPoolExecutor
-from .utils import cluster_as_json, deep_compare, enable_keepalive, getaddrinfo, parse_bool, \
+from .utils import cluster_as_json, deep_compare, enable_keepalive, escape_control_chars, getaddrinfo, parse_bool, \
     parse_int, patch_config, Retry, RetryFailedError, split_host_port, tzutc, uri
 
 logger = logging.getLogger(__name__)
@@ -151,14 +151,14 @@ class RestApiHandler(BaseHTTPRequestHandler):
         self.wfile.write('{0} {1} {2}\r\n\r\n'.format(self.protocol_version, status_code, message).encode('utf-8'))
         self.log_request(status_code)
 
-    def write_response(self, status_code: int, body: str, content_type: str = 'text/html',
+    def write_response(self, status_code: int, body: str, content_type: str = 'text/plain; charset=utf-8',
                        headers: Optional[Dict[str, str]] = None) -> None:
         """Write an HTTP response.
 
         .. note::
             Besides ``Content-Type`` header, and the HTTP headers passed through *headers*, this function will also
             write the HTTP headers defined through ``restapi.http_extra_headers`` and ``restapi.https_extra_headers``
-            from Patroni configuration.
+            from Patroni configuration, and ``X-Content-Type-Options: nosniff`` unless one of them sets it.
 
         :param status_code: response HTTP status code.
         :param body: response body.
@@ -167,12 +167,13 @@ class RestApiHandler(BaseHTTPRequestHandler):
             the corresponding value is the value for the header in the response.
         """
         self.send_response(status_code)
-        headers = headers or {}
+        headers = dict(headers or {})
         if content_type:
             headers['Content-Type'] = content_type
+        headers.update(self.server.http_extra_headers or {})
+        if 'x-content-type-options' not in {name.lower() for name in headers}:
+            headers['X-Content-Type-Options'] = 'nosniff'
         for name, value in headers.items():
-            self.send_header(name, value)
-        for name, value in (self.server.http_extra_headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body.encode('utf-8'))
@@ -1262,7 +1263,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
         config = global_config.from_cluster(cluster)
 
         logger.info("received %s request with leader=%s candidate=%s site=%s scheduled_at=%s",
-                    action, leader, candidate, site, scheduled_at)
+                    action, *map(escape_control_chars, (leader, candidate, site, scheduled_at)))
 
         if action == 'failover' and not candidate:
             data = 'Failover could be performed only to a specific candidate'
@@ -1551,11 +1552,14 @@ class RestApiHandler(BaseHTTPRequestHandler):
 
         Additionally, to *format*, the log entry contains the client IP address and the current latency of the request.
 
+        Control characters in the resulting message are escaped, so that client-controlled data cannot forge log lines.
+
         :param format: printf-style format string message to be logged.
         :param args: arguments to be applied as inputs to *format*.
         """
         latency = 1000.0 * (time.monotonic() - self.__start_time)
-        logger.debug("API thread: %s - - %s latency: %0.3f ms", self.client_address[0], format % args, latency)
+        message = escape_control_chars(format % args)
+        logger.debug("API thread: %s - - %s latency: %0.3f ms", self.client_address[0], message, latency)
 
 
 class _AccessPolicy(NamedTuple):

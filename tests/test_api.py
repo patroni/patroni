@@ -498,6 +498,26 @@ class TestRestApiHandler(unittest.TestCase):
         mock_dcs.get_cluster.return_value.config = None
         MockRestApiServer(RestApiHandler, request)
 
+    def test_response_headers(self):
+        with patch.object(RestApiHandler, 'send_header', autospec=True) as send_header:
+            MockRestApiServer(RestApiHandler, 'PUT /config HTTP/1.0\nContent-Length: 2\n\n{}')  # 401
+        headers = [call.args[1:] for call in send_header.call_args_list]
+        self.assertIn(('Content-Type', 'text/plain; charset=utf-8'), headers)
+        self.assertEqual(headers.count(('X-Content-Type-Options', 'nosniff')), 1)
+
+    @patch.object(MockPatroni, 'dcs')
+    def test_log_escaping(self, mock_dcs):
+        body = json.dumps({'leader': 'a\nFAKE LOG LINE', 'candidate': 'b\x1b[31m'})
+        request = 'POST /failover HTTP/1.0' + self._authorization + '\nContent-Length: '
+        request += str(len(body)) + '\n\n' + body
+        with self.assertLogs('patroni.api', level='DEBUG') as logs:
+            MockRestApiServer(RestApiHandler, request)
+        messages = [r.getMessage() for r in logs.records]
+        self.assertTrue(any('a\\x0aFAKE LOG LINE' in m for m in messages))
+        for message in messages:
+            self.assertNotIn('\n', message)
+            self.assertNotIn('\x1b', message)
+
     @patch.object(MockPatroni, 'dcs')
     def test_do_PUT_config(self, mock_dcs):
         mock_dcs.get_cluster.return_value.config = ClusterConfig.from_node(1, '{}')

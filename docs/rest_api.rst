@@ -14,6 +14,9 @@ A connection can close without a response if the server still needs to read the 
 sent it in full. If a handler detects the interruption after parsing the headers but before dispatch, it attempts
 to send HTTP status code **503**. Any response write that would block after interruption is abandoned.
 
+Unless an endpoint returns JSON, responses are sent as ``text/plain; charset=utf-8``. Responses
+also carry ``X-Content-Type-Options: nosniff`` (unless set through the extra headers), so that browsers do not try to guess the content type.
+
 Health check endpoints
 ----------------------
 For all health check ``GET`` requests Patroni returns a JSON document with the status of the node, along with the HTTP status code. If you don't want or don't need the JSON document, you might consider using the ``HEAD`` or ``OPTIONS`` method instead of ``GET``.

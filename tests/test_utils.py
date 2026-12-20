@@ -5,12 +5,17 @@ import unittest
 from unittest.mock import Mock, patch
 
 from patroni.exceptions import PatroniException
-from patroni.utils import apply_keepalive_limit, enable_keepalive, get_major_version, \
+from patroni.utils import apply_keepalive_limit, enable_keepalive, escape_control_chars, get_major_version, \
     get_postgres_version, getaddrinfo, keepalive_libpq_params, parse_int, polling_loop, \
     process_user_options, Retry, RetryFailedError, unquote, validate_directory
 
 
 class TestUtils(unittest.TestCase):
+
+    def test_escape_control_chars(self):
+        self.assertEqual(escape_control_chars('a\r\nb\x1b[0m\x7f'), 'a\\x0d\\x0ab\\x1b[0m\\x7f')
+        self.assertEqual(escape_control_chars('caf\u00e9'), 'caf\u00e9')
+        self.assertEqual(escape_control_chars(5), 5)
 
     def test_parse_int_overflow(self):
         self.assertIsNone(parse_int('1e999'))

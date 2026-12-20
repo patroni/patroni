@@ -1281,6 +1281,30 @@ def enable_keepalive(sock: socket.socket, timeout: int, idle: int, cnt: int = 3)
         sock.setsockopt(*opt)
 
 
+_CONTROL_CHARS_TABLE = {c: '\\x{0:02x}'.format(c) for c in tuple(range(0x20)) + tuple(range(0x7f, 0xa0))}
+
+
+def escape_control_chars(value: Any) -> Any:
+    """Escape control characters in *value* so that it can safely be written to a log line.
+
+    C0 control characters, ``DEL`` and C1 control characters are replaced with ``\\xNN`` sequences. Printable text,
+    including non-ASCII letters, is left untouched.
+
+    :param value: the value to be escaped. Anything that is not a :class:`str` is returned unchanged.
+
+    :returns: the escaped string, or *value* itself if it is not a string.
+
+    :Example:
+
+        >>> escape_control_chars('a\\nb\\x1b[31m')
+        'a\\\\x0ab\\\\x1b[31m'
+
+        >>> escape_control_chars(5)
+        5
+    """
+    return value.translate(_CONTROL_CHARS_TABLE) if isinstance(value, str) else value
+
+
 def unquote(string: str) -> str:
     """Unquote a fully quoted *string*.
 
