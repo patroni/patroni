@@ -446,6 +446,19 @@ class ConfigHandler(object):
 
     _RECOVERY_PARAMETERS = CaseInsensitiveSet(recovery_parameters.keys())
 
+    @classmethod
+    def default_max_locks_per_transaction(cls, major_version: int) -> int:
+        """Get the default value of ``max_locks_per_transaction`` for the given PostgreSQL major version.
+
+        PostgreSQL 19 changed how the lock table is sized and doubled the default of
+        ``max_locks_per_transaction`` from 64 to 128 to keep the same capacity.
+
+        :param major_version: PostgreSQL major version as an integer, ``0`` if unknown.
+
+        :returns: ``128`` for PostgreSQL 19 and newer, otherwise the default from :attr:`CMDLINE_OPTIONS`.
+        """
+        return 128 if major_version >= 190000 else cls.CMDLINE_OPTIONS['max_locks_per_transaction'][0]
+
     def __init__(self, postgresql: 'Postgresql', config: Dict[str, Any]) -> None:
         self._postgresql = postgresql
         self._config_dir = os.path.abspath(config.get('config_dir', '') or postgresql.data_dir)
@@ -1236,6 +1249,9 @@ class ConfigHandler(object):
         elif self._postgresql.major_version:
             wal_keep_size = parse_int(parameters.pop('wal_keep_size', self.CMDLINE_OPTIONS['wal_keep_size'][0]), 'MB')
             parameters.setdefault('wal_keep_segments', int(((wal_keep_size or 0) + 8) / 16))
+
+        parameters.setdefault('max_locks_per_transaction',
+                              self.default_max_locks_per_transaction(self._postgresql.major_version))
 
         self._postgresql.mpp_handler.adjust_postgres_gucs(parameters)
 

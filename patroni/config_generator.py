@@ -267,6 +267,8 @@ class SampleConfigGenerator(AbstractConfigGenerator):
         wal_keep_param = 'wal_keep_segments' if self.pg_major < 130000 else 'wal_keep_size'
         self.config['bootstrap']['dcs']['postgresql']['parameters'][wal_keep_param] = \
             ConfigHandler.CMDLINE_OPTIONS[wal_keep_param][0]
+        self.config['bootstrap']['dcs']['postgresql']['parameters']['max_locks_per_transaction'] = \
+            ConfigHandler.default_max_locks_per_transaction(self.pg_major)
 
         wal_level = 'hot_standby' if self.pg_major < 90600 else 'replica'
         self.config['bootstrap']['dcs']['postgresql']['parameters']['wal_level'] = wal_level
