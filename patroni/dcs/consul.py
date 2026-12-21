@@ -231,7 +231,8 @@ def force_if_last_failed(func: Callable[..., Any]) -> Callable[..., Any]:
 def _service_parameters_from_config(params: Any) -> Dict[str, Any]:
     """Return known Consul service registration parameters from *params*.
 
-    Unknown keys are ignored, so they can never replace values managed by Patroni.
+    Unknown keys are ignored, and values that cannot be encoded as JSON are dropped, so they can never
+    replace values managed by Patroni or break service registration.
     """
     if not isinstance(params, dict):
         if params is not None:
@@ -241,7 +242,17 @@ def _service_parameters_from_config(params: Any) -> Dict[str, Any]:
     unknown = sorted(str(key) for key in params if key not in CONSUL_SERVICE_PARAMETERS)
     if unknown:
         logger.warning('Ignoring unsupported consul.service_parameters: %s', ', '.join(unknown))
-    return {key: deepcopy(params[key]) for key in CONSUL_SERVICE_PARAMETERS if key in params}
+    result: Dict[str, Any] = {}
+    for key in CONSUL_SERVICE_PARAMETERS:
+        if key not in params:
+            continue
+        try:
+            json.dumps(params[key])
+        except (TypeError, ValueError):
+            logger.warning('Ignoring consul.service_parameters.%s: value is not JSON serializable', key)
+            continue
+        result[key] = deepcopy(params[key])
+    return result
 
 
 def service_name_from_scope_name(scope_name: str) -> str:
@@ -533,12 +544,11 @@ class Consul(AbstractLongPollingDCS):
 
     def register_service(self, service_name: str, **kwargs: Any) -> bool:
         parameters = inspect.signature(self._client.agent.service.register).parameters
-        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-            unsupported = [key for key in CONSUL_SERVICE_PARAMETERS if key in kwargs and key not in parameters]
-            if unsupported:
-                logger.warning('Consul client does not support service parameters: %s', ', '.join(unsupported))
-                for key in unsupported:
-                    kwargs.pop(key)
+        unsupported = [key for key in CONSUL_SERVICE_PARAMETERS if key in kwargs and key not in parameters]
+        if unsupported:
+            logger.warning('Consul client does not support service parameters: %s', ', '.join(unsupported))
+            for key in unsupported:
+                kwargs.pop(key)
         logger.info('Register service %s, params %s', service_name, kwargs)
         try:
             return self._client.agent.service.register(service_name, **kwargs)

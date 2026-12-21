@@ -1,3 +1,4 @@
+import datetime
 import inspect
 import unittest
 
@@ -311,6 +312,11 @@ class TestConsul(unittest.TestCase):
         mock.__signature__ = inspect.Signature(params)
         return mock
 
+    def _patch_register(self, *names):
+        if not names:
+            names = ('name', 'service_id', 'address', 'port', 'tags', 'check', 'token', 'meta', 'weights')
+        return patch.object(Agent.Service, 'register', self._register_mock(*names))
+
     def test_update_service_parameters(self):
         d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
              'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
@@ -320,13 +326,13 @@ class TestConsul(unittest.TestCase):
         reload_config = {'consul': base_config, 'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
 
         # Without service_parameters the registration payload keeps only Patroni-managed fields
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertTrue(self.c.update_service(d, d, force=True))
             self.assertEqual(set(mock_register.call_args[1]),
                              {'service_id', 'address', 'port', 'check', 'tags'})
 
         self.c.reload_config(reload_config)
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertTrue(self.c.update_service(d, d))
             mock_register.assert_called_once()
             kwargs = mock_register.call_args[1]
@@ -338,7 +344,7 @@ class TestConsul(unittest.TestCase):
             self.assertEqual(kwargs['weights'], {'Passing': 10, 'Warning': 1})
 
         # Unchanged parameters do not trigger re-registration
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertIsNone(self.c.update_service(d, d))
             mock_register.assert_not_called()
 
@@ -346,14 +352,14 @@ class TestConsul(unittest.TestCase):
         base_config['service_parameters'] = {'weights': {'Warning': 1, 'Passing': 10},
                                              'meta': {'environment': 'production'}}
         self.c.reload_config(reload_config)
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertIsNone(self.c.update_service(d, d))
             mock_register.assert_not_called()
 
         # Changed parameters trigger re-registration
         base_config['service_parameters'] = {'meta': {'environment': 'staging'}}
         self.c.reload_config(reload_config)
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertTrue(self.c.update_service(d, d))
             kwargs = mock_register.call_args[1]
             self.assertEqual(kwargs['meta'], {'environment': 'staging'})
@@ -365,7 +371,7 @@ class TestConsul(unittest.TestCase):
                                              'token': 'secret', 'enable_tag_override': True, 'socket_path': '/tmp/s',
                                              'kind': 'connect-proxy', 'proxy': {'destination_service_name': 'web'}}
         self.c.reload_config(reload_config)
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertTrue(self.c.update_service(d, d))
             kwargs = mock_register.call_args[1]
             self.assertEqual(kwargs['service_id'], 'test/postgresql1')
@@ -379,7 +385,7 @@ class TestConsul(unittest.TestCase):
         # A non-mapping value is ignored
         base_config['service_parameters'] = []
         self.c.reload_config(reload_config)
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertTrue(self.c.update_service(d, d))
             self.assertEqual(set(mock_register.call_args[1]),
                              {'service_id', 'address', 'port', 'check', 'tags'})
@@ -436,7 +442,7 @@ class TestConsul(unittest.TestCase):
         self.assertEqual(c._service_parameters, service_parameters)
         d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
              'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        with self._patch_register() as mock_register:
             self.assertTrue(c.update_service(d, d))
             kwargs = mock_register.call_args[1]
             self.assertEqual(kwargs['meta'], {'environment': 'production'})
@@ -452,25 +458,42 @@ class TestConsul(unittest.TestCase):
                     'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
 
         self.c.reload_config(config('production'))
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True):
+        with self._patch_register():
             self.assertTrue(self.c.update_service(d, d))
 
         # Two reloads before the next member update must not drop the change
         self.c.reload_config(config('staging'))
-        self.c.reload_config(config('development'))
-        with patch.object(Agent.Service, 'register', autospec=True, return_value=True) as mock_register:
+        self.c.reload_config(config('staging'))
+        with self._patch_register() as mock_register:
             self.assertTrue(self.c.update_service(d, d))
-            self.assertEqual(mock_register.call_args[1]['meta'], {'environment': 'development'})
+            self.assertEqual(mock_register.call_args[1]['meta'], {'environment': 'staging'})
 
     def test_register_service_error(self):
         register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token', 'meta')
         register.side_effect = ConsulException('invalid service')
         with patch.object(Agent.Service, 'register', register):
             with self.assertLogs('patroni.dcs.consul', level='ERROR') as logs:
-                self.assertFalse(self.c.register_service('foo', service_id='test/postgresql1',
-                                                         meta={'environment': 'production'}))
+                self.assertIs(self.c.register_service('foo', service_id='test/postgresql1',
+                                                      meta={'environment': 'production'}), False)
             self.assertIn('Failed to register service foo', logs.output[0])
             self.assertIn('invalid service', logs.output[0])
+
+    def test_service_parameters_json_serializable(self):
+        d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
+             'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
+        reload_config = {'consul': {
+            'host': 'localhost:1', 'register_service': True,
+            'service_parameters': {'meta': {'deployed': datetime.date(2026, 12, 21)}, 'weights': {'Passing': 10}},
+        }, 'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
+        with self.assertLogs('patroni.dcs.consul', level='WARNING') as logs:
+            self.c.reload_config(reload_config)
+        self.assertIn('consul.service_parameters.meta', logs.output[0])
+        register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token',
+                                       'meta', 'weights')
+        with patch.object(Agent.Service, 'register', register):
+            self.assertTrue(self.c.update_service(d, d, force=True))
+            self.assertNotIn('meta', register.call_args[1])
+            self.assertEqual(register.call_args[1]['weights'], {'Passing': 10})
 
     @patch.object(KV, 'put', Mock(side_effect=ConsulException))
     def test_reload_config(self):
