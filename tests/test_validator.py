@@ -528,34 +528,28 @@ class TestValidator(unittest.TestCase):
 
         valid = {
             'meta': {'environment': 'production'},
-            'weights': {'Passing': 10, 'Warning': 1},
-            'tagged_addresses': {'lan': '127.0.0.1'},
+            'weights': {'passing': 10},
+            'tagged_addresses': {'lan': {'address': '127.0.0.1', 'port': 80}},
             'connect': {'sidecar_service': {}},
-            'kind': 'connect-proxy',
-            'proxy': {'destination_service_name': 'web'},
             'locality': {'region': 'us-west'},
         }
         self.assertEqual(consul_errors(valid), [])
         self.assertEqual(consul_errors([]),
                          ["consul.service_parameters [] didn't pass validation: must be a mapping"])
-        self.assertEqual(consul_errors({'service_id': 'foo'}),
-                         ["consul.service_parameters {'service_id': 'foo'} didn't pass validation: "
-                          "contains unsupported parameter 'service_id'"])
-        self.assertEqual(consul_errors({'kind': 1}),
-                         ["consul.service_parameters {'kind': 1} didn't pass validation: 'kind' must be a string"])
+        for key, value in (('service_id', 'foo'), ('kind', 'connect-proxy'),
+                           ('proxy', {'destination_service_name': 'web'})):
+            self.assertEqual(consul_errors({key: value}),
+                             ["consul.service_parameters {0} didn't pass validation: "
+                              "contains unsupported parameter '{1}'".format({key: value}, key)])
         for meta in ({'environment': 1}, {1: 'production'}):
             self.assertEqual(consul_errors({'meta': meta}),
                              ["consul.service_parameters {0} didn't pass validation: "
                               "'meta' keys and values must be strings".format({'meta': meta})])
-        self.assertEqual(consul_errors({'weights': {'passing': 10}}),
-                         ["consul.service_parameters {'weights': {'passing': 10}} didn't pass validation: "
-                          "'weights' keys must be 'Passing' or 'Warning'"])
-        for weight in (-1, True):
+        for weight in (True, '10'):
             self.assertEqual(
                 consul_errors({'weights': {'Passing': weight}}),
                 ["consul.service_parameters {0} didn't pass validation: "
-                 "'weights' values must be non-negative integers".format(
-                     {'weights': {'Passing': weight}})])
+                 "'weights' values must be integers".format({'weights': {'Passing': weight}})])
         self.assertEqual(consul_errors({'connect': []}),
                          ["consul.service_parameters {'connect': []} didn't pass validation: "
                           "'connect' must be a mapping"])

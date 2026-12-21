@@ -1,3 +1,4 @@
+import inspect
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-CONSUL_SERVICE_PARAMETERS = ('meta', 'weights', 'tagged_addresses', 'connect', 'kind', 'proxy', 'locality')
+CONSUL_SERVICE_PARAMETERS = ('meta', 'weights', 'tagged_addresses', 'connect', 'locality')
 
 
 class ConsulError(DCSError):
@@ -203,11 +204,14 @@ class ConsulClient(base.Consul):
         self.dc = config.get('dc')
 
 
+_CONSUL_ERRORS = (RetryFailedError, ConsulException, HTTPException, HTTPError, socket.error, socket.timeout)
+
+
 def catch_consul_errors(func: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return func(*args, **kwargs)
-        except (RetryFailedError, ConsulException, HTTPException, HTTPError, socket.error, socket.timeout):
+        except _CONSUL_ERRORS:
             return False
     return wrapper
 
@@ -301,7 +305,7 @@ class Consul(AbstractLongPollingDCS):
         self._service_tags = sorted(config.get('service_tags', []))
         self._previous_loop_service_tags = self._service_tags
         self._service_parameters = _service_parameters_from_config(config.get('service_parameters'))
-        self._previous_loop_service_parameters = self._service_parameters
+        self._previous_loop_service_parameters: Dict[str, Any] = {}
         if self._register_service:
             self._set_service_name()
         self._service_check_interval = config.get('service_check_interval', '5s')
@@ -329,7 +333,6 @@ class Consul(AbstractLongPollingDCS):
         self._previous_loop_service_tags = self._service_tags
         self._service_tags: List[str] = consul_config.get('service_tags', [])
         self._service_tags.sort()
-        self._previous_loop_service_parameters = self._service_parameters
         self._service_parameters = _service_parameters_from_config(consul_config.get('service_parameters'))
 
         should_register_service = consul_config.get('register_service', False)
@@ -528,10 +531,20 @@ class Consul(AbstractLongPollingDCS):
         if self._scope != self._service_name:
             logger.warning('Using %s as consul service name instead of scope name %s', self._service_name, self._scope)
 
-    @catch_consul_errors
     def register_service(self, service_name: str, **kwargs: Any) -> bool:
+        parameters = inspect.signature(self._client.agent.service.register).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            unsupported = [key for key in CONSUL_SERVICE_PARAMETERS if key in kwargs and key not in parameters]
+            if unsupported:
+                logger.warning('Consul client does not support service parameters: %s', ', '.join(unsupported))
+                for key in unsupported:
+                    kwargs.pop(key)
         logger.info('Register service %s, params %s', service_name, kwargs)
-        return self._client.agent.service.register(service_name, **kwargs)
+        try:
+            return self._client.agent.service.register(service_name, **kwargs)
+        except _CONSUL_ERRORS as e:
+            logger.error('Failed to register service %s: %r', service_name, e)
+            return False
 
     @catch_consul_errors
     def deregister_service(self, service_id: str) -> bool:

@@ -66,7 +66,7 @@ Consul
 -  **PATRONI\_CONSUL\_SERVICE\_TAGS**: (optional) additional static tags to add to the Consul service apart from the role (``primary``/``replica``/``standby-leader``). By default an empty list is used.
 -  **PATRONI\_CONSUL\_SERVICE\_CHECK\_INTERVAL**: (optional) how often to perform health check against registered url
 -  **PATRONI\_CONSUL\_SERVICE\_CHECK\_TLS\_SERVER\_NAME**: (optional) override SNI host when connecting via TLS, see also `consul agent check API reference <https://www.consul.io/api-docs/agent/check#tlsservername>`__.
--  **PATRONI\_CONSUL\_SERVICE\_PARAMETERS**: (optional) mapping of additional parameters passed to Consul when registering the service, for example ``PATRONI_CONSUL_SERVICE_PARAMETERS='{"meta": {"environment": "production"}}'``. Supported keys are ``meta``, ``weights``, ``tagged_addresses``, ``connect``, ``kind``, ``proxy``, and ``locality``. By default no additional parameters are sent.
+-  **PATRONI\_CONSUL\_SERVICE\_PARAMETERS**: (optional) mapping of additional parameters passed to Consul when registering the service, for example ``PATRONI_CONSUL_SERVICE_PARAMETERS='{"meta": {"environment": "production"}}'``. Supported keys are ``meta``, ``weights``, ``tagged_addresses``, ``connect``, and ``locality``. Keys not supported by the installed Consul client are ignored with a warning. See the :ref:`configuration file <yaml_configuration>` description for the required client versions. By default no additional parameters are sent.
 
 Etcd
 ----
