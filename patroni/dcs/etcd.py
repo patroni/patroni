@@ -28,8 +28,8 @@ from ..interrupt import InterruptibleHTTPSConnectionPool, make_interruptible, Wa
 from ..postgresql.mpp import AbstractMPP
 from ..request import get as requests_get
 from ..utils import AddrInfo, getaddrinfo, Retry, RetryFailedError, split_host_port, uri, USER_AGENT
-from . import AbstractDCS, AbstractLongPollingDCS, catch_return_false_exception, Cluster, \
-    ClusterConfig, Failover, Leader, Member, ReturnFalseException, Status, SyncState, TimelineHistory
+from . import AbstractDCS, AbstractLongPollingDCS, catch_return_none_exception, Cluster, \
+    ClusterConfig, Failover, Leader, Member, ReturnNoneException, Status, SyncState, TimelineHistory
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..config import Config
@@ -697,7 +697,7 @@ class AbstractEtcd(AbstractDCS):
             raise self._client.ERROR_CLS(e)
         except etcd.EtcdException as e:
             self._handle_exception(e)
-            raise ReturnFalseException
+            raise ReturnNoneException
         except Exception as e:
             self._handle_exception(e, raise_ex=self._client.ERROR_CLS('unexpected error'))
 
@@ -936,15 +936,16 @@ class Etcd(AbstractEtcd, AbstractLongPollingDCS):
     def take_leader(self) -> bool:
         return self.retry(self._client.write, self.leader_path, self._name, ttl=self._ttl)
 
-    def _do_attempt_to_acquire_leader(self) -> bool:
+    def _do_attempt_to_acquire_leader(self) -> Optional[Tuple[int, int]]:
         try:
-            return bool(self.retry(self._client.write, self.leader_path, self._name, ttl=self._ttl, prevExist=False))
+            ret = self.retry(self._client.write, self.leader_path, self._name, ttl=self._ttl, prevExist=False)
+            return ret.modifiedIndex + 1, ret.ttl
         except etcd.EtcdAlreadyExist:
             logger.info('Could not take out TTL lock')
-            return False
+            return None
 
-    @catch_return_false_exception
-    def attempt_to_acquire_leader(self) -> bool:
+    @catch_return_none_exception
+    def attempt_to_acquire_leader(self) -> Optional[Tuple[int, int]]:
         return self._run_and_handle_exceptions(self._do_attempt_to_acquire_leader, retry=None)
 
     @catch_etcd_errors
@@ -963,10 +964,10 @@ class Etcd(AbstractEtcd, AbstractLongPollingDCS):
     def _write_status(self, value: str) -> bool:
         return bool(self._client.set(self.status_path, value))
 
-    def _do_update_leader(self) -> bool:
+    def _do_update_leader(self) -> Optional[Tuple[int, int]]:
         try:
-            return self.retry(self._client.write, self.leader_path, self._name,
-                              prevValue=self._name, ttl=self._ttl) is not None
+            ret = self.retry(self._client.write, self.leader_path, self._name, prevValue=self._name, ttl=self._ttl)
+            return (ret.modifiedIndex + 1, ret.ttl) if ret is not None else None
         except etcd.EtcdKeyNotFound:
             return self._do_attempt_to_acquire_leader()
 
@@ -974,9 +975,9 @@ class Etcd(AbstractEtcd, AbstractLongPollingDCS):
     def _write_failsafe(self, value: str) -> bool:
         return bool(self._client.set(self.failsafe_path, value))
 
-    @catch_return_false_exception
-    def _update_leader(self, leader: Leader) -> bool:
-        return bool(self._run_and_handle_exceptions(self._do_update_leader, retry=None))
+    @catch_return_none_exception
+    def _update_leader(self, leader: Leader) -> Optional[Tuple[int, int]]:
+        return self._run_and_handle_exceptions(self._do_update_leader, retry=None)
 
     @catch_etcd_errors
     def initialize(self, create_new: bool = True, sysid: str = "") -> bool:

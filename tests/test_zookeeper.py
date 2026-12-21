@@ -268,23 +268,29 @@ class TestZooKeeper(unittest.TestCase):
     @patch.object(MockKazooClient, 'create', Mock(side_effect=[RetryFailedError, Exception]))
     def test_attempt_to_acquire_leader(self):
         self.assertRaises(ZooKeeperError, self.zk.attempt_to_acquire_leader)
-        self.assertFalse(self.zk.attempt_to_acquire_leader())
+        self.assertIsNone(self.zk.attempt_to_acquire_leader())
 
     def test_take_leader(self):
-        self.zk.take_leader()
+        leader = self.zk.acquire_leader_lock()
+        self.assertEqual((leader.name, leader.version, leader.session), ('foo', 0, -1))
+        self.assertIs(self.zk.take_leader(), True)
         with patch.object(MockKazooClient, 'create', Mock(side_effect=Exception)):
             self.zk.take_leader()
 
     def test_update_leader(self):
         cluster = self.zk.get_cluster()
-        self.assertFalse(self.zk.update_leader(cluster, 12345))
+        with patch.object(MockKazooClient, 'client_id', PropertyMock(return_value=None)):
+            self.assertIs(self.zk.update_leader(cluster, None), cluster.leader)
+        self.assertIsNone(self.zk.update_leader(cluster, 12345))
         with patch.object(MockKazooClient, 'delete', Mock(side_effect=RetryFailedError)):
             self.assertRaises(ZooKeeperError, self.zk.update_leader, cluster, 12345)
         with patch.object(MockKazooClient, 'delete', Mock(side_effect=NoNodeError)):
-            self.assertTrue(self.zk.update_leader(cluster, 12345, failsafe={'foo': 'bar'}))
+            leader = self.zk.update_leader(cluster, 12345, failsafe={'foo': 'bar'})
+            self.assertEqual(leader, cluster.leader._replace(version=0, session=-1))
+            self.assertIs(self.zk.update_leader(self.zk.cluster, None), leader)
             with patch.object(MockKazooClient, 'create', Mock(side_effect=[RetryFailedError, Exception])):
                 self.assertRaises(ZooKeeperError, self.zk.update_leader, cluster, 12345)
-                self.assertFalse(self.zk.update_leader(cluster, 12345))
+                self.assertIsNone(self.zk.update_leader(cluster, 12345))
 
     @patch.object(Cluster, 'min_version', PropertyMock(return_value=(2, 0)))
     def test_write_leader_optime(self):
@@ -314,6 +320,9 @@ class TestZooKeeper(unittest.TestCase):
         self.zk._kazoo_connect(None, None)
 
     def test_sync_state(self):
+        with patch.object(self.zk._client, 'set', return_value=Mock(version=1)) as write:
+            self.assertEqual(self.zk.set_sync_state_value('{}', 0), 1)
+            write.assert_called_once_with(self.zk.sync_path, b'{}', version=0)
         self.zk.set_sync_state_value('')
         self.zk.set_sync_state_value('ok')
         self.zk.set_sync_state_value('Exception')

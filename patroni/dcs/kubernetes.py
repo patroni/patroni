@@ -1143,7 +1143,7 @@ class Kubernetes(AbstractDCS):
         """Unused"""
         raise NotImplementedError  # pragma: no cover
 
-    def _update_leader(self, leader: Leader) -> bool:
+    def _update_leader(self, leader: Leader) -> Optional[Tuple[str, None]]:
         """Unused"""
         raise NotImplementedError  # pragma: no cover
 
@@ -1155,7 +1155,18 @@ class Kubernetes(AbstractDCS):
         self.patch_or_create(self.leader_path, {self._OPTIME: str(last_lsn)}, patch=True, retry=False)
 
     def _update_leader_with_retry(self, annotations: Dict[str, Any],
-                                  resource_version: Optional[str], ips: List[str]) -> bool:
+                                  resource_version: Optional[str], ips: List[str]) -> Optional[K8sObject]:
+        """Update the leader object and check whether a previous attempt succeeded on conflict.
+
+        :param annotations: leader annotations to write.
+        :param resource_version: expected resource version, or ``None`` to create the object.
+        :param ips: addresses to publish when using Endpoints.
+
+        :returns: the object returned by the write or a read that confirms the requested annotations after
+                  a conflict, or ``None`` if the update failed.
+
+        :raises KubernetesError: if communication with the Kubernetes API fails or retries are exhausted.
+        """
         retry = self._retry.copy()
 
         def _retry_403(*args: Any, **kwargs: Any) -> Any:
@@ -1163,20 +1174,19 @@ class Kubernetes(AbstractDCS):
             return retry(*args, **kwargs)
 
         try:
-            return bool(self._patch_or_create(self.leader_path, annotations, resource_version,
-                                              ips=ips, retry=_retry_403))
+            return self._patch_or_create(self.leader_path, annotations, resource_version, ips=ips, retry=_retry_403)
         except k8s_client.rest.ApiException as e:
             if e.status == 409:
                 logger.warning('Concurrent update of %s', self.leader_path)
             else:
                 logger.exception('Unexpected error from Kubernetes API')
-                return False
+                return None
         except (RetryFailedError, K8sException) as e:
             raise KubernetesError(e)
 
         # if we are here, that means update failed with 409
         if not retry.ensure_deadline(1):
-            return False  # No time for retry. Tell ha.py that we have to demote due to failed update.
+            return None  # No time for retry. Tell ha.py that we have to demote due to failed update.
 
         def _retry(*args: Any, **kwargs: Any) -> Any:
             kwargs['_retry'] = retry
@@ -1189,7 +1199,7 @@ class Kubernetes(AbstractDCS):
             raise KubernetesError(e)
         except Exception as e:
             logger.error('Failed to get the leader object "%s": %r', self.leader_path, e)
-            return False
+            return None
 
         self._kinds.set(self.leader_path, kind)
 
@@ -1198,30 +1208,31 @@ class Kubernetes(AbstractDCS):
 
         # There is different leader or resource_version in cache didn't change
         if kind and (kind_annotations.get(self._LEADER) != self._name or kind_resource_version == resource_version):
-            return False
+            return None
 
         # We can get 409 because we do at least one retry, and the first update might have succeeded,
         # therefore we will check if annotations on the read object match expectations.
         if all(kind_annotations.get(k) == v for k, v in annotations.items()):
-            return True
+            return kind
 
         if not retry.ensure_deadline(0.5):
-            return False
+            return None
 
-        return bool(_run_and_handle_exceptions(self._patch_or_create, self.leader_path, annotations,
-                                               kind_resource_version, ips=ips, retry=_retry))
+        return _run_and_handle_exceptions(self._patch_or_create, self.leader_path, annotations,
+                                          kind_resource_version, ips=ips, retry=_retry) or None
 
     @staticmethod
     def _isotime() -> str:
         return datetime.datetime.now(tzutc).isoformat()
 
     def update_leader(self, cluster: Cluster, last_lsn: Optional[int],
-                      slots: Optional[Dict[str, int]] = None, failsafe: Optional[Dict[str, str]] = None) -> bool:
+                      slots: Optional[Dict[str, int]] = None,
+                      failsafe: Optional[Dict[str, str]] = None) -> Optional[Leader]:
         kind = self._kinds.get(self.leader_path)
         kind_annotations = kind and kind.metadata.annotations or EMPTY_DICT
 
-        if kind and kind_annotations.get(self._LEADER) != self._name:
-            return False
+        if cluster.leader is None or kind and kind_annotations.get(self._LEADER) != self._name:
+            return None
 
         now = self._isotime()
         leader_observed_record = kind_annotations or self._leader_observed_record
@@ -1239,16 +1250,17 @@ class Kubernetes(AbstractDCS):
             annotations[self._FAILSAFE] = json.dumps(failsafe, separators=(',', ':')) if failsafe else None
 
         resource_version = kind and kind.metadata.resource_version
-        return self._update_leader_with_retry(annotations, resource_version, self.__ips)
+        ret = self._update_leader_with_retry(annotations, resource_version, self.__ips)
+        return self._renewed_leader(cluster.leader, ret.metadata.resource_version, None) if ret else None
 
-    def attempt_to_acquire_leader(self) -> bool:
+    def attempt_to_acquire_leader(self) -> Optional[Tuple[str, None]]:
         # Another member can acquire the lock after the HA loop decides to enter the election.
         # Check the lock again and use the resource version from that same snapshot for the conditional write.
         # REST requests can replace the shared DCS fields, so those fields may no longer match the snapshot we checked.
         cluster = self.get_cluster()
         if cluster.leader_name and cluster.leader_name != self._name:
             logger.info('Could not take out TTL lock')
-            return False
+            return None
         resource_version = cast(Optional[str], cluster.leader and cluster.leader.version)
 
         now = self._isotime()
@@ -1274,15 +1286,14 @@ class Kubernetes(AbstractDCS):
 
         handle_conflict = False
         try:
-            ret = bool(self._patch_or_create(self.leader_path, annotations,
-                                             resource_version, retry=_retry, ips=self.__ips))
+            ret = self._patch_or_create(self.leader_path, annotations, resource_version, retry=_retry, ips=self.__ips)
         except k8s_client.rest.ApiException as e:
             if e.status == 409 and resource_version:  # Conflict in resource_version
                 # Terminate watchers, it could be a sign that K8s API is in a failed state
                 self._kinds.kill_stream()
                 self._pods.kill_stream()
                 handle_conflict = True
-            ret = False
+            ret = None
         except (RetryFailedError, K8sException) as e:
             raise KubernetesError(e)
 
@@ -1304,14 +1315,15 @@ class Kubernetes(AbstractDCS):
                 if kind and kind_resource_version != resource_version and\
                         all(kind_annotations.get(k) == v for k, v in annotations.items()):
                     self._kinds.set(self.leader_path, kind)
-                    ret = True
+                    ret = kind
 
         if not ret:
             logger.info('Could not take out TTL lock')
-        return ret
+            return None
+        return ret.metadata.resource_version, None
 
     def take_leader(self) -> bool:
-        return self.attempt_to_acquire_leader()
+        return bool(self.attempt_to_acquire_leader())
 
     def set_failover_value(self, value: str, version: Optional[str] = None) -> bool:
         """Unused"""

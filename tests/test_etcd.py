@@ -9,7 +9,7 @@ import urllib3.util.connection
 from dns.exception import DNSException
 from urllib3.exceptions import ReadTimeoutError
 
-from patroni.dcs import get_dcs
+from patroni.dcs import get_dcs, Leader
 from patroni.dcs.etcd import AbstractDCS, Cluster, DnsCachingResolver, Etcd, EtcdClient, EtcdError
 from patroni.exceptions import DCSError
 from patroni.postgresql.mpp import get_mpp
@@ -35,7 +35,7 @@ def etcd_write(self, key, value, **kwargs):
         raise etcd.EtcdAlreadyExist
     if key in ['/service/test/leader', '/patroni/test/leader'] and \
             (kwargs.get('prevValue') == 'foo' or not kwargs.get('prevExist', True)):
-        return True
+        return etcd.EtcdResult('create', {'key': key, 'value': value, 'modifiedIndex': 20731, 'ttl': kwargs['ttl']})
     raise etcd.EtcdException
 
 
@@ -342,10 +342,18 @@ class TestEtcd(unittest.TestCase):
         self.assertFalse(self.etcd.take_leader())
 
     def test_attempt_to_acquire_leader(self):
+        self.etcd._name = 'postgresql0'
+        cluster = self.etcd.get_cluster()
+        self.etcd._cluster = Cluster(*cluster[:2], None, *cluster[3:])
+        leader = self.etcd.acquire_leader_lock()
+        self.assertEqual(leader, Leader(20732, 30, cluster.get_member('postgresql0')))
+        self.assertIs(self.etcd.cluster.leader, leader)
+        self.assertIs(self.etcd.cluster.sync, cluster.sync)
+        self.assertEqual(set(self.etcd._last_retain_slots), {'postgresql0', 'postgresql1'})
         self.etcd._base_path = '/service/exists'
-        self.assertFalse(self.etcd.attempt_to_acquire_leader())
+        self.assertIsNone(self.etcd.acquire_leader_lock())
         self.etcd._base_path = '/service/failed'
-        self.assertFalse(self.etcd.attempt_to_acquire_leader())
+        self.assertIsNone(self.etcd.attempt_to_acquire_leader())
         with patch.object(EtcdClient, 'write', Mock(side_effect=[etcd.EtcdConnectionFailed, Exception])):
             self.assertRaises(EtcdError, self.etcd.attempt_to_acquire_leader)
             self.assertRaises(EtcdError, self.etcd.attempt_to_acquire_leader)
@@ -357,14 +365,19 @@ class TestEtcd(unittest.TestCase):
 
     def test_update_leader(self):
         cluster = self.etcd.get_cluster()
-        self.assertTrue(self.etcd.update_leader(cluster, 1, failsafe={'foo': 'bar'}))
+        leader = self.etcd.update_leader(cluster, 1, failsafe={'foo': 'bar'})
+        self.assertEqual(leader, Leader(20732, 30, cluster.leader.member))
+        self.assertIs(self.etcd.cluster.leader, leader)
         with patch.object(etcd.Client, 'write',
                           Mock(side_effect=[etcd.EtcdConnectionFailed, etcd.EtcdClusterIdChanged, Exception])):
             self.assertRaises(EtcdError, self.etcd.update_leader, cluster, None)
-            self.assertFalse(self.etcd.update_leader(cluster, None))
+            self.assertIsNone(self.etcd.update_leader(cluster, None))
             self.assertRaises(EtcdError, self.etcd.update_leader, cluster, None)
         with patch.object(etcd.Client, 'write', Mock(side_effect=etcd.EtcdKeyNotFound)):
-            self.assertFalse(self.etcd.update_leader(cluster, None))
+            self.assertIsNone(self.etcd.update_leader(cluster, None))
+        with patch.object(etcd.Client, 'write', side_effect=[etcd.EtcdKeyNotFound, Mock(modifiedIndex=99, ttl=29)]):
+            self.assertEqual(self.etcd.update_leader(cluster, None), Leader(100, 29, cluster.leader.member))
+            self.assertIs(self.etcd.cluster.leader, leader)
 
     def test_update_leader_current_site(self):
         cluster = self.etcd.get_cluster()

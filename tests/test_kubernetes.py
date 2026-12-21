@@ -310,13 +310,14 @@ class TestKubernetesConfigMaps(BaseTestKubernetes):
 
             mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
             self.k._isotime = Mock(return_value='now')
-            self.assertTrue(self.k.attempt_to_acquire_leader())
+            leader = self.k.acquire_leader_lock()
+            self.assertEqual((leader.name, leader.version, leader.session), ('p-0', '2', None))
             with patch.object(self.k, 'patch_or_create', return_value=True) as release:
                 self.assertTrue(self.k.delete_leader(None))
                 release.assert_called_once_with(self.k.leader_path, {'leader': None}, '2', True, False, [])
 
             mock_read.side_effect = Exception
-            self.assertFalse(self.k.attempt_to_acquire_leader())
+            self.assertIsNone(self.k.attempt_to_acquire_leader())
 
             mock_read.side_effect = RetryFailedError('')
             self.assertRaises(KubernetesError, self.k.attempt_to_acquire_leader)
@@ -440,14 +441,18 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
     @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_endpoints', create=True)
     def test_update_leader(self, mock_patch_namespaced_endpoints):
         cluster = self.k.get_cluster()
-        self.assertIsNotNone(self.k.update_leader(cluster, '123', failsafe={'foo': 'bar'}))
+        mock_patch_namespaced_endpoints.return_value = mock_read_namespaced_endpoints()
+        mock_patch_namespaced_endpoints.return_value.metadata.resource_version = '2'
+        leader = self.k.update_leader(cluster, '123', failsafe={'foo': 'bar'})
+        self.assertEqual(leader, cluster.leader._replace(version='2'))
+        self.assertIs(self.k.cluster.leader, leader)
         args = mock_patch_namespaced_endpoints.call_args[0]
         self.assertEqual(args[2].subsets[0].addresses[0].target_ref.resource_version, '10')
         self.assertEqual(args[2].subsets[0].addresses[0].ip, '10.0.0.0')
         self.k._kinds._object_cache['test'].subsets[:] = []
         self.assertIsNotNone(self.k.update_leader(cluster, '123'))
         self.k._kinds._object_cache['test'].metadata.annotations['leader'] = 'p-1'
-        self.assertFalse(self.k.update_leader(cluster, '123'))
+        self.assertIsNone(self.k.update_leader(cluster, '123'))
 
     @patch.object(k8s_client.CoreV1Api, 'read_namespaced_endpoints', create=True)
     @patch.object(k8s_client.CoreV1Api, 'patch_namespaced_endpoints', create=True)
@@ -467,7 +472,7 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
         self.k.get_cluster()
 
         mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
-        self.assertFalse(self.k.attempt_to_acquire_leader())
+        self.assertIsNone(self.k.attempt_to_acquire_leader())
         mock_patch.assert_not_called()
 
         # The lock of the other member expired
@@ -485,7 +490,7 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
         cluster = self.k.get_cluster()
         mock_read.return_value = mock_read_namespaced_endpoints()
         mock_patch.side_effect = k8s_client.rest.ApiException(502, '')
-        self.assertFalse(self.k.update_leader(cluster, '123'))
+        self.assertIsNone(self.k.update_leader(cluster, '123'))
         mock_patch.side_effect = RetryFailedError('')
         self.assertRaises(KubernetesError, self.k.update_leader, cluster, '123')
         mock_patch.side_effect = [k8s_client.rest.ApiException(409, ''),
@@ -493,19 +498,20 @@ class TestKubernetesEndpoints(BaseTestKubernetes):
         mock_read.return_value.metadata.resource_version = '2'
         mock_time = Mock(side_effect=[0, 0, 200, 0, 0, 0, 0, 100])
         with patch('time.monotonic', mock_time), patch('time.monotonic_ns', mock_time, create=True):
-            self.assertFalse(self.k.update_leader(cluster, '123'))
-            self.assertFalse(self.k.update_leader(cluster, '123'))
+            self.assertIsNone(self.k.update_leader(cluster, '123'))
+            self.assertIsNone(self.k.update_leader(cluster, '123'))
         mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
-        self.assertFalse(self.k.update_leader(cluster, '123'))
+        self.assertIsNone(self.k.update_leader(cluster, '123'))
         mock_patch.side_effect = [k8s_client.rest.ApiException(409, ''), mock_namespaced_kind()]
-        self.assertTrue(self.k._update_leader_with_retry({}, '1', []))
-        mock_patch.side_effect = [k8s_client.rest.ApiException(409, ''), mock_namespaced_kind()]
-        self.assertIsNotNone(self.k._update_leader_with_retry({'foo': 'bar'}, '1', []))
+        self.assertIs(self.k._update_leader_with_retry({}, '1', []), mock_read.return_value)
+        retry_result = mock_namespaced_kind()
+        mock_patch.side_effect = [k8s_client.rest.ApiException(409, ''), retry_result]
+        self.assertIs(self.k._update_leader_with_retry({'foo': 'bar'}, '1', []), retry_result)
         mock_patch.side_effect = k8s_client.rest.ApiException(409, '')
         mock_read.side_effect = RetryFailedError('')
         self.assertRaises(KubernetesError, self.k.update_leader, cluster, '123')
         mock_read.side_effect = Exception
-        self.assertFalse(self.k.update_leader(cluster, '123'))
+        self.assertIsNone(self.k.update_leader(cluster, '123'))
         # Ensure 403 is retried by _retry_403
         mock_patch.reset_mock()
         mock_patch.side_effect = [k8s_client.rest.ApiException(403, ''), mock_namespaced_kind()]

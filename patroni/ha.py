@@ -390,6 +390,21 @@ class Ha(object):
 
         self._leader_timeline = cluster.leader.timeline if cluster.leader else None
 
+    def _record_leader_lock(self, leader: Optional[Leader]) -> bool:
+        """Record the result of acquiring or renewing the leader lock.
+
+        Replace only the leader key to preserve the ``/sync`` version used for the election.
+
+        :param leader: the acquired or renewed key, or ``None`` on failure.
+
+        :returns: ``True`` after recording the key and extending local leadership by the DCS TTL, or ``False``
+                  after clearing local leadership without changing the cluster snapshot.
+        """
+        if leader is not None and leader is not self.cluster.leader:
+            self.cluster = self.cluster.with_leader(leader)
+        self.set_is_leader(leader is not None)
+        return leader is not None
+
     def acquire_lock(self) -> bool:
         """Try to acquire the leader key and record the result before acting on a concurrent shutdown request.
 
@@ -399,14 +414,16 @@ class Ha(object):
         """
         self.patroni.check_shutdown()
         try:
-            ret = self.dcs.acquire_leader_lock()
+            leader = self.dcs.acquire_leader_lock()
         except DCSError:
             raise
         except Exception:
             logger.exception('Unexpected exception raised from acquire_leader_lock, please report it as a BUG')
-            ret = False
+            leader = None
         # SIGTERM may arrive during the DCS call. Record a successful acquisition before leaving the HA cycle.
-        self.set_is_leader(ret)
+        ret = self._record_leader_lock(leader)
+        if ret:
+            self._primary_race_backoff_timestamp = float('-inf')
         self.patroni.check_shutdown()
         # The watchdog is still armed if we were running as a primary while the leader key was missing. Don't call
         # keepalive() otherwise, it would apply deferred config changes ignoring activation failures. A device left
@@ -449,13 +466,13 @@ class Ha(object):
                 logger.exception('Exception when called state_handler.last_operation()')
         self.patroni.check_shutdown()
         try:
-            ret = self.dcs.update_leader(self.cluster, last_lsn, slots, self._failsafe_config())
+            leader = self.dcs.update_leader(self.cluster, last_lsn, slots, self._failsafe_config())
         except DCSError:
             raise
         except Exception:
             logger.exception('Unexpected exception raised from update_leader, please report it as a BUG')
-            ret = False
-        self.set_is_leader(ret)
+            leader = None
+        ret = self._record_leader_lock(leader)
         self.patroni.check_shutdown()
         if ret:
             self.watchdog.keepalive()
@@ -1183,6 +1200,23 @@ class Ha(object):
         else:
             self.disable_synchronous_replication()
 
+    def _is_async_failover_candidate(self) -> bool:
+        """Check whether this node is the requested asynchronous failover candidate.
+
+        :returns: ``True`` if the request names this node and it is outside ``/sync`` in priority mode.
+        """
+        failover = self.cluster.failover
+        return bool(failover and not failover.leader and failover.candidate == self.state_handler.name
+                    and self.is_synchronous_mode() and not self.is_quorum_commit_mode()
+                    and not self.cluster.sync.matches(failover.candidate, True))
+
+    def _cleanup_async_failover(self) -> None:
+        """Clear this node's deferred manual failover request unless it has been replaced."""
+        failover = self.cluster.failover
+        if failover and self._is_async_failover_candidate():
+            logger.info('Cleaning up failover key for asynchronous candidate %s', failover.candidate)
+            self.dcs.manual_failover('', '', '', version=failover.version)
+
     def _process_multisync_prepromote(self) -> bool:
         """Handle synchronous replication state before promote with one or more sync standbys.
 
@@ -1191,7 +1225,9 @@ class Ha(object):
 
         In strict synchronous mode we want to keep syncing to enough nodes satisfying invariant of /sync key.
 
-        :returns: ``True`` if on success or ``False`` if failed to update /sync key in DCS.
+        Clear a deferred manual failover request only after the ``/sync`` update succeeds.
+
+        :returns: ``True`` if the ``/sync`` update succeeded, otherwise ``False``.
         """
         if global_config.min_synchronous_nodes > 0:
             sync = CaseInsensitiveSet(self.cluster.sync.members)
@@ -1211,6 +1247,7 @@ class Ha(object):
         if not self.dcs.write_sync_state(self.state_handler.name, sync, 0, version=self.cluster.sync.version):
             return False
 
+        self._cleanup_async_failover()
         self.state_handler.sync_handler.set_synchronous_standby_names(sync, numsync)
         return True
 
@@ -1859,7 +1896,7 @@ class Ha(object):
             logger.warning('Watchdog device is not usable')
             return False
 
-        all_known_members = self.old_cluster.members
+        all_known_members = self.old_cluster.members.copy()
         if self.is_failsafe_mode():
             failsafe_members = self.dcs.failsafe
             # We want to discard failsafe_mode if the /failsafe key contains garbage or empty.
@@ -1888,11 +1925,15 @@ class Ha(object):
     def _delete_leader(self, last_lsn: Optional[int] = None) -> None:
         """Clear local leadership and delete the leader key in the DCS.
 
+        Clear a deferred manual failover request before releasing the lock so it cannot trigger another election
+        for the same candidate.
+
         :param last_lsn: optional WAL position to publish when releasing the leader key.
         :raises SystemExit: if shutdown was requested before the release.
         """
         self.patroni.check_shutdown()
         self.set_is_leader(False)
+        self._cleanup_async_failover()
         self.dcs.delete_leader(self.cluster.leader, last_lsn)
         self.dcs.reset_cluster()
 
@@ -1996,7 +2037,8 @@ class Ha(object):
         is_standby_leader = mode == 'demote-cluster' and not status['released']
         if is_standby_leader:
             with self._async_executor:
-                self.dcs.update_leader(self.cluster, checkpoint_lsn, None, self._failsafe_config())
+                leader = self.dcs.update_leader(self.cluster, checkpoint_lsn, None, self._failsafe_config())
+                is_standby_leader = self._record_leader_lock(leader)
             mode_control['release'] = False
         elif not mode_control['release']:
             self.set_is_leader(False)
@@ -2082,7 +2124,8 @@ class Ha(object):
     def process_manual_failover_from_leader(self) -> Optional[str]:
         """Checks if manual failover is requested and takes action if appropriate.
 
-        Cleans up failover key if failover conditions are not matched.
+        Keep a manual failover request for this asynchronous candidate until it updates ``/sync`` or releases
+        the leader lock. Otherwise, clear the request if the failover conditions are not met.
 
         :returns: action message if demote was initiated, None if no action was taken"""
         failover = self.cluster.failover
@@ -2111,6 +2154,8 @@ class Ha(object):
                 else:
                     logger.warning('%s: no healthy members found, %s is not possible',
                                    action, bare_action)
+            elif self._is_async_failover_candidate():
+                return
             else:
                 logger.warning('%s: I am already the leader, no need to %s', action, bare_action)
         else:
@@ -2149,10 +2194,9 @@ class Ha(object):
                         logger.info('Updating failover key after acquiring leader lock...')
                         self.dcs.manual_failover('', failover.candidate, failover.site, failover.scheduled_at,
                                                  failover.version)
-                    else:
+                    elif not self._is_async_failover_candidate():
                         logger.info('Cleaning up failover key after acquiring leader lock...')
                         self.dcs.manual_failover('', '', '')
-                self.load_cluster_from_dcs()
 
                 if self.is_standby_cluster():
                     # standby leader disappeared, and this is the healthiest
@@ -2192,6 +2236,18 @@ class Ha(object):
                 if not self.is_standby_cluster():
                     self._delete_leader()
                     return 'removed leader lock because postgres is not running as primary'
+
+            # The lock can outlive a failed pre-promote /sync update or a Patroni restart. Only an explicit
+            # manual failover lets a replica outside /sync promote without a new election.
+            if self.sync_mode_is_active() and not self.is_quorum_commit_mode() \
+                    and not self.cluster.sync.matches(self.state_handler.name, True) \
+                    and not self._is_async_failover_candidate() \
+                    and self.state_handler.role not in (PostgresqlRole.PRIMARY, PostgresqlRole.PROMOTED,
+                                                        PostgresqlRole.STANDBY_LEADER) \
+                    and not self.state_handler.is_primary():
+                self.watchdog.disable()
+                self.release_leader_key_voluntarily()
+                return 'released leader key because I am no longer a synchronous standby'
 
             # update lock to avoid split-brain
             if self.update_lock(True):
@@ -2908,6 +2964,7 @@ class Ha(object):
             if not self.state_handler.is_running():
                 if self.is_leader() and not status['deleted']:
                     _, prev_location = self.state_handler.latest_checkpoint_locations()
+                    self._cleanup_async_failover()
                     self.dcs.delete_leader(self.cluster.leader, prev_location)
                 self.touch_member()
             else:

@@ -326,27 +326,29 @@ class ZooKeeper(AbstractDCS):
             logger.exception('Failed to create %s', path)
         return False
 
-    def attempt_to_acquire_leader(self) -> bool:
+    def attempt_to_acquire_leader(self) -> Optional[Tuple[int, int]]:
         try:
             self._client.retry(self._client.create, self.leader_path, self._name.encode('utf-8'),
                                makepath=True, ephemeral=True)
-            return True
+            client_id = self._client.client_id
+            return (0, client_id[0]) if client_id else None
         except (ConnectionClosedError, RetryFailedError) as e:
             raise ZooKeeperError(e)
         except Exception as e:
             if not isinstance(e, NodeExistsError):
                 logger.error('Failed to create %s: %r', self.leader_path, e)
         logger.info('Could not take out TTL lock')
-        return False
+        return None
 
     def _set_or_create(self, key: str, value: str, version: Optional[int] = None,
                        retry: bool = False, do_not_create_empty: bool = False) -> Union[int, bool]:
         value_bytes = value.encode('utf-8')
+        expected_version = -1 if version is None else version
         try:
             if retry:
-                ret = self._client.retry(self._client.set, key, value_bytes, version=version or -1)
+                ret = self._client.retry(self._client.set, key, value_bytes, version=expected_version)
             else:
-                ret = self._client.set_async(key, value_bytes, version=version or -1).get(timeout=1)
+                ret = self._client.set_async(key, value_bytes, version=expected_version).get(timeout=1)
             return ret.version
         except NoNodeError:
             if do_not_create_empty and not value_bytes:
@@ -410,7 +412,7 @@ class ZooKeeper(AbstractDCS):
         return False
 
     def take_leader(self) -> bool:
-        return self.attempt_to_acquire_leader()
+        return bool(self.attempt_to_acquire_leader())
 
     def _write_leader_optime(self, last_lsn: str) -> bool:
         return self._set_or_create(self.leader_optime_path, last_lsn) is not False
@@ -421,28 +423,22 @@ class ZooKeeper(AbstractDCS):
     def _write_failsafe(self, value: str) -> bool:
         return self._set_or_create(self.failsafe_path, value) is not False
 
-    def _update_leader(self, leader: Leader) -> bool:
-        if self._client.client_id and self._client.client_id[0] != leader.session:
-            logger.warning('Recreating the leader ZNode due to ownership mismatch')
-            try:
-                self._client.retry(self._client.delete, self.leader_path)
-            except NoNodeError:
-                pass
-            except (ConnectionClosedError, RetryFailedError) as e:
-                raise ZooKeeperError(e)
-            except Exception as e:
-                logger.error('Failed to remove %s: %r', self.leader_path, e)
-                return False
+    def _update_leader(self, leader: Leader) -> Optional[Tuple[int, int]]:
+        client_id = self._client.client_id
+        if client_id is None or client_id[0] == leader.session:
+            return int(leader.version), cast(int, leader.session)
 
-            try:
-                self._client.retry(self._client.create, self.leader_path,
-                                   self._name.encode('utf-8'), makepath=True, ephemeral=True)
-            except (ConnectionClosedError, RetryFailedError) as e:
-                raise ZooKeeperError(e)
-            except Exception as e:
-                logger.error('Failed to create %s: %r', self.leader_path, e)
-                return False
-        return True
+        logger.warning('Recreating the leader ZNode due to ownership mismatch')
+        try:
+            self._client.retry(self._client.delete, self.leader_path)
+        except NoNodeError:
+            pass
+        except (ConnectionClosedError, RetryFailedError) as e:
+            raise ZooKeeperError(e)
+        except Exception as e:
+            logger.error('Failed to remove %s: %r', self.leader_path, e)
+            return None
+        return self.attempt_to_acquire_leader()
 
     def _delete_leader(self, leader: Leader) -> bool:
         self._restart_session()

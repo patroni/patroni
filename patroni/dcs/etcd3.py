@@ -21,7 +21,7 @@ from ..interrupt import WatchInterrupted, WatchStreamThread
 from ..postgresql.mpp import AbstractMPP
 from ..utils import deep_compare, enable_keepalive, iter_response_objects, \
     parse_bool, RetryFailedError, USER_AGENT, WHITESPACE_RE
-from . import catch_return_false_exception, Cluster, ClusterConfig, \
+from . import catch_return_none_exception, Cluster, ClusterConfig, \
     Failover, Leader, Member, Status, SyncState, TimelineHistory
 from .etcd import AbstractEtcd, AbstractEtcdClientWithFailover, catch_etcd_errors, \
     DnsCachingResolver, Retry, StaleEtcdNode, StaleEtcdNodeGuard
@@ -932,28 +932,34 @@ class Etcd3(AbstractEtcd):
     def take_leader(self) -> bool:
         return self.retry(self._client.put, self.leader_path, self._name, self._lease)
 
-    def _do_attempt_to_acquire_leader(self, retry: Retry) -> bool:
-        def _retry(*args: Any, **kwargs: Any) -> Any:
-            kwargs['retry'] = retry
-            return retry(*args, **kwargs)
+    def _do_attempt_to_acquire_leader(self, retry: Retry) -> Optional[Tuple[str, Optional[str]]]:
+        def _put() -> Optional[Tuple[str, Optional[str]]]:
+            """Create the leader key only if it does not exist.
+
+            :returns: the revision and lease ID used for this write, or ``None`` if the key already exists.
+            :raises LeaseNotFound: if the lease no longer exists.
+            """
+            lease = self._lease
+            ret = retry(self._client.put, self.leader_path, self._name, lease, create_revision='0', retry=retry)
+            return (ret['header']['revision'], lease) if ret else None
 
         try:
-            return _retry(self._client.put, self.leader_path, self._name, self._lease, create_revision='0')
+            return _put()
         except LeaseNotFound:
             self._lease = None
             if not retry.ensure_deadline(0):
                 logger.error('Our lease disappeared from Etcd. Deadline exceeded, giving up')
-                return False
+                return None
 
             logger.error('Our lease disappeared from Etcd. Will try to get a new one and retry attempt')
 
-            _retry(self._do_refresh_lease)
+            retry(self._do_refresh_lease, retry=retry)
 
             retry.ensure_deadline(1, Etcd3Error('_do_attempt_to_acquire_leader timeout'))
-            return _retry(self._client.put, self.leader_path, self._name, self._lease, create_revision='0')
+            return _put()
 
-    @catch_return_false_exception
-    def attempt_to_acquire_leader(self) -> bool:
+    @catch_return_none_exception
+    def attempt_to_acquire_leader(self) -> Optional[Tuple[str, Optional[str]]]:
         retry = self._retry.copy()
 
         def _retry(*args: Any, **kwargs: Any) -> Any:
@@ -989,8 +995,8 @@ class Etcd3(AbstractEtcd):
     def _write_failsafe(self, value: str) -> bool:
         return bool(self._client.put(self.failsafe_path, value))
 
-    @catch_return_false_exception
-    def _update_leader(self, leader: Leader) -> bool:
+    @catch_return_none_exception
+    def _update_leader(self, leader: Leader) -> Optional[Tuple[str, str]]:
         retry = self._retry.copy()
 
         def _retry(*args: Any, **kwargs: Any) -> Any:
@@ -999,10 +1005,11 @@ class Etcd3(AbstractEtcd):
 
         self._run_and_handle_exceptions(self._do_refresh_lease, True, retry=_retry)
 
-        if self._lease and leader.session != self._lease:
+        lease = self._lease
+        if lease and leader.session != lease:
             retry.ensure_deadline(1, Etcd3Error('update_leader timeout'))
 
-            fields = {'key': base64_encode(self.leader_path), 'value': base64_encode(self._name), 'lease': self._lease}
+            fields = {'key': base64_encode(self.leader_path), 'value': base64_encode(self._name), 'lease': lease}
             # First we try to update lease on existing leader key "hoping" that we still owning it
             compare1 = {'key': fields['key'], 'target': 'VALUE', 'value': fields['value']}
             request_put = {'request_put': fields}
@@ -1010,9 +1017,10 @@ class Etcd3(AbstractEtcd):
             compare2 = {'key': fields['key'], 'target': 'CREATE', 'create_revision': '0'}
             request_txn = {'request_txn': {'compare': [compare2], 'success': [request_put]}}
             ret = self._run_and_handle_exceptions(self._client.txn, compare1, request_put, request_txn, retry=_retry)
-            return ret.get('succeeded', False)\
-                or ret.get('responses', [{}])[0].get('response_txn', {}).get('succeeded', False)
-        return bool(self._lease)
+            if ret.get('succeeded') or ret.get('responses', [{}])[0].get('response_txn', {}).get('succeeded'):
+                return ret['header']['revision'], lease
+            return None
+        return (str(leader.version), lease) if lease else None
 
     @catch_etcd_errors
     def initialize(self, create_new: bool = True, sysid: str = ""):

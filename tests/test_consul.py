@@ -175,6 +175,18 @@ class TestConsul(unittest.TestCase):
             self.assertFalse(self.c.take_leader())
 
     @patch.object(KV, 'put', Mock(return_value=True))
+    def test_acquire_leader_lock(self):
+        record = {'ModifyIndex': 42, 'Session': self.c._session, 'Value': b'postgresql1'}
+        with patch.object(KV, 'get', return_value=(43, record)) as read:
+            leader = self.c.acquire_leader_lock()
+            read.assert_called_once_with(self.c.leader_path, consistency='consistent')
+            self.assertEqual((leader.name, leader.version, leader.session), ('postgresql1', 42, self.c._session))
+            record['Session'] = 'other'
+            self.assertIsNone(self.c.acquire_leader_lock())
+            record.update(Session=self.c._session, Value=b'other')
+            self.assertIsNone(self.c.acquire_leader_lock())
+
+    @patch.object(KV, 'put', Mock(return_value=True))
     def test_set_failover_value(self):
         self.c.set_failover_value('')
 
@@ -192,24 +204,35 @@ class TestConsul(unittest.TestCase):
     @patch.object(KV, 'put', Mock(side_effect=ConsulException))
     def test_update_leader(self, mock_renew):
         cluster = self.c.get_cluster()
+        with patch.object(KV, 'get') as read:
+            self.assertIs(self.c.update_leader(cluster, None), cluster.leader)
+            read.assert_not_called()
         self.c._session = 'fd4f44fe-2cac-bba5-a60b-304b51ff39b8'
-        with patch.object(KV, 'delete', Mock(return_value=True)):
-            with patch.object(KV, 'put', Mock(return_value=True)):
-                self.assertTrue(self.c.update_leader(cluster, 12345, failsafe={'foo': 'bar'}))
+        record = {'ModifyIndex': 6430, 'Session': self.c._session, 'Value': b'postgresql1'}
+        with patch.object(KV, 'delete', return_value=True) as delete:
+            with patch.object(KV, 'put', return_value=True), patch.object(KV, 'get', return_value=(6431, record)):
+                leader = self.c.update_leader(cluster, 12345, failsafe={'foo': 'bar'})
+                self.assertEqual(leader, cluster.leader._replace(version=6430, session=self.c._session))
+                self.assertIs(self.c.cluster.leader, leader)
+                self.assertTrue(self.c.delete_leader(leader))
+                delete.assert_called_with(self.c.leader_path, cas=6430)
+            with patch.object(KV, 'put', return_value=False) as put:
+                self.assertIsNone(self.c.update_leader(cluster, 12347, failsafe={'other': 'url'}))
+                put.assert_called_once_with(self.c.leader_path, self.c._name, acquire=self.c._session)
             with patch.object(KV, 'put', Mock(side_effect=ConsulException)):
-                self.assertFalse(self.c.update_leader(cluster, 12345))
+                self.assertIsNone(self.c.update_leader(cluster, 12345))
             mock_time = Mock(side_effect=[0, 0, 0, 100, 200, 300])
             with patch('time.monotonic', mock_time), patch('time.monotonic_ns', mock_time, create=True):
                 self.assertRaises(ConsulError, self.c.update_leader, cluster, 12345)
         with patch('time.monotonic', Mock(side_effect=[0, 100, 200, 300])):
             self.assertRaises(ConsulError, self.c.update_leader, cluster, 12345)
         with patch.object(KV, 'delete', Mock(side_effect=ConsulException)):
-            self.assertFalse(self.c.update_leader(cluster, 12347))
+            self.assertIsNone(self.c.update_leader(cluster, 12347))
         mock_renew.side_effect = RetryFailedError('')
         self.c._last_session_refresh = float('-inf')
         self.assertRaises(ConsulError, self.c.update_leader, cluster, 12346)
         mock_renew.side_effect = ConsulException
-        self.assertFalse(self.c.update_leader(cluster, 12347))
+        self.assertIsNone(self.c.update_leader(cluster, 12347))
 
     @patch.object(KV, 'delete', Mock(return_value=True))
     def test_delete_leader(self):

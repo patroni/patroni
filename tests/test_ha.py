@@ -3,6 +3,7 @@ import os
 import sys
 
 from threading import Event, Thread
+from unittest import mock
 from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
 import etcd
@@ -261,13 +262,23 @@ class TestHa(PostgresInit):
         self.assertFalse(self.ha.update_lock(True))
 
         def interrupted_renewal(*args):
-            self.ha.patroni.received_sigterm = True
-            return False
+            self.ha.patroni.request_shutdown()
+            return result
 
+        self.p.name = 'leader'
+        self.ha.cluster = cluster = get_cluster_initialized_with_leader()
+        renewed = cluster.leader._replace(version=2, session=3)
+        self.ha.watchdog = Mock()
         self.ha.set_is_leader(True)
         self.ha.dcs.update_leader.side_effect = interrupted_renewal
-        self.assertRaises(SystemExit, self.ha.update_lock)
-        self.assertFalse(self.ha.is_leader())
+        for result in (None, renewed):
+            self.ha.patroni.received_sigterm = False
+            self.assertRaises(SystemExit, self.ha.update_lock)
+            self.assertEqual(self.ha.is_leader(), result is not None)
+        self.ha.load_cluster_from_dcs.assert_not_called()
+        self.assertIs(self.ha.cluster.leader, renewed)
+        self.assertIs(self.ha.cluster.sync, cluster.sync)
+        self.ha.watchdog.keepalive.assert_not_called()
 
     @patch.object(Postgresql, 'received_timeline', Mock(return_value=None))
     def test_touch_member(self):
@@ -288,9 +299,18 @@ class TestHa(PostgresInit):
         self.assertFalse(self.ha.is_leader())
 
     def test_shutdown_during_election(self):
+        leader = Leader(1, None, Member(1, self.p.name, None, {}))
+        request = Failover(21, '', self.p.name, None, None)
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=request, sync=('former', 'other'))
+        self.ha.is_synchronous_mode = true
+
+        def interrupted_acquisition():
+            self.ha.patroni.request_shutdown()
+            return leader
+
         self.ha.watchdog = Mock(is_running=True)
         self.ha.is_healthiest_node = self.ha.patroni.request_shutdown
-        self.e.acquire_leader_lock = Mock(side_effect=self.ha.patroni.request_shutdown)
+        self.e.acquire_leader_lock = Mock(side_effect=interrupted_acquisition)
         self.assertRaises(SystemExit, self.ha.process_unhealthy_cluster)
         self.e.acquire_leader_lock.assert_not_called()
         self.ha.patroni.received_sigterm = False
@@ -299,11 +319,22 @@ class TestHa(PostgresInit):
         self.assertIs(action, executor.current_action)
         self.assertRaises(SystemExit, self.ha.acquire_lock)
         self.assertTrue(self.ha.is_leader())
+        self.ha.load_cluster_from_dcs.assert_not_called()
+        self.assertIs(self.ha.cluster.leader, leader)
         self.ha.watchdog.keepalive.assert_not_called()
         executor.run(action, work)
         self.assertIsNone(executor.current_action)
         self.assertIn('shutdown', executor.try_run_async('restart', work))
         work.assert_not_called()
+
+        self.p.stop = Mock()
+        self.p.is_running = false
+        self.p.latest_checkpoint_locations = Mock(return_value=(128, 64))
+        self.e.manual_failover = Mock(return_value=True)
+        self.e.delete_leader = Mock(return_value=True)
+        self.ha.shutdown()
+        self.e.delete_leader.assert_called_once_with(leader, 64)
+        self.e.manual_failover.assert_called_once_with('', '', '', version=request.version)
 
     def test_start_as_replica(self):
         self.p.is_healthy = false
@@ -501,6 +532,7 @@ class TestHa(PostgresInit):
             self.assertEqual(self.ha.run_cycle(), 'acquired session lock as a leader')
             mock_keepalive.assert_called_once_with()
             # primary_race_backoff doesn't postpone the keepalive
+            self.ha.cluster = get_cluster_initialized_without_leader()
             with patch.object(global_config.__class__, 'primary_race_backoff', PropertyMock(return_value=3)):
                 self.assertEqual(self.ha.run_cycle(), 'acquired session lock as a leader')
             self.assertEqual(mock_keepalive.call_count, 2)
@@ -518,10 +550,20 @@ class TestHa(PostgresInit):
         device.close.side_effect = lambda: setattr(device, 'is_running', False)
         # the watchdog isn't healthy, but a manual failover candidate skips the check
         self.p.is_primary = false
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', self.p.name, None, None))
+        self.e._name = self.p.name
+        self.ha.is_synchronous_mode = true
+        failover = Failover(21, '', self.p.name, None, None)
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=failover, sync=('leader', 'other'))
+        release = Mock()
+        self.e.manual_failover = release.manual_failover
+        self.e.delete_leader = release.delete_leader
         with patch('patroni.watchdog.base.WatchdogConfig.get_impl', Mock(return_value=device)):
             self.assertEqual(self.ha.run_cycle(), 'Not promoting self because watchdog could not be activated')
         self.assertFalse(device.is_running)
+        self.assertEqual(release.mock_calls, [
+            mock.call.manual_failover('', '', '', version=failover.version),
+            mock.call.delete_leader(self.ha.cluster.leader, None)
+        ])
 
     def test_leader_race_stale_primary(self):
         with patch.object(Postgresql, 'get_primary_timeline', Mock(return_value=1)), \
@@ -535,6 +577,7 @@ class TestHa(PostgresInit):
         self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
 
     def test_promotion_cancelled_after_pre_promote_failed(self):
+        self.p.name = self.e._name
         self.p.is_primary = false
         self.p._pre_promote = false
         self.ha._is_healthiest_node = true
@@ -544,9 +587,11 @@ class TestHa(PostgresInit):
             self.assertEqual(self.ha.run_cycle(), 'Promotion cancelled because the pre-promote script failed')
             # the leader key is released, nobody feeds the watchdog anymore
             mock_disable.assert_called_once()
+            self.ha.cluster = get_cluster_initialized_without_leader()
             self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
 
     def test_pre_promote_failed_keeps_watchdog_on_primary(self):
+        self.p.name = self.e._name
         self.p.is_primary = false
         self.p._pre_promote = false
         self.ha._is_healthiest_node = true
@@ -1399,12 +1444,14 @@ class TestHa(PostgresInit):
 
         # failover to another member, fetch_node_status for candidate fails
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'leader', None, None))
+            cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'leader', None, None))
+            self.ha.cluster = cluster
             self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
             self.assertEqual(mock_warning.call_args_list[1][0],
                              ('%s: member %s is %s', 'manual failover', 'leader', 'not reachable'))
 
         # failover to another member, candidate is accessible, in_recovery
+        self.ha.cluster = cluster
         self.p.set_role(PostgresqlRole.REPLICA)
         self.ha.fetch_node_status = get_node_status()
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
@@ -1478,6 +1525,8 @@ class TestHa(PostgresInit):
     def test_manual_failover_process_no_leader_in_synchronous_mode(self):
         self.ha.is_synchronous_mode = true
         self.p.is_primary = false
+        self.e._name = self.p.name
+        self.e.manual_failover = Mock(return_value=True)
         self.ha.fetch_node_status = get_node_status(nofailover=True)  # other nodes are not healthy
 
         # manual failover when our name (postgresql0) isn't in the /sync key and the candidate node is not available
@@ -1497,15 +1546,31 @@ class TestHa(PostgresInit):
                                                                      sync=('leader1', 'postgresql0'))
             self.ha.dcs.write_sync_state = Mock(return_value=SyncState.empty())
             self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+            self.e.manual_failover.assert_called_once_with('', '', '')
             self.assertEqual(mock_warning.call_args_list[0][0],
                              ('%s: member %s is %s', 'manual failover', 'other', 'not allowed to promote'))
 
         # manual failover to our node (postgresql0),
         # which name is not in sync nodes list (some sync nodes are available)
         self.p.set_role(PostgresqlRole.REPLICA)
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'postgresql0', None, None),
-                                                                 sync=('leader1', 'other'))
+        self.e.manual_failover.reset_mock()
+        failover = Failover(1, '', self.p.name, None, None)
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=failover, sync=('leader1', 'other'))
         self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+        self.e.manual_failover.assert_called_once_with('', '', '', version=failover.version)
+
+    @patch.object(Postgresql, 'supports_multiple_sync', PropertyMock(return_value=True))
+    def test_manual_failover_process_no_leader_in_quorum_mode(self):
+        self.p.is_primary = false
+        self.e._name = self.p.name
+        self.e.manual_failover = Mock(return_value=True)
+        self.e.write_sync_state = Mock()
+        self.ha.cluster = get_cluster_initialized_without_leader(
+            failover=Failover(1, '', self.p.name, None, None), sync=('former', 'other'),
+            cluster_config=ClusterConfig(1, {'synchronous_mode': 'quorum'}, 1))
+        self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+        self.e.manual_failover.assert_called_once_with('', '', '')
+        self.e.write_sync_state.assert_not_called()
 
     def test_manual_switchover_process_no_leader_in_synchronous_mode(self):
         self.ha.is_synchronous_mode = true
@@ -1820,6 +1885,23 @@ class TestHa(PostgresInit):
         self.p.is_running = true
         self.assertIsNone(self.ha.post_recover())
 
+    def test_post_recover_with_failover(self):
+        self.p.is_running = false
+        self.p.name = 'leader'
+        self.ha.is_synchronous_mode = true
+        for source in ('', 'former'):
+            with self.subTest(source=source):
+                request = Failover(21, source, self.p.name, None, None)
+                self.ha.cluster = get_cluster_initialized_with_leader(request, sync=('former', 'other'))
+                self.e.manual_failover = Mock(return_value=True)
+                self.e.delete_leader = Mock(return_value=True)
+                self.assertIn('removed leader key', self.ha.post_recover())
+                self.e.delete_leader.assert_called_once_with(self.ha.cluster.leader, None)
+                if source:
+                    self.e.manual_failover.assert_not_called()
+                else:
+                    self.e.manual_failover.assert_called_once_with('', '', '', version=request.version)
+
     def test_schedule_future_restart(self):
         def finish_previous_restart():
             self.p.postmaster_start_time.return_value = 'new postmaster'
@@ -1935,7 +2017,7 @@ class TestHa(PostgresInit):
     def test_process_unhealthy_standby_cluster_as_standby_leader_in_pause(self):
         self.ha.is_paused = true
         self.p.is_primary = false
-        self.p.name = 'leader'
+        self.e._name = self.p.name = 'leader'
         self.ha.cluster = get_standby_cluster_initialized_with_only_leader()
         global_config.update(self.ha.cluster)
         self.ha.sysid_valid = true
@@ -2008,12 +2090,12 @@ class TestHa(PostgresInit):
     @patch('patroni.ha.Ha.demote')
     def test_starting_timeout(self, demote, update_lock):
         def check_calls(seq):
-            for mock, called in seq:
+            for mock_method, called in seq:
                 if called:
-                    mock.assert_called_once()
+                    mock_method.assert_called_once()
                 else:
-                    mock.assert_not_called()
-                mock.reset_mock()
+                    mock_method.assert_not_called()
+                mock_method.reset_mock()
         self.ha.has_lock = true
         self.ha.cluster = get_cluster_initialized_with_leader()
         self.p.check_for_startup = true
@@ -2132,6 +2214,13 @@ class TestHa(PostgresInit):
         self.assertEqual(follow_mock.call_args[0][1], PostgresqlRole.STANDBY_LEADER)
         self.assertIsInstance(follow_mock.call_args[0][0], RemoteMember)
         archive_mock.assert_called_once()
+
+        self.e.get_cluster.return_value = get_cluster(SYSID, new_leader, [new_leader], None, None)
+        self.e.update_leader = Mock(return_value=None)
+        with patch.object(self.p, 'stop'), patch.object(self.ha._rewind, 'get_archive_command', return_value=None):
+            self.ha.demote('demote-cluster')
+        self.assertFalse(self.ha.is_leader())
+        self.assertEqual(follow_mock.call_args[0], (new_leader, PostgresqlRole.REPLICA))
 
     def test__process_multisync_replication(self):
         self.ha.has_lock = true
@@ -2590,12 +2679,12 @@ class TestHa(PostgresInit):
                 self.p.get_primary_timeline = Mock(return_value=tl)
                 self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
 
-    @patch('sys.exit', return_value=1)
-    def test_abort_join(self, exit_mock):
+    def test_abort_join(self):
         self.ha.cluster = get_cluster_not_initialized_without_leader()
         self.p.is_primary = false
-        self.ha.run_cycle()
-        exit_mock.assert_called_once_with(1)
+        with self.assertRaises(SystemExit) as exc:
+            self.ha.run_cycle()
+        self.assertEqual(exc.exception.code, 1)
         self.p.set_role(PostgresqlRole.REPLICA)
         self.ha.dcs.initialize = Mock()
         with patch.object(Postgresql, 'cb_called', PropertyMock(return_value=True)):
@@ -2663,9 +2752,101 @@ class TestHa(PostgresInit):
         self.assertTrue(self.ha.run_cycle().startswith('Copying logical slots'))
 
     def test_acquire_lock(self):
-        self.ha.dcs.attempt_to_acquire_leader = Mock(side_effect=[DCSError('foo'), Exception])
+        self.e._name = self.p.name
+        self.ha._primary_race_backoff_timestamp = 1
+        self.ha.dcs.attempt_to_acquire_leader = Mock(side_effect=[DCSError('foo'), Exception, (1, 30)])
         self.assertRaises(DCSError, self.ha.acquire_lock)
         self.assertFalse(self.ha.acquire_lock())
+        self.assertEqual(self.ha._primary_race_backoff_timestamp, 1)
+        old_cluster = self.ha.old_cluster
+        self.assertTrue(self.ha.acquire_lock())
+        self.assertIs(self.ha.old_cluster, old_cluster)
+        self.assertEqual(self.ha._primary_race_backoff_timestamp, float('-inf'))
+
+    def test_promote_cluster_with_stale_sync(self):
+        self.p.is_primary = false
+        self.p.name = 'leader'
+        self.p.set_role(PostgresqlRole.STANDBY_LEADER)
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('former', 'other'))
+        self.ha.cluster.config.data['synchronous_mode'] = True
+        self.e.update_leader = Mock(return_value=self.ha.cluster.leader)
+        self.e.write_sync_state = Mock(return_value=True)
+        self.p.promote = Mock()
+        self.assertEqual(self.ha.run_cycle(), 'promoted self to leader because I had the session lock')
+        self.e.write_sync_state.assert_called_once_with(self.p.name, CaseInsensitiveSet(), 0, version=0)
+        self.p.promote.assert_called_once()
+
+    @patch.object(Postgresql, 'supports_multiple_sync', PropertyMock(return_value=True))
+    def test_retry_sync_prepromote(self):
+        self.p.is_primary = false
+        member = Member(1, self.p.name, None, {})
+        leader = Leader(3, None, member)
+        config = ClusterConfig(1, {'synchronous_mode': True}, 1)
+        quorum = ClusterConfig(2, {'synchronous_mode': 'quorum'}, 2)
+        del self.ha.load_cluster_from_dcs
+        self.e._name = self.p.name
+        self.e.attempt_to_acquire_leader = Mock(return_value=(3, None))
+        self.e.update_leader = Mock(return_value=leader)
+        self.e.manual_failover = Mock(return_value=True)
+        sync = SyncState(1, 'former', self.p.name, 0)
+        removed = SyncState(2, 'former', None, 0)
+        failover = Failover(1, '', self.p.name, None, None)
+        other = SyncState(1, 'former', 'other', 0)
+        for request, initial, latest, new_config, restart, promote in (
+                (None, sync, removed, config, False, False),
+                (None, sync, removed, config, True, False),
+                (None, sync, sync._replace(version=2), config, False, True),
+                (None, sync, SyncState(2, self.p.name, None, 0), config, False, True),
+                (None, sync, removed, quorum, False, True),
+                (failover, sync, removed, config, False, False),
+                (failover, SyncState(1, self.p.name, 'other', 0), removed, config, True, False),
+                (failover, SyncState.empty(1), removed, config, True, True),
+                (failover, other, removed, config, True, True),
+                (failover, other, other, config, False, True)):
+            with self.subTest(request=request, initial=initial, latest=latest, config=new_config, restart=restart):
+                self.p.promote = Mock()
+                self.ha.old_cluster = Cluster.empty()
+                self.ha.watchdog = Mock(is_running=False)
+                self.e.manual_failover.reset_mock()
+                self.e._load_cluster = Mock(return_value=get_cluster(SYSID, None, [member], request, initial, config))
+                self.e.write_sync_state = Mock(side_effect=[None, True])
+                self.e.delete_leader = Mock(return_value=True)
+
+                self.assertIn('Postponing promotion', self.ha.run_cycle())
+                self.e._load_cluster.assert_called_once()
+                self.e.write_sync_state.assert_called_once_with(self.p.name, CaseInsensitiveSet(), 0, version=1)
+                self.assertEqual(self.ha.cluster.leader, leader)
+                self.assertEqual(self.ha.cluster.members, [member])
+                self.assertIs(self.ha.cluster.leader, self.e.cluster.leader)
+                self.e.delete_leader.assert_not_called()
+                if request and not promote:
+                    self.e.manual_failover.assert_called_once_with('', '', '')
+                else:
+                    self.e.manual_failover.assert_not_called()
+
+                pending = None if self.e.manual_failover.called else request
+                self.e._load_cluster.return_value = get_cluster(SYSID, leader, [member], pending, latest, new_config)
+                if restart:
+                    self.ha = Ha(MockPatroni(self.p, self.e))
+                self.ha.watchdog = Mock(is_running=not restart)
+                if promote:
+                    self.assertEqual(self.ha.run_cycle(), 'promoted self to leader because I had the session lock')
+                    if request:
+                        self.e.manual_failover.assert_called_once_with('', '', '', version=request.version)
+                    if new_config is quorum:
+                        self.assertEqual(self.e.write_sync_state.call_count, 1)
+                    else:
+                        self.assertEqual(self.e.write_sync_state.call_count, 2)
+                        self.e.write_sync_state.assert_called_with(self.p.name, CaseInsensitiveSet(), 0,
+                                                                   version=latest.version)
+                    self.e.delete_leader.assert_not_called()
+                    self.p.promote.assert_called_once()
+                else:
+                    self.assertIn('released leader key', self.ha.run_cycle())
+                    self.e.delete_leader.assert_called_once_with(leader, None)
+                    self.ha.watchdog.disable.assert_called_once()
+                    self.assertEqual(self.e.write_sync_state.call_count, 1)
+                    self.p.promote.assert_not_called()
 
     @patch('patroni.postgresql.mpp.AbstractMPPHandler.is_coordinator', Mock(return_value=False))
     def test_notify_citus_coordinator(self):
@@ -2684,7 +2865,7 @@ class TestHa(PostgresInit):
     @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
     def test__process_multisync_prepromote(self):
         self.p._major_version = 90500
-        self.ha.cluster = get_cluster_initialized_without_leader(sync=('other', self.p.name + ',foo'))
+        self.ha.cluster = cluster = get_cluster_initialized_without_leader(sync=('other', self.p.name + ',foo'))
         self.p.is_primary = false
         self.p.set_role(PostgresqlRole.REPLICA)
         mock_write_sync = self.ha.dcs.write_sync_state = Mock(return_value=None)
@@ -2698,6 +2879,7 @@ class TestHa(PostgresInit):
         mock_set_sync = self.p.config.set_synchronous_standby_names = Mock()
         mock_write_sync = self.ha.dcs.write_sync_state = Mock(return_value=True)
         # Postgres 9.5, our name is written to leader of the /sync key, while voters list and ssn is empty
+        self.ha.cluster = cluster
         self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
         self.assertEqual(self.ha.dcs.write_sync_state.call_count, 1)
         self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, CaseInsensitiveSet(), 0))
@@ -2710,6 +2892,7 @@ class TestHa(PostgresInit):
         self.p.set_role(PostgresqlRole.REPLICA)
         # Postgres 9.5, with synchronous_mode_strict, our name is written to leader of the /sync key.
         # Old leader name is written to the /sync key and synchronous_standby_names.
+        self.ha.cluster = cluster
         with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
             self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
         self.assertEqual(self.ha.dcs.write_sync_state.call_count, 1)
@@ -2724,6 +2907,7 @@ class TestHa(PostgresInit):
         self.p.set_role(PostgresqlRole.REPLICA)
         # Postgres 9.6, with synchronous_mode_strict, our name is written to leader of the sync key.
         # Voters and synchronous_standby_names are set based on the old value of /sync key.
+        self.ha.cluster = cluster
         with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
             self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
         self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, CaseInsensitiveSet(['foo', 'other']), 0))
@@ -2753,7 +2937,7 @@ class TestHa(PostgresInit):
     @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
     def test__process_quorum_prepromote(self):
         self.p._major_version = 90600
-        self.ha.cluster = get_cluster_initialized_without_leader(sync=('other', self.p.name + ',foo'))
+        self.ha.cluster = cluster = get_cluster_initialized_without_leader(sync=('other', self.p.name + ',foo'))
         self.p.is_primary = false
         self.p.set_role(PostgresqlRole.REPLICA)
         mock_write_sync = self.ha.dcs.write_sync_state = Mock(return_value=None)
@@ -2769,6 +2953,7 @@ class TestHa(PostgresInit):
 
         self.p._major_version = 150000
         mock_set_sync.reset_mock()
+        self.ha.cluster = cluster
         self.p.set_role(PostgresqlRole.REPLICA)
         self.p.name = 'nonsync'
         self.ha.fetch_node_status = get_node_status()

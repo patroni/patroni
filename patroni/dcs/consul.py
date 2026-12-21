@@ -21,8 +21,8 @@ from ..interrupt import make_interruptible, WatchInterrupted
 from ..postgresql.misc import PostgresqlRole, PostgresqlState
 from ..postgresql.mpp import AbstractMPP
 from ..utils import deep_compare, parse_bool, Retry, RetryFailedError, split_host_port, uri, USER_AGENT
-from . import AbstractLongPollingDCS, catch_return_false_exception, Cluster, ClusterConfig, \
-    Failover, Leader, Member, ReturnFalseException, Status, SyncState, TimelineHistory
+from . import AbstractLongPollingDCS, catch_return_none_exception, Cluster, ClusterConfig, \
+    Failover, Leader, Member, ReturnNoneException, Status, SyncState, TimelineHistory
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..config import Config
@@ -592,8 +592,28 @@ class Consul(AbstractLongPollingDCS):
             retry.ensure_deadline(1, ConsulError('_do_attempt_to_acquire_leader timeout'))
             return retry(self._client.kv.put, self.leader_path, self._name, acquire=self._session)
 
-    @catch_return_false_exception
-    def attempt_to_acquire_leader(self) -> bool:
+    def _get_leader_lock(self, retry: Retry) -> Optional[Tuple[int, str]]:
+        """Verify ownership of the leader key with a consistent read after a successful write.
+
+        :param retry: retry object shared with the write so both operations use the same deadline.
+
+        :returns: a tuple of ``ModifyIndex`` and session ID if the key contains this member's name and belongs
+                  to the current session, or ``None`` if the key is missing or either check fails.
+
+        :raises ConsulError: if there is insufficient time for the read, the session is invalid, or communication
+                             with Consul fails.
+        :raises ReturnNoneException: if Consul reports another error.
+        """
+        retry.ensure_deadline(0.5, ConsulError('get_leader_lock timeout'))
+        _, leader = self._run_and_handle_exceptions(self._client.kv.get, self.leader_path,
+                                                    consistency='consistent', retry=retry)
+        if leader and self._session and leader.get('Session') == self._session \
+                and leader.get('Value') == self._name.encode('utf-8'):
+            return leader['ModifyIndex'], self._session
+        return None
+
+    @catch_return_none_exception
+    def attempt_to_acquire_leader(self) -> Optional[Tuple[int, str]]:
         retry = self._retry.copy()
         self._run_and_handle_exceptions(self._do_refresh_session, retry=retry)
 
@@ -602,11 +622,11 @@ class Consul(AbstractLongPollingDCS):
         ret = self._run_and_handle_exceptions(self._do_attempt_to_acquire_leader, retry, retry=None)
         if not ret:
             logger.info('Could not take out TTL lock')
-
-        return ret
+            return None
+        return self._get_leader_lock(retry)
 
     def take_leader(self) -> bool:
-        return self.attempt_to_acquire_leader()
+        return bool(self.attempt_to_acquire_leader())
 
     @catch_consul_errors
     def set_failover_value(self, value: str, version: Optional[int] = None) -> bool:
@@ -636,25 +656,26 @@ class Consul(AbstractLongPollingDCS):
         except (RetryFailedError, InvalidSession, HTTPException, HTTPError, socket.error, socket.timeout) as e:
             raise ConsulError(e)
         except ConsulException:
-            raise ReturnFalseException
+            raise ReturnNoneException
 
-    @catch_return_false_exception
-    def _update_leader(self, leader: Leader) -> bool:
+    @catch_return_none_exception
+    def _update_leader(self, leader: Leader) -> Optional[Tuple[int, str]]:
         retry = self._retry.copy()
 
         self._run_and_handle_exceptions(self._do_refresh_session, True, retry=retry)
 
-        if self._session and leader.session != self._session:
-            retry.ensure_deadline(1, ConsulError('update_leader timeout'))
+        if not self._session:
+            return None
+        if leader.session == self._session:
+            return int(leader.version), self._session
 
-            logger.warning('Recreating the leader key due to session mismatch')
-            self._run_and_handle_exceptions(self._client.kv.delete, self.leader_path, cas=leader.version)
+        retry.ensure_deadline(1, ConsulError('update_leader timeout'))
+        logger.warning('Recreating the leader key due to session mismatch')
+        self._run_and_handle_exceptions(self._client.kv.delete, self.leader_path, cas=leader.version)
 
-            retry.ensure_deadline(0.5, ConsulError('update_leader timeout'))
-
-            self._run_and_handle_exceptions(self._client.kv.put, self.leader_path, self._name, acquire=self._session)
-
-        return bool(self._session)
+        retry.ensure_deadline(0.5, ConsulError('update_leader timeout'))
+        ret = self._run_and_handle_exceptions(self._client.kv.put, self.leader_path, self._name, acquire=self._session)
+        return self._get_leader_lock(retry) if ret else None
 
     @catch_consul_errors
     def initialize(self, create_new: bool = True, sysid: str = '') -> bool:

@@ -5,7 +5,7 @@ import threading
 import time
 
 from collections import defaultdict
-from typing import Any, Callable, Collection, Dict, List, Optional, Set, TYPE_CHECKING, Union
+from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple, TYPE_CHECKING, Union
 
 from pysyncobj import FAIL_REASON, replicated, SyncObj, SyncObjConf
 from pysyncobj.dns_resolver import globalDnsResolver
@@ -476,16 +476,19 @@ class Raft(AbstractDCS):
     def _write_failsafe(self, value: str) -> bool:
         return self._sync_obj.set(self.failsafe_path, value, timeout=1) is not False
 
-    def _update_leader(self, leader: Leader) -> bool:
+    def _update_leader(self, leader: Leader) -> Optional[Tuple[int, None]]:
         ret = self._sync_obj.set(self.leader_path, self._name, ttl=self._ttl,
-                                 handle_raft_error=False, prevValue=self._name) is not False
-        if not ret and self._sync_obj.get(self.leader_path) is None:
-            ret = self.attempt_to_acquire_leader()
-        return ret
+                                 handle_raft_error=False, prevValue=self._name)
+        if isinstance(ret, dict):
+            return ret['index'], None
+        if self._sync_obj.get(self.leader_path) is None:
+            return self.attempt_to_acquire_leader()
+        return None
 
-    def attempt_to_acquire_leader(self) -> bool:
-        return self._sync_obj.set(self.leader_path, self._name, ttl=self._ttl,
-                                  handle_raft_error=False, prevExist=False) is not False
+    def attempt_to_acquire_leader(self) -> Optional[Tuple[int, None]]:
+        ret = self._sync_obj.set(self.leader_path, self._name, ttl=self._ttl,
+                                 handle_raft_error=False, prevExist=False)
+        return (ret['index'], None) if isinstance(ret, dict) else None
 
     def set_failover_value(self, value: str, version: Optional[int] = None) -> bool:
         return self._sync_obj.set(self.failover_path, value, prevIndex=version) is not False

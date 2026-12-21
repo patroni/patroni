@@ -948,6 +948,15 @@ class Cluster(NamedTuple('Cluster',
         """The name of the leader if defined otherwise ``None``."""
         return self.leader and self.leader.name
 
+    def with_leader(self, leader: Leader) -> 'Cluster':
+        """Replace the leader key without changing the rest of the cluster snapshot.
+
+        :param leader: the newly acquired or renewed leader key.
+
+        :returns: a shallow copy of the :class:`Cluster` with *leader* as its leader key.
+        """
+        return Cluster(*self[:2], leader, *self[3:])
+
     def is_unlocked(self) -> bool:
         """Check if the cluster does not have the leader.
 
@@ -1443,12 +1452,12 @@ class Cluster(NamedTuple('Cluster',
         return next(iter(sorted(m.patroni_version for m in self.members if m.patroni_version)), None)
 
 
-class ReturnFalseException(Exception):
-    """Exception to be caught by the :func:`catch_return_false_exception` decorator."""
+class ReturnNoneException(Exception):
+    """Exception to be caught by the :func:`catch_return_none_exception` decorator."""
 
 
-def catch_return_false_exception(func: Callable[..., Any]) -> Any:
-    """Decorator function for catching functions raising :exc:`ReturnFalseException`.
+def catch_return_none_exception(func: Callable[..., Any]) -> Any:
+    """Return ``None`` if the wrapped function raises :exc:`ReturnNoneException`.
 
     :param func: function to be wrapped.
 
@@ -1458,8 +1467,8 @@ def catch_return_false_exception(func: Callable[..., Any]) -> Any:
     def wrapper(*args: Any, **kwargs: Any):
         try:
             return func(*args, **kwargs)
-        except ReturnFalseException:
-            return False
+        except ReturnNoneException:
+            return None
 
     return wrapper
 
@@ -1939,7 +1948,7 @@ class AbstractDCS(ClusterSite, abc.ABC):
         return list(sorted(self._last_retain_slots.keys())) or None
 
     @abc.abstractmethod
-    def _update_leader(self, leader: Leader) -> bool:
+    def _update_leader(self, leader: Leader) -> Optional[Tuple[_Version, _Session]]:
         """Update ``leader`` key (or session) ttl.
 
         .. note::
@@ -1951,14 +1960,33 @@ class AbstractDCS(ClusterSite, abc.ABC):
 
         :param leader: a reference to a current :class:`leader` object.
 
-        :returns: ``True`` if ``leader`` key (or session) has been updated successfully.
+        :returns: the current version and session of the leader key, or ``None`` if renewal failed.
         """
+
+    def _renewed_leader(self, leader: Leader, version: _Version, session: _Session) -> Leader:
+        """Update the cached leader key only if the cache still holds the same *leader* object.
+
+        :param leader: the leader key used for renewal.
+        :param version: the key version after renewal.
+        :param session: the session ID or TTL after renewal, or ``None`` if the backend provides neither.
+
+        :returns: *leader* if its version and session are unchanged, otherwise a new :class:`Leader` with
+                  the same member and the updated version and session.
+        """
+        if leader.version == version and leader.session == session:
+            return leader
+
+        renewed = Leader(version, session, leader.member)
+        with self._cluster_thread_lock:
+            if self._cluster is not None and self._cluster.leader is leader:
+                self._cluster = self._cluster.with_leader(renewed)
+        return renewed
 
     def update_leader(self,
                       cluster: Cluster,
                       last_lsn: Optional[int],
                       slots: Optional[Dict[str, int]] = None,
-                      failsafe: Optional[Dict[str, str]] = None) -> bool:
+                      failsafe: Optional[Dict[str, str]] = None) -> Optional[Leader]:
         """Update ``leader`` key (or session) ttl, ``/status``, and ``/failsafe`` keys.
 
         :param cluster: :class:`Cluster` object with information about the current cluster state.
@@ -1966,54 +1994,66 @@ class AbstractDCS(ClusterSite, abc.ABC):
         :param slots: dictionary with permanent slots ``confirmed_flush_lsn``.
         :param failsafe: if defined dictionary passed to :meth:`~AbstractDCS.write_failsafe`.
 
-        :returns: ``True`` if ``leader`` key (or session) has been updated successfully.
+        :returns: the renewed :class:`Leader` key, or ``None`` if renewal failed.
         """
-        if TYPE_CHECKING:  # pragma: no cover
-            assert isinstance(cluster.leader, Leader)
+        if cluster.leader is None:
+            return None
         ret = self._update_leader(cluster.leader)
-        if ret and last_lsn:
+        if ret is None:
+            return None
+
+        leader = self._renewed_leader(cluster.leader, *ret)
+        if last_lsn:
             status: Dict[str, Any] = {self._OPTIME: last_lsn, 'slots': slots or None,
                                       'retain_slots': self._build_retain_slots(cluster, slots),
                                       'current_site': self.site}
             self.write_status(status)
 
-        if ret and failsafe is not None:
+        if failsafe is not None:
             self.write_failsafe(failsafe)
 
-        return ret
+        return leader
 
     @abc.abstractmethod
-    def attempt_to_acquire_leader(self) -> bool:
+    def attempt_to_acquire_leader(self) -> Optional[Tuple[_Version, _Session]]:
         """Attempt to acquire leader lock.
 
         .. note::
             This method should create ``/leader`` key with the value :attr:`~AbstractDCS._name`.
 
             The key must be created atomically. In case the key already exists it should not be
-            overwritten and ``False`` must be returned.
+            overwritten and ``None`` must be returned.
 
             If key creation fails due to DCS not being accessible or because it is not able to
             process requests (hopefully temporary), the :exc:`DCSError` exception should be raised.
 
-        :returns: ``True`` if key has been created successfully.
+        :returns: the version and session of the acquired leader key, or ``None`` if not acquired.
         """
 
-    def acquire_leader_lock(self) -> bool:
-        """Attempt to acquire leader lock.
+    def acquire_leader_lock(self) -> Optional[Leader]:
+        """Acquire the leader key and update the cached cluster without reloading it.
 
         .. note::
-            This method wraps :meth:`~AbstractDCS.attempt_to_acquire_leader`: and is
-            used to reset retention time of physical replication slots that representing
-            members of the cluster when current node is to be promoted to the leader.
+            On success reset the retention time of physical replication slots representing cluster members.
 
-        :returns: ``True`` if the leader key has been created successfully.
+        :returns: the acquired :class:`Leader` key, or ``None`` if not acquired.
         """
         ret = self.attempt_to_acquire_leader()
-        if ret:
-            timestamp = time.monotonic()
+        if ret is None:
+            return None
+
+        version, session = ret
+        timestamp = time.monotonic()
+        with self._cluster_thread_lock:
             # every time we promote we need to reset retention time for slots recorded in the /status key
             self._last_retain_slots = {name: timestamp for name in self._last_status['retain_slots']}
-        return ret
+            member = self._cluster and self._cluster.get_member(self._name, fallback_to_leader=False)
+            if not isinstance(member, Member):
+                member = Member(-1, self._name, None, {})
+            leader = Leader(version, session, member)
+            if self._cluster is not None and self._cluster.is_unlocked():
+                self._cluster = self._cluster.with_leader(leader)
+            return leader
 
     @abc.abstractmethod
     def set_failover_value(self, value: str, version: Optional[Any] = None) -> bool:
