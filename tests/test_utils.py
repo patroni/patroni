@@ -5,9 +5,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from patroni.exceptions import PatroniException
-from patroni.utils import apply_keepalive_limit, enable_keepalive, escape_control_chars, get_major_version, \
-    get_postgres_version, getaddrinfo, keepalive_libpq_params, parse_int, polling_loop, \
-    process_user_options, Retry, RetryFailedError, unquote, validate_directory
+from patroni.utils import apply_keepalive_limit, enable_keepalive, escape_control_chars, \
+    get_major_version, get_postgres_version, getaddrinfo, keepalive_libpq_params, parse_int, \
+    polling_loop, process_user_options, Retry, RetryFailedError, unquote, validate_directory
 
 
 class TestUtils(unittest.TestCase):

@@ -31,8 +31,8 @@ from .exceptions import PostgresConnectionException, PostgresException
 from .interrupt import Interrupter, interruptible_call, interruptible_reader, interruptible_writer, RequestInterrupted
 from .postgresql.misc import postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .thread_pool import PatroniThreadPoolExecutor
-from .utils import cluster_as_json, deep_compare, enable_keepalive, escape_control_chars, getaddrinfo, parse_bool, \
-    parse_int, patch_config, Retry, RetryFailedError, split_host_port, tzutc, uri
+from .utils import cluster_as_json, deep_compare, enable_keepalive, escape_control_chars, getaddrinfo, \
+    parse_bool, parse_int, patch_config, Retry, RetryFailedError, split_host_port, tzutc, uri
 
 logger = logging.getLogger(__name__)
 
