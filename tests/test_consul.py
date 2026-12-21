@@ -478,22 +478,32 @@ class TestConsul(unittest.TestCase):
             self.assertIn('Failed to register service foo', logs.output[0])
             self.assertIn('invalid service', logs.output[0])
 
-    def test_service_parameters_json_serializable(self):
+    def test_service_parameters_invalid_values(self):
         d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
              'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
         reload_config = {'consul': {
             'host': 'localhost:1', 'register_service': True,
-            'service_parameters': {'meta': {'deployed': datetime.date(2026, 12, 21)}, 'weights': {'Passing': 10}},
+            'service_parameters': {
+                'meta': {'version': 15},
+                'weights': {'Passing': '10'},
+                'tagged_addresses': {'lan': datetime.date(2026, 12, 21)},
+                'connect': {'sidecar_service': {}},
+            },
         }, 'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
         with self.assertLogs('patroni.dcs.consul', level='WARNING') as logs:
             self.c.reload_config(reload_config)
-        self.assertIn('consul.service_parameters.meta', logs.output[0])
+        output = '\n'.join(logs.output)
+        self.assertIn("Ignoring consul.service_parameters.meta: 'meta' keys and values must be strings", output)
+        self.assertIn("Ignoring consul.service_parameters.weights: 'weights' values must be integers", output)
+        self.assertIn('Ignoring consul.service_parameters.tagged_addresses: value is not JSON serializable', output)
         register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token',
-                                       'meta', 'weights')
+                                       'meta', 'weights', 'tagged_addresses', 'connect', 'locality')
         with patch.object(Agent.Service, 'register', register):
             self.assertTrue(self.c.update_service(d, d, force=True))
-            self.assertNotIn('meta', register.call_args[1])
-            self.assertEqual(register.call_args[1]['weights'], {'Passing': 10})
+            kwargs = register.call_args[1]
+            self.assertEqual(kwargs['connect'], {'sidecar_service': {}})
+            for key in ('meta', 'weights', 'tagged_addresses'):
+                self.assertNotIn(key, kwargs)
 
     @patch.object(KV, 'put', Mock(side_effect=ConsulException))
     def test_reload_config(self):

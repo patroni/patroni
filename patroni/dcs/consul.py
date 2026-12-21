@@ -23,6 +23,7 @@ from ..interrupt import make_interruptible, WatchInterrupted
 from ..postgresql.misc import PostgresqlRole, PostgresqlState
 from ..postgresql.mpp import AbstractMPP
 from ..utils import deep_compare, parse_bool, Retry, RetryFailedError, split_host_port, uri, USER_AGENT
+from ..validator import consul_service_parameter_error
 from . import AbstractLongPollingDCS, catch_return_false_exception, Cluster, ClusterConfig, \
     Failover, Leader, Member, ReturnFalseException, Status, SyncState, TimelineHistory
 
@@ -231,8 +232,8 @@ def force_if_last_failed(func: Callable[..., Any]) -> Callable[..., Any]:
 def _service_parameters_from_config(params: Any) -> Dict[str, Any]:
     """Return known Consul service registration parameters from *params*.
 
-    Unknown keys are ignored, and values that cannot be encoded as JSON are dropped, so they can never
-    replace values managed by Patroni or break service registration.
+    Unknown keys are ignored, and values with an invalid structure or that cannot be encoded as JSON are dropped,
+    so they can never replace values managed by Patroni or break service registration.
     """
     if not isinstance(params, dict):
         if params is not None:
@@ -245,6 +246,10 @@ def _service_parameters_from_config(params: Any) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
     for key in CONSUL_SERVICE_PARAMETERS:
         if key not in params:
+            continue
+        error = consul_service_parameter_error(key, params[key])
+        if error:
+            logger.warning('Ignoring consul.service_parameters.%s: %s', key, error)
             continue
         try:
             json.dumps(params[key])

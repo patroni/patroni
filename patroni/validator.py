@@ -191,10 +191,33 @@ def validate_host_port(host_port: str, listen: bool = False, multiple_hosts: boo
 CONSUL_SERVICE_PARAMETERS = ('meta', 'weights', 'tagged_addresses', 'connect', 'locality')
 
 
-def validate_consul_service_parameters(value: Any) -> bool:
-    """Check the structure of ``consul.service_parameters``.
+def consul_service_parameter_error(key: str, value: Any) -> OptionalType[str]:
+    """Return why *value* is not a valid Consul service parameter *key*, or ``None`` if it is valid.
 
     Consul validates the values of these fields. This check only rejects unsupported field names and wrong types.
+
+    :param key: name of the Consul service registration parameter.
+    :param value: value of the parameter to be validated.
+
+    :returns: an error message if the parameter is invalid, otherwise ``None``.
+    """
+    if key not in CONSUL_SERVICE_PARAMETERS:
+        return "contains unsupported parameter '{0}'".format(key)
+    if not isinstance(value, dict):
+        return "'{0}' must be a mapping".format(key)
+    if key == 'meta':
+        for meta_key, meta_value in cast(Dict[Any, Any], value).items():
+            if not isinstance(meta_key, str) or not isinstance(meta_value, str):
+                return "'meta' keys and values must be strings"
+    elif key == 'weights':
+        for weight in cast(Dict[Any, Any], value).values():
+            if not isinstance(weight, int) or isinstance(weight, bool):
+                return "'weights' values must be integers"
+    return None
+
+
+def validate_consul_service_parameters(value: Any) -> bool:
+    """Check the structure of ``consul.service_parameters``.
 
     :param value: value of ``consul.service_parameters`` to be validated.
 
@@ -207,18 +230,9 @@ def validate_consul_service_parameters(value: Any) -> bool:
         raise ConfigParseError('must be a mapping')
     value = cast(Dict[str, Any], value)
     for key, param in value.items():
-        if key not in CONSUL_SERVICE_PARAMETERS:
-            raise ConfigParseError("contains unsupported parameter '{0}'".format(key))
-        if not isinstance(param, dict):
-            raise ConfigParseError("'{0}' must be a mapping".format(key))
-        if key == 'meta':
-            for meta_key, meta_value in cast(Dict[Any, Any], param).items():
-                if not isinstance(meta_key, str) or not isinstance(meta_value, str):
-                    raise ConfigParseError("'meta' keys and values must be strings")
-        elif key == 'weights':
-            for weight in cast(Dict[Any, Any], param).values():
-                if not isinstance(weight, int) or isinstance(weight, bool):
-                    raise ConfigParseError("'weights' values must be integers")
+        error = consul_service_parameter_error(key, param)
+        if error:
+            raise ConfigParseError(error)
     return True
 
 
