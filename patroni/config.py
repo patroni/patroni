@@ -429,6 +429,11 @@ class Config(object):
                 if validator(value):
                     int_val = parse_int(value) if isinstance(validator, IntValidator) else None
                     pg_params[name] = int_val if isinstance(int_val, int) else value
+                elif name == 'max_locks_per_transaction':
+                    logger.warning("postgresql parameter %s=%s failed validation, defaulting to %s "
+                                   "(%s on PostgreSQL 19 and newer)", name, value,
+                                   ConfigHandler.default_max_locks_per_transaction(0),
+                                   ConfigHandler.default_max_locks_per_transaction(190000))
                 else:
                     logger.warning("postgresql parameter %s=%s failed validation, defaulting to %s",
                                    name, value, ConfigHandler.CMDLINE_OPTIONS[name][0])

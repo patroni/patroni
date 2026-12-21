@@ -357,6 +357,13 @@ class TestConfig(unittest.TestCase):
         expected_params.pop('wal_log_hints')
         self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
 
+        input_params['max_locks_per_transaction'] = 10
+        with patch('patroni.config.logger.warning') as mock_logger:
+            self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
+            mock_logger.assert_any_call(
+                "postgresql parameter %s=%s failed validation, defaulting to %s (%s on PostgreSQL 19 and newer)",
+                'max_locks_per_transaction', 10, 64, 128)
+
     def test__validate_and_adjust_timeouts(self):
         with patch('patroni.config.logger.warning') as mock_logger:
             self.config._validate_and_adjust_timeouts({'ttl': 15})
