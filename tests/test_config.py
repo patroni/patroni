@@ -178,8 +178,18 @@ class TestConfig(unittest.TestCase):
         self.config.set_dynamic_configuration({'ttl': 30, 'postgresql': {'foo': 'bar'}})
         with patch('os.fdopen', Mock(side_effect=IOError)):
             self.config.save_cache()
-        with patch('os.fdopen', MagicMock()):
+        with patch('os.fdopen', MagicMock()), patch('os.fsync') as mock_fsync, \
+                patch('patroni.config.fsync_dir') as mock_fsync_dir:
             self.config.save_cache()
+            mock_fsync.assert_called_once()
+            mock_fsync_dir.assert_called_once()
+        self.config._cache_needs_saving = True
+        with patch('os.fdopen', MagicMock()), patch('os.fsync'), \
+                patch('patroni.config.fsync_dir', Mock(side_effect=OSError)), \
+                patch('patroni.config.logger.warning') as mock_warning:
+            self.config.save_cache()
+            mock_warning.assert_called_once()
+            self.assertFalse(self.config._cache_needs_saving)
 
     def test_standby_cluster_parameters(self):
         dynamic_configuration = {

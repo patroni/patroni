@@ -660,6 +660,8 @@ class ConfigHandler(object):
         if not self.hba_file and not self._config.get('pg_hba'):
             with open(self._pg_hba_conf, 'a') as f:
                 f.write('\n{}\n'.format('\n'.join(config)))
+                f.flush()
+                os.fsync(f.fileno())
             self.set_file_permissions(self._pg_hba_conf)
         return True
 

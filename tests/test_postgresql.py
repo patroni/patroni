@@ -1133,6 +1133,14 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertEqual(get('/tmp'), '/tmp')
             self.assertEqual(get('C:pgsock'), '')  # relative to the current directory of drive C:
 
+    def test_append_pg_hba(self):
+        self.p.config._config.pop('pg_hba', None)
+        with patch('os.fsync') as mock_fsync:
+            self.assertTrue(self.p.config.append_pg_hba(['host all all 0.0.0.0/0 md5']))
+        mock_fsync.assert_called_once()
+        with open(os.path.join(self.p.data_dir, 'pg_hba.conf')) as f:
+            self.assertTrue(f.read().endswith('\nhost all all 0.0.0.0/0 md5\n'))
+
     @patch.object(Bootstrap, 'running_custom_bootstrap', PropertyMock(return_value=True))
     def test_replace_pg_hba_custom_bootstrap_on_windows(self):
         with patch('os.name', 'nt'), patch('os.path.isabs', ntpath.isabs), \
