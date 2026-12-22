@@ -149,6 +149,25 @@ class EtcdHTTPSConnectionPool(InterruptibleHTTPSConnectionPool):
                            'Common Name fallback is disabled')
 
 
+def get_credentials(config: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """Get the username and password for etcd authentication.
+
+    .. note::
+        A username or password embedded in ``proxy`` or ``url`` takes precedence over the ``username`` or ``password``
+        setting.
+
+    :param config: ``etcd`` or ``etcd3`` section of the Patroni configuration.
+
+    :returns: a tuple of username and password, each of them may be ``None``.
+    """
+    username, password = config.get('username'), config.get('password')
+    url = config.get('proxy', config.get('url'))
+    if isinstance(url, str):
+        r = urlparse(url)
+        username, password = r.username or username, r.password or password
+    return username, password
+
+
 class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
 
     ERROR_CLS: Type[Exception]
@@ -284,8 +303,7 @@ class AbstractEtcdClientWithFailover(abc.ABC, etcd.Client, StaleEtcdNodeGuard):
         return etcd_nodes, per_node_timeout, per_node_retries - 1
 
     def reload_config(self, config: Dict[str, Any]) -> None:
-        self.username = config.get('username')
-        self.password = config.get('password')
+        self.username, self.password = get_credentials(config)
 
     def _get_headers(self) -> Dict[str, str]:
         basic_auth = ':'.join((self.username, self.password)) if self.username and self.password else None
@@ -716,8 +734,8 @@ class AbstractEtcd(AbstractDCS):
 
         if 'url' in config and isinstance(config['url'], str):
             r = urlparse(config['url'])
-            config.update({'protocol': r.scheme, 'host': r.hostname, 'port': r.port or 2379,
-                           'username': r.username, 'password': r.password})
+            config.update({'protocol': r.scheme, 'host': r.hostname, 'port': r.port or 2379})
+            config['username'], config['password'] = get_credentials(config)
         elif 'hosts' in config:
             hosts = config.pop('hosts')
             default_port = config.pop('port', 2379)
