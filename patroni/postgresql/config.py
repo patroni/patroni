@@ -718,7 +718,8 @@ class ConfigHandler(object):
     def primary_conninfo_params(self, member: Union[Leader, Member, None]) -> Optional[Dict[str, Any]]:
         if not member or not member.conn_url or member.name == self._postgresql.name:
             return None
-        ret = member.conn_kwargs(self.replication)
+        # libpq treats an empty value as unset, and pg_stat_wal_receiver doesn't show it
+        ret = {k: v for k, v in member.conn_kwargs(self.replication).items() if v != ''}
         if isinstance(member, RemoteMember):
             ret['application_name'] = member.application_name or self._postgresql.name
         else:
@@ -754,11 +755,11 @@ class ConfigHandler(object):
                     'keepalives_count', 'tcp_user_timeout')
 
         def escape(value: Any) -> str:
-            return re.sub(r'([\'\\ ])', r'\\\1', str(value))
+            return re.sub(r'([\'\\\s])', r'\\\1', str(value))
 
         key_ver = {'target_session_attrs': 100000, 'tcp_user_timeout': 120000, **AUTH_ALLOWED_PARAMETERS_VERSIONS}
         return ' '.join('{0}={1}'.format(kw, escape(params[kw])) for kw in keywords
-                        if params.get(kw) is not None and self._postgresql.major_version >= key_ver.get(kw, 0))
+                        if params.get(kw) not in (None, '') and self._postgresql.major_version >= key_ver.get(kw, 0))
 
     def _write_recovery_params(self, fd: ConfigWriter, recovery_params: CaseInsensitiveDict) -> None:
         if self._postgresql.major_version >= 90500:
