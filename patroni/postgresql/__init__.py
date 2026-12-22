@@ -1,3 +1,4 @@
+import concurrent.futures
 import logging
 import os
 import re
@@ -16,7 +17,7 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, TYPE_C
 from dateutil import tz
 from psutil import AccessDenied, Process, TimeoutExpired
 
-from .. import global_config, psycopg
+from .. import global_config, psycopg, thread_pool
 from ..async_executor import CriticalTask
 from ..collections import CaseInsensitiveDict, CaseInsensitiveSet, EMPTY_DICT
 from ..daemon import notify_systemd
@@ -141,6 +142,7 @@ class Postgresql(ClusterSite):
         self._state_entry_timestamp = float('-inf')
 
         self._cluster_info_state = {}
+        self._cluster_info_future: Optional['concurrent.futures.Future[List[Tuple[Any, ...]]]'] = None
         self._should_query_slots = True
         self._enforce_hot_standby_feedback = False
         self._cached_replica_timeline = None
@@ -521,10 +523,31 @@ class Postgresql(ClusterSite):
                                                   and cluster.should_enforce_hot_standby_feedback(self, tags))
             self._should_query_slots = global_config.member_slots_ttl > 0 or cluster.has_permanent_slots(self, tags)
 
+    def _query_cluster_info(self) -> List[Tuple[Any, ...]]:
+        """Execute :attr:`cluster_info_query`, waiting for the result at most ``retry_timeout / 2`` seconds.
+
+        .. note::
+            ``statement_timeout`` is enforced by PostgreSQL itself, which could be too late when the backend is
+            starved of resources. Therefore the query runs in the thread pool and could outlive the wait. The
+            connection stays busy until the query finishes, so next calls wait for the same query instead of
+            sending a new one. The timeout is not retried, like a query canceled by ``statement_timeout``.
+
+        :returns: a query response as a list of tuples.
+        :raises:
+            :exc:`concurrent.futures.TimeoutError`: if the query did not finish in time.
+        """
+        future = self._cluster_info_future = self._cluster_info_future or \
+            thread_pool.get_executor().submit(self._query, self.cluster_info_query)
+        try:
+            return future.result(float(self.config.get('retry_timeout', 10) or 0) / 2.0)
+        finally:
+            if future.done():
+                self._cluster_info_future = None
+
     def _cluster_info_state_get(self, name: str) -> Optional[Any]:
         if not self._cluster_info_state:
             try:
-                result = self._is_leader_retry(self._query, self.cluster_info_query)[0]
+                result = self._is_leader_retry(self._query_cluster_info)[0]
                 cluster_info_state = dict(zip(['timeline', 'wal_position', 'replay_lsn',
                                                'receive_lsn', 'replay_paused', 'pg_control_timeline',
                                                'received_tli', 'write_location', 'slot_name', 'conninfo',
@@ -539,6 +562,8 @@ class Postgresql(ClusterSite):
                     self._cluster_info_state = {'error': str(e)}
                 else:
                     raise
+            except concurrent.futures.TimeoutError:
+                self._cluster_info_state = {'error': 'monitoring query did not finish in time'}
             except RetryFailedError as e:  # SELECT failed two times
                 self._cluster_info_state = {'error': str(e)}
                 if not self.is_starting() and self.pg_isready() == PgIsReadyStatus.REJECT:

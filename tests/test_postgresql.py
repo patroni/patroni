@@ -10,7 +10,7 @@ import unittest
 
 from copy import deepcopy
 from pathlib import Path
-from threading import current_thread, Thread
+from threading import current_thread, Event, Thread
 from unittest import mock
 from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
@@ -1622,6 +1622,20 @@ class TestPostgresql(BaseTestPostgresql):
             type(mock_diag).sqlstate = PropertyMock(return_value='54023')  # TooManyArguments
             self.p.reset_cluster_info_state(None)
             self.assertRaises(psycopg.OperationalError, self.p.received_timeline)
+
+    def test__query_cluster_info(self):
+        self.p.config._config['retry_timeout'] = 0.02
+        event = Event()
+        query = self.p._query
+        with patch.object(Postgresql, '_query', Mock(side_effect=lambda *args: event.wait() and query(*args))) as mock:
+            for _ in range(2):  # the next HA loop waits for the same query
+                self.p.reset_cluster_info_state(None)
+                self.assertFalse(self.p.is_primary())
+            event.set()
+            self.p._cluster_info_future.result()
+            self.p.reset_cluster_info_state(None)
+            self.assertTrue(self.p.is_primary())
+            mock.assert_called_once()
 
 
 @patch('subprocess.call', Mock(return_value=0))

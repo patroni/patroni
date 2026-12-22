@@ -305,6 +305,7 @@ class PostgresInit(unittest.TestCase):
                    'trigger_file': 'bla', 'stats_temp_directory': '/tmp', 'zero_damaged_pages': 'off',
                    'force_parallel_mode': '1', 'constraint_exclusion': '',
                    'max_stack_depth': 2048, 'vacuum_cost_limit': -1, 'vacuum_cost_delay': 200}
+    _executor = ThreadPoolExecutor(1)
 
     @patch('patroni.psycopg._connect', psycopg_connect)
     @patch('patroni.postgresql.CallbackExecutor', Mock())
@@ -317,6 +318,9 @@ class PostgresInit(unittest.TestCase):
     @patch.object(ConfigHandler, '_unix_sockets_supported', PropertyMock(return_value=True))
     @patch.object(Postgresql, 'get_postgres_role_from_data_directory', Mock(return_value='primary'))
     def setUp(self):
+        executor = patch('patroni.thread_pool.get_executor', Mock(return_value=PostgresInit._executor))
+        executor.start()
+        self.addCleanup(executor.stop)
         self._tmp_dir = 'data'
         data_dir = os.path.join(self._tmp_dir, 'test0')
         config = {'name': 'postgresql0', 'scope': 'batman', 'data_dir': data_dir,
