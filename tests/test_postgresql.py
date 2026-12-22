@@ -12,7 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from threading import current_thread, Thread
 from unittest import mock
-from unittest.mock import call, MagicMock, Mock, mock_open, patch, PropertyMock
+from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
 import psutil
 
@@ -1109,8 +1109,8 @@ class TestPostgresql(BaseTestPostgresql):
                     ('archive_mode', 'off', None, 'enum', 'postmaster', None, 'False', True),
                     ('DateStyle', 'ISO, DMY', None, 'string', 'user', None, 'iso, dmy', True)]
         wal_compression = ('wal_compression', 'pglz', None, 'enum', 'superuser', None)
-        wal_compression_changed = [call("Changed %s from '%s' to '%s'", 'wal_compression', 'pglz', 'on'),
-                                   call('Reloading PostgreSQL configuration.')]
+        wal_compression_changed = [mock.call("Changed %s from '%s' to '%s'", 'wal_compression', 'pglz', 'on'),
+                                   mock.call('Reloading PostgreSQL configuration.')]
 
         def reload_config(rows):
             queries = []
@@ -1130,7 +1130,7 @@ class TestPostgresql(BaseTestPostgresql):
 
         # pg_settings shows different values, but they are the same in postgresql.conf and the file is applied
         (sql, params), calls = reload_config(settings + [wal_compression + ('on', True)])
-        self.assertEqual(calls, [call('No PostgreSQL configuration items changed, nothing to reload.')])
+        self.assertEqual(calls, [mock.call('No PostgreSQL configuration items changed, nothing to reload.')])
         self.assertIn('pg_file_settings', sql)
         self.assertEqual(params[0], self.p.config._postgresql_conf)
 
