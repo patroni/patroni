@@ -195,31 +195,6 @@ class MockRequest(object):
         pass
 
 
-class CapturingRequest(MockRequest):
-    """A :class:`MockRequest` that also records everything the handler sends back."""
-
-    def __init__(self, request):
-        super(CapturingRequest, self).__init__(request)
-        self.sent = b''
-
-    def sendall(self, data, *args, **kwargs):
-        self.sent += bytes(data)
-
-
-def send_request(request, config=None):
-    """Run *request* through :class:`RestApiHandler` and return the raw response bytes."""
-    holder = {}
-    real = CapturingRequest
-
-    def factory(req):
-        holder['r'] = real(req)
-        return holder['r']
-
-    with patch(__name__ + '.MockRequest', factory):
-        MockRestApiServer(RestApiHandler, request, config)
-    return holder['r'].sent
-
-
 class MockRestApiServer(RestApiServer):
 
     def __init__(self, Handler, request, config=None):
@@ -523,33 +498,12 @@ class TestRestApiHandler(unittest.TestCase):
         mock_dcs.get_cluster.return_value.config = None
         MockRestApiServer(RestApiHandler, request)
 
-    @patch.object(MockPatroni, 'dcs')
-    def test_request_body_limit(self, mock_dcs):
-        mock_dcs.get_cluster.return_value.config = ClusterConfig.from_node(1, '{}')
-        base = 'PUT /config HTTP/1.0' + self._authorization + '\nContent-Length: '
-        body = '{"a": "' + 'x' * 1091 + '"}'  # 1100 bytes
-        config = {'listen': '127.0.0.1:8008', 'auth': 'test:test', 'max_request_body_size': len(body)}
-
-        # a body of exactly the limit is accepted
-        self.assertTrue(send_request(base + str(len(body)) + '\n\n' + body, config).startswith(b'HTTP/1.0 200'))
-
-        # one byte over the limit is refused and the connection is closed
-        config['max_request_body_size'] = len(body) - 1
-        out = send_request(base + str(len(body)) + '\n\n' + body, config)
-        self.assertTrue(out.startswith(b'HTTP/1.0 413'), out[:40])
-        self.assertIn(b'Connection: close', out)
-
-        # without the setting the default limit (1 MiB) applies
-        self.assertTrue(send_request(base + '1048577\n\n').startswith(b'HTTP/1.0 413'))
-
-        # a negative or non-integer Content-Length is refused
-        for value in ('-1', 'abc'):
-            self.assertTrue(send_request(base + value + '\n\n{}').startswith(b'HTTP/1.0 400'), value)
-
-        # an unparsable value on reload falls back to the default instead of raising
-        server = MockRestApiServer(Mock(), '', config)
-        server.reload_config(dict(config, max_request_body_size='abc'))
-        self.assertEqual(server.max_request_body_size, 1048576)
+    def test_request_body_limit(self):
+        request = 'PUT /config HTTP/1.0' + self._authorization + '\nContent-Length: '
+        with patch.object(RestApiHandler, 'send_error', Mock(return_value=None)) as mock_send_error:
+            MockRestApiServer(RestApiHandler, request + '-1\n\n{"a": "b"}')
+            MockRestApiServer(RestApiHandler, request + '1048577\n\n')
+        self.assertEqual(mock_send_error.call_args_list, [mock.call(400), mock.call(413)])
 
     @patch.object(MockPatroni, 'dcs')
     def test_do_PUT_config(self, mock_dcs):

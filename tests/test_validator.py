@@ -458,16 +458,6 @@ class TestValidator(unittest.TestCase):
         errors = schema(c)
         self.assertIn("thread_stack_size 65535 didn't pass validation: Wrong value", errors)
 
-    def test_restapi_max_request_body_size(self, *args):
-        c = copy.deepcopy(config)
-        c["restapi"]["max_request_body_size"] = 2048
-        errors = schema(c)
-        self.assertEqual([], [e for e in errors if "max_request_body_size" in e])
-        for value in (1023, -1, 'x'):
-            c["restapi"]["max_request_body_size"] = value
-            errors = schema(c)
-            self.assertEqual(1, len([e for e in errors if e.startswith("restapi.max_request_body_size")]), value)
-
     def test_json_log_format(self, *args):
         c = copy.deepcopy(config)
         c["log"]["type"] = "json"

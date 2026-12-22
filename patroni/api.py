@@ -794,6 +794,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
             If request body is expected but `content-length` HTTP header is absent, then write an HTTP response
             with HTTP status ``411``.
 
+            If `content-length` is bigger than ``restapi.max_request_body_size``, then write an HTTP response with HTTP
+            status ``413``, without reading the body.
+
             If request body is expected but contains nothing, or if an exception is faced, then write an HTTP
             response with HTTP status ``400``.
 
@@ -807,14 +810,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
             return self.send_error(411) if not body_is_optional else {}
         try:
             content_length = int(self.headers.get('content-length') or 0)
-        except ValueError:
-            return self.send_error(400)
-        if content_length < 0:
-            return self.send_error(400)
-        if content_length > self.server.max_request_body_size:
-            # send_error() sends "Connection: close", which also closes the connection, so the unread body is dropped.
-            return self.send_error(413)
-        try:
+            if content_length < 0 or content_length > self.server.max_request_body_size:
+                return self.send_error(400 if content_length < 0 else 413)
             if content_length == 0 and body_is_optional:
                 return {}
             request = json.loads(self.rfile.read(content_length).decode('utf-8'))
