@@ -68,6 +68,7 @@ from .postgresql.misc import postgres_version_to_int, PostgresqlRole, Postgresql
 from .postgresql.mpp import get_mpp
 from .request import PatroniRequest
 from .utils import cluster_as_json, patch_config, polling_loop
+from .validator import Schema, validate_dynamic_config
 from .version import __version__
 
 CONFIG_DIR_PATH = click.get_app_dir('patroni')
@@ -2114,8 +2115,7 @@ def apply_config_changes(before_editing: str, data: Dict[str, Any], kvpairs: Lis
 def parse_yaml_config(content: Any) -> Dict[str, Any]:
     """Parse *content* as a YAML document that holds Patroni configuration.
 
-    An empty document is rejected, so that an empty file or input never replaces the existing configuration. An
-    explicit ``{}`` is accepted.
+    An empty document is rejected, so that an empty file or input never replaces the existing configuration.
 
     :param content: YAML string or stream to parse.
 
@@ -2127,8 +2127,31 @@ def parse_yaml_config(content: Any) -> Dict[str, Any]:
     data = yaml.safe_load(content)
     if not isinstance(data, dict):
         raise PatroniCtlException('Configuration must be a YAML mapping, but the provided document is {0}'.format(
-            'empty' if data is None else 'a ' + type(data).__name__))
+            'empty' if data is None else 'of type ' + type(data).__name__))
     return cast(Dict[str, Any], data)
+
+
+def validate_config_changes(data: Dict[str, Any], changed_data: Dict[str, Any]) -> None:
+    """Validate the dynamic configuration that is about to be written to the DCS.
+
+    Only problems that the current configuration doesn't already have are reported, so that an old value that doesn't
+    comply with the schema doesn't block unrelated changes.
+
+    :param data: current configuration.
+    :param changed_data: configuration after changes.
+
+    :raises:
+        :class:`PatroniCtlException`: if *changed_data* is empty or has new validation errors.
+    """
+    if not changed_data:
+        raise PatroniCtlException('Configuration must not be empty')
+
+    validate = Schema(validate_dynamic_config)
+    # The validator may fill in defaults, therefore it gets copies
+    known_errors = validate(copy.deepcopy(data))
+    errors = [error for error in validate(copy.deepcopy(changed_data)) if error not in known_errors]
+    if errors:
+        raise PatroniCtlException('Invalid configuration:\n' + '\n'.join(errors))
 
 
 def apply_yaml_file(data: Dict[str, Any], filename: str) -> Tuple[str, Dict[str, Any]]:
@@ -2232,6 +2255,7 @@ def edit_config(cluster_name: str, group: Optional[int], force: bool, quiet: boo
     :raises:
         :class:`PatroniCtlException`: if
             * Configuration is absent from DCS; or
+            * The new configuration is empty or invalid; or
             * Detected a concurrent modification of the configuration in the DCS.
     """
     dcs = get_dcs(cluster_name, group)
@@ -2263,6 +2287,8 @@ def edit_config(cluster_name: str, group: Optional[int], force: bool, quiet: boo
         if not quiet:
             click.echo("Not changed")
         return
+
+    validate_config_changes(cluster.config.data, changed_data)
 
     if not quiet:
         show_diff(before_editing, after_editing)
