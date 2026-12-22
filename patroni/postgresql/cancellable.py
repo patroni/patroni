@@ -243,11 +243,20 @@ class CancellableSubprocess(CancellableExecutor):
             self._collect_children()
             self._process.terminate()
 
+        exited = False
         for _ in polling_loop(10):
             with self._lock:
-                if self._process is None or not self._process.is_running():
+                if self._process is None:
                     return
-            if kill:
+                try:
+                    # an exited process stays a zombie while call() is still reading its pipes
+                    exited = not self._process.is_running() or self._process.status() == psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    exited = True
+            if exited or kill:
                 break
 
-        self._kill_process()
+        if not exited:
+            self._kill_process()
+        # children that inherited the pipes keep call() from reaching its finally block
+        self._kill_children()
