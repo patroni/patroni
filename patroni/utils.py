@@ -318,10 +318,13 @@ def convert_to_base_unit(value: Union[int, float], unit: str, base_unit: Optiona
     :Example:
 
         >>> convert_to_base_unit(1, 'GB', '256MB')
-        4
+        4.0
 
         >>> convert_to_base_unit(1, 'GB', 'MB')
-        1024
+        1024.0
+
+        >>> convert_to_base_unit(30.1, 'GB', '8kB')
+        3945216.0
 
         >>> convert_to_base_unit(1, 'gB', '512MB') is None
         True
@@ -339,7 +342,7 @@ def convert_to_base_unit(value: Union[int, float], unit: str, base_unit: Optiona
     if unit in convert_tbl and base_unit in convert_tbl[unit]:
         value *= convert_tbl[unit][base_unit] / float(base_value)
         if unit in round_order:
-            multiplier = convert_tbl[round_order[unit]][base_unit]
+            multiplier = convert_tbl[round_order[unit]][base_unit] / float(base_value)
             value = round(value / float(multiplier)) * multiplier
         return value
 
@@ -624,6 +627,9 @@ def compare_values(vartype: str, unit: Optional[str], settings_value: Any, confi
         True
 
         >>> compare_values('integer', 'kB', 4098, '4097.5kB')
+        True
+
+        >>> compare_values('integer', '8kB', 170368, '1.3GB')
         True
     """
     converters: Dict[str, Callable[[str, Optional[str]], Union[None, bool, int, float, str]]] = {
