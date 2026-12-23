@@ -348,6 +348,15 @@ class TestConfig(unittest.TestCase):
         expected_params.pop('max_connections')
         self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
 
+        # boolean parameters accept the same prefixes as PostgreSQL
+        expected_params.update({'track_commit_timestamp': 't', 'wal_log_hints': 'f'})
+        input_params.update({'track_commit_timestamp': 't', 'wal_log_hints': 'f'})
+        self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
+
+        input_params['wal_log_hints'] = 'o'
+        expected_params.pop('wal_log_hints')
+        self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
+
     def test__validate_and_adjust_timeouts(self):
         with patch('patroni.config.logger.warning') as mock_logger:
             self.config._validate_and_adjust_timeouts({'ttl': 15})
