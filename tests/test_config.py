@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 from patroni import global_config
 from patroni.config import ClusterConfig, Config, ConfigParseError
 from patroni.postgresql.misc import PostgresqlRole
+from patroni.utils import SyncCrossSiteMode
 
 from .test_ha import get_cluster_initialized_with_only_leader
 
@@ -29,6 +30,10 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(self.config.set_dynamic_configuration({'standby_cluster': {}, 'postgresql': {
             'parameters': {'cluster_name': 1, 'hot_standby': 1, 'wal_keep_size': 1,
                            'track_commit_timestamp': 1, 'wal_level': 1, 'max_connections': '100'}}}))
+        # used to calculate TCP keepalive settings for connections to other members
+        self.assertTrue(self.config.set_dynamic_configuration({'ttl': 40, 'loop_wait': 5, 'retry_timeout': 7}))
+        self.assertEqual({k: self.config['postgresql'][k] for k in ('ttl', 'loop_wait', 'retry_timeout')},
+                         {'ttl': 40, 'loop_wait': 5, 'retry_timeout': 7})
 
     def test_reload_local_configuration(self):
         os.environ.update({
@@ -44,6 +49,7 @@ class TestConfig(unittest.TestCase):
             'PATRONI_LOG_FILE_NUM': '5',
             'PATRONI_LOG_MODE': '0123',
             'PATRONI_CITUS_DATABASE': 'citus',
+            'PATRONI_CITUS_DATABASES': '[citus]',
             'PATRONI_CITUS_GROUP': '0',
             'PATRONI_CITUS_HOST': '0',
             'PATRONI_RESTAPI_THREAD_POOL_SIZE': '5',
@@ -101,6 +107,66 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(config.reload_local_configuration())
             self.assertIsNone(config.reload_local_configuration())
 
+    def test_etcd_auth_from_environment_without_other_etcd_settings(self):
+        """Credentials-only PATRONI_ETCD(3)_USERNAME/PASSWORD must reach the config."""
+        for dcs in ('etcd', 'etcd3'):
+            with patch.dict('os.environ', {
+                'PATRONI_{0}_USERNAME'.format(dcs.upper()): 'etcd-user',
+                'PATRONI_{0}_PASSWORD'.format(dcs.upper()): 'etcd-pass',
+            }, clear=True):
+                env_config = Config._build_environment_configuration()
+            self.assertEqual(env_config, {dcs: {'username': 'etcd-user', 'password': 'etcd-pass'}})
+
+        with patch.dict('os.environ', {}, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertNotIn('etcd', env_config)
+        self.assertNotIn('etcd3', env_config)
+
+        # Role credentials are consumed before the generic suffix loop, so they
+        # stay under postgresql.authentication and do not open their own section.
+        with patch.dict('os.environ', {
+            'PATRONI_REPLICATION_USERNAME': 'replicator',
+            'PATRONI_REPLICATION_PASSWORD': 'rep-pass',
+            'PATRONI_ETCD_USERNAME': 'etcd-user',
+            'PATRONI_RAFT_PASSWORD': 'raft-secret',
+        }, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config['etcd'], {'username': 'etcd-user'})
+        self.assertEqual(env_config['raft'], {'password': 'raft-secret'})
+        self.assertNotIn('replication', env_config)
+        self.assertEqual(env_config['postgresql']['authentication']['replication'], {
+            'username': 'replicator',
+            'password': 'rep-pass',
+        })
+
+        def open_mock(fname, *args, **kwargs):
+            return io.StringIO('name: postgres0\netcd3:\n  hosts: 127.0.0.1:2379\n')
+
+        with patch.dict('os.environ', {
+            'PATRONI_ETCD3_USERNAME': 'etcd-user',
+            'PATRONI_ETCD3_PASSWORD': 'etcd-pass',
+        }, clear=True):
+            with patch('os.path.exists', Mock(return_value=True)):
+                with patch('os.path.isfile', Mock(side_effect=lambda fname: fname == 'postgres0.yml')):
+                    with patch('builtins.open', MagicMock(side_effect=open_mock)):
+                        config = Config('postgres0.yml')
+        self.assertEqual(config.local_configuration['etcd3'], {
+            'hosts': '127.0.0.1:2379',
+            'username': 'etcd-user',
+            'password': 'etcd-pass',
+        })
+
+    def test_restapi_thread_pool_size_from_environment(self):
+        with patch.dict('os.environ', {'PATRONI_RESTAPI_THREAD_POOL_SIZE': '10'}, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config, {'restapi': {'thread_pool_size': 10}})
+
+    def test_consul_scheme_from_environment(self):
+        with patch.dict('os.environ', {'PATRONI_CONSUL_HOST': '127.0.0.1:8501',
+                                       'PATRONI_CONSUL_SCHEME': 'https'}, clear=True):
+            env_config = Config._build_environment_configuration()
+        self.assertEqual(env_config, {'consul': {'host': '127.0.0.1:8501', 'scheme': 'https'}})
+
     @patch('tempfile.mkstemp', Mock(return_value=[3000, 'blabla']))
     @patch('os.path.exists', Mock(return_value=True))
     @patch('os.remove', Mock(side_effect=IOError))
@@ -120,7 +186,8 @@ class TestConfig(unittest.TestCase):
             'standby_cluster': {
                 'create_replica_methods': ['wal_e', 'basebackup'],
                 'host': 'localhost',
-                'port': 5432
+                'port': 5432,
+                'application_name': 'standby_cluster'
             }
         }
         self.config.set_dynamic_configuration(dynamic_configuration)
@@ -398,3 +465,26 @@ class TestConfig(unittest.TestCase):
         # Modifying the result should not affect the config
         result['parameters']['shared_buffers'] = '1GB'
         self.assertEqual(self.config['postgresql']['parameters']['shared_buffers'], '256MB')
+
+    def test_global_config_sync_cross_site_mode(self):
+        config = {'synchronous_mode': True, 'synchronous_cross_site': 'invalid'}
+        cluster = get_cluster_initialized_with_only_leader(cluster_config=ClusterConfig(1, config, 1))
+        test_config = global_config.from_cluster(cluster)
+        with self.assertLogs('patroni.global_config', level='WARNING') as logs:
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+            # the invalid value is logged again after it was changed
+            config = {'synchronous_mode': True, 'synchronous_cross_site': 'Remote_Only'}
+            test_config.update(get_cluster_initialized_with_only_leader(cluster_config=ClusterConfig(2, config, 2)))
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.REMOTE_ONLY)
+            test_config.update(cluster)
+            self.assertEqual(test_config.sync_cross_site_mode, SyncCrossSiteMode.ANY)
+        self.assertEqual(logs.output, 2 * ["WARNING:patroni.global_config:"
+                                           "Invalid value of synchronous_cross_site: 'invalid', defaulting to 'any'"])
+
+    def test_build_effective_configuration_invalid_citus(self):
+        for citus in ({'group': 0, 'databases': ['citus', 1]}, {'group': 0, 'databases': 'citus'}, {'group': 0},
+                      {'group': 0, 'databases': []}, {'group': 0, 'database': 'citus', 'databases': ['citus']}):
+            self.assertNotIn('citus', self.config._build_effective_configuration({}, {'citus': citus}))
+        for citus in ({'group': 0, 'databases': ['citus', 'foo']}, {'group': 0, 'database': 'citus'}):
+            self.assertEqual(self.config._build_effective_configuration({}, {'citus': citus})['citus'], citus)

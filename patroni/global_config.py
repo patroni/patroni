@@ -4,6 +4,7 @@ The :class:`GlobalConfig` object is instantiated on import and replaces
 ``patroni.global_config`` module in :data:`sys.modules`, what allows to use
 its properties and methods like they were module variables and functions.
 """
+import logging
 import sys
 import types
 
@@ -11,10 +12,12 @@ from copy import deepcopy
 from typing import Any, cast, Dict, List, Optional, TYPE_CHECKING
 
 from .collections import EMPTY_DICT
-from .utils import parse_bool, parse_int
+from .utils import parse_bool, parse_int, SyncCrossSiteMode
 
 if TYPE_CHECKING:  # pragma: no cover
     from .dcs import Cluster
+
+logger = logging.getLogger(__name__)
 
 
 def __getattr__(mod: types.ModuleType, name: str) -> Any:
@@ -34,6 +37,7 @@ class GlobalConfig(types.ModuleType):
         """Initialize :class:`GlobalConfig` object."""
         super().__init__(__name__)
         self.__config = {}
+        self.__sync_cross_site: Any = SyncCrossSiteMode.ANY.value  # the last seen value, to log an invalid one once
 
     @staticmethod
     def _cluster_has_valid_config(cluster: Optional['Cluster']) -> bool:
@@ -81,14 +85,31 @@ class GlobalConfig(types.ModuleType):
         ret.update(cluster)
         return ret
 
-    def get(self, name: str) -> Any:
+    def get(self, name: str, default: Any = None) -> Any:
         """Gets global configuration value by *name*.
 
         :param name: parameter name.
+        :param default: optional value to return if parameter is not set.
 
-        :returns: configuration value or ``None`` if it is missing.
+        :returns: configuration value or *default* if it is missing.
         """
-        return self.__config.get(name)
+        return self.__config.get(name, default)
+
+    @property
+    def sync_cross_site_mode(self) -> SyncCrossSiteMode:
+        """Currently configured value of ``synchronous_cross_site`` from the global configuration.
+
+        Assume ``any`` if it is not set or invalid. An invalid value is logged once, until the value changes.
+        """
+        value = self.get('synchronous_cross_site', SyncCrossSiteMode.ANY.value)
+        changed = value != self.__sync_cross_site
+        self.__sync_cross_site = value
+        try:
+            return SyncCrossSiteMode(str(value).lower())
+        except ValueError:
+            if changed:
+                logger.warning("Invalid value of synchronous_cross_site: %r, defaulting to 'any'", value)
+            return SyncCrossSiteMode.ANY
 
     def check_mode(self, mode: str) -> bool:
         """Checks whether the certain parameter is enabled.

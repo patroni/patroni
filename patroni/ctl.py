@@ -537,14 +537,16 @@ def get_all_members(cluster: Cluster, group: Optional[int],
     if is_citus_cluster() and group is None:
         clusters.update(cluster.workers)
     if role in (CtlPostgresqlRole.LEADER, CtlPostgresqlRole.PRIMARY, CtlPostgresqlRole.STANDBY_LEADER):
-        # In the DCS the members' role can be one among: ``primary``, ``master``, ``replica`` or ``standby_leader``.
-        # ``primary`` and ``master`` are the same thing.
+        # In the DCS the members' role can be one among: ``primary``, ``master``, ``replica``, ``standby_leader``,
+        # or ``promoted``. ``primary`` and ``master`` are the same thing. ``promoted`` means the member holds the
+        # leader lock but Postgres promotion has not completed yet.
         for cluster in clusters.values():
             if cluster.leader is not None and cluster.leader.name and\
                 (role == CtlPostgresqlRole.LEADER
-                 or cluster.leader.data.get('role') not in (PostgresqlRole.PRIMARY, PostgresqlRole.MASTER)
+                 or cluster.leader.data.get('role') not in (PostgresqlRole.PRIMARY, PostgresqlRole.MASTER,
+                                                            PostgresqlRole.PROMOTED)
                  and role == CtlPostgresqlRole.STANDBY_LEADER
-                 or cluster.leader.data.get('role') != PostgresqlRole.STANDBY_LEADER
+                 or cluster.leader.data.get('role') not in (PostgresqlRole.STANDBY_LEADER, PostgresqlRole.PROMOTED)
                  and role == CtlPostgresqlRole.PRIMARY):
                 yield cluster.leader.member
         return
@@ -1536,7 +1538,7 @@ def topology_sort(members: List[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
     :param members: list of members in the cluster. Each item should contain at least these keys:
 
         * ``name``: name of the node, according to ``name`` configuration;
-        * ``role``: ``leader``, ``standby_leader`` or ``replica``.
+        * ``role``: ``leader``, ``standby_leader``, ``promoted`` or ``replica``.
 
         Cascading replicas are identified through ``tags`` -> ``replicatefrom`` value -- if that is set, and they are
         in fact attached to another replica.
@@ -1549,10 +1551,11 @@ def topology_sort(members: List[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
         in the topology.
     """
     topology: Dict[Optional[str], List[Dict[str, Any]]] = defaultdict(list)
-    leader = next((m for m in members if m['role'].endswith('leader')), {'name': None})
-    replicas = set(member['name'] for member in members if not member['role'].endswith('leader'))
+    leader = next((m for m in members if m['role'] == 'promoted' or m['role'].endswith('leader')), {'name': None})
+    replicas = set(member['name'] for member in members
+                   if member['role'] != 'promoted' and not member['role'].endswith('leader'))
     for member in members:
-        if not member['role'].endswith('leader'):
+        if member['role'] != 'promoted' and not member['role'].endswith('leader'):
             parent = member.get('tags', {}).get('replicatefrom')
             parent = parent if parent and parent != member['name'] and parent in replicas else leader['name']
             topology[parent].append(member)
@@ -1593,7 +1596,8 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
         * ``Site``: site of the Patroni node, as per ``site`` configuration;
         * ``Member``: name of the Patroni node, as per ``name`` configuration;
         * ``Host``: hostname (or IP) and port, as per ``postgresql.listen`` configuration;
-        * ``Role``: ``Leader``, ``Standby Leader``, ``Sync Standby`` or ``Replica``;
+        * ``Role``: ``Leader``, ``Promoted`` (holds the leader lock but promotion has not completed yet),
+          ``Standby Leader``, ``Sync Standby`` or ``Replica``;
         * ``State``: one of :class:`~patroni.postgresql.misc.PostgresqlState`;
         * ``TL``: current timeline in Postgres;
         * ``Receive LSN``: last received LSN (``pg_catalog.pg_last_(xlog|wal)_receive_(location|lsn)()``);
@@ -1704,9 +1708,9 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
         title = 'Cluster'
         title_details = f' ({initialize})'
 
-    site = next(iter(cluster_sites)) if len(cluster_sites) == 1 else ''
-    site = f'Site: {site}, ' if site else ''
-    title = f' {site}{title}: {name}{title_details} '
+    cluster_site = next(iter(cluster_sites)) if len(cluster_sites) == 1 else None
+    site_prefix = f'Site: {cluster_site}, ' if cluster_site else ''
+    title = f' {site_prefix}{title}: {name}{title_details} '
     if fmt in ('pretty', 'topology'):
         columns[columns.index('Replay Lag')] = columns[columns.index('Receive Lag')] = 'Lag'
     print_output(columns, rows,
@@ -2426,8 +2430,10 @@ def change_cluster_role(cluster_name: str, force: bool, standby_config: Optional
 @click.option('--port', help='Port of the remote node', type=int, required=False)
 @click.option('--restore-command', help='Command to restore WAL records from the remote primary', required=False)
 @click.option('--primary-slot-name', help='Name of the slot on the remote node to use for replication', required=False)
+@click.option('--application-name', help='Application name used when connecting to the remote primary', required=False)
 def demote_cluster(cluster_name: str, force: bool, host: Optional[str], port: Optional[int],
-                   restore_command: Optional[str], primary_slot_name: Optional[str]) -> None:
+                   restore_command: Optional[str], primary_slot_name: Optional[str],
+                   application_name: Optional[str]) -> None:
     """Process ``demote-cluster`` command of ``patronictl`` utility.
 
     Demote cluster to a standby cluster.
@@ -2438,6 +2444,7 @@ def demote_cluster(cluster_name: str, force: bool, host: Optional[str], port: Op
     :param port: port of the remote node.
     :param restore_command: command to restore WAL records from the remote primary'.
     :param primary_slot_name: name of the slot on the remote node to use for replication.
+    :param application_name: application name used when connecting to the remote primary.
 
     :raises:
         :class:`PatroniCtlException`: if:
@@ -2452,6 +2459,7 @@ def demote_cluster(cluster_name: str, force: bool, host: Optional[str], port: Op
     data = {k: v for k, v in {'host': host,
                               'port': port,
                               'primary_slot_name': primary_slot_name,
+                              'application_name': application_name,
                               'restore_command': restore_command}.items() if v}
     change_cluster_role(cluster_name, force, data)
 

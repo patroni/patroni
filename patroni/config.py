@@ -19,6 +19,7 @@ from .exceptions import ConfigParseError
 from .file_perm import pg_perm
 from .postgresql.config import ConfigHandler
 from .postgresql.misc import PostgresqlRole
+from .postgresql.mpp import get_mpp
 from .utils import deep_compare, parse_bool, parse_int, parse_real, patch_config
 from .validator import IntValidator, validate_name
 
@@ -103,6 +104,7 @@ class Config(object):
             'host': '',
             'port': '',
             'primary_slot_name': '',
+            'application_name': '',
             'restore_command': '',
             'archive_cleanup_command': '',
             'recovery_min_apply_delay': ''
@@ -549,8 +551,8 @@ class Config(object):
         _set_section_values('restapi', ['listen', 'connect_address', 'certfile', 'keyfile', 'keyfile_password',
                                         'cafile', 'ciphers', 'verify_client', 'http_extra_headers',
                                         'https_extra_headers', 'allowlist', 'allowlist_include_members',
-                                        'request_queue_size', 'handshake_timeout', 'request_timeout',
-                                        'server_tokens'])
+                                        'request_queue_size', 'thread_pool_size', 'handshake_timeout',
+                                        'request_timeout', 'server_tokens'])
         _set_section_values('ctl', ['insecure', 'cacert', 'certfile', 'keyfile', 'keyfile_password'])
         _set_section_values('postgresql', ['listen', 'connect_address', 'proxy_address',
                                            'config_dir', 'data_dir', 'pgpass', 'bin_dir'])
@@ -683,16 +685,20 @@ class Config(object):
                 # PATRONI_(ETCD|CONSUL|ZOOKEEPER|EXHIBITOR|...)_(HOSTS?|PORT|..)
                 name, suffix = (param[len(PATRONI_ENV_PREFIX):].split('_', 1) + [''])[:2]
                 if suffix in ('HOST', 'HOSTS', 'PORT', 'USE_PROXIES', 'PROTOCOL', 'SRV', 'SRV_SUFFIX', 'URL', 'PROXY',
-                              'CACERT', 'CERT', 'KEY', 'VERIFY', 'TOKEN', 'CHECKS', 'DC', 'CONSISTENCY',
+                              'CACERT', 'CERT', 'KEY', 'VERIFY', 'VERIFY_HOSTNAME',
+                              'HOSTNAME_CHECKS_COMMON_NAME', 'TOKEN', 'CHECKS', 'DC', 'CONSISTENCY', 'SCHEME',
                               'REGISTER_SERVICE', 'SERVICE_CHECK_INTERVAL', 'SERVICE_CHECK_TLS_SERVER_NAME',
                               'SERVICE_TAGS', 'NAMESPACE', 'CONTEXT', 'USE_ENDPOINTS', 'SCOPE_LABEL', 'ROLE_LABEL',
                               'POD_IP', 'PORTS', 'LABELS', 'BYPASS_API_SERVICE', 'RETRIABLE_HTTP_CODES', 'KEY_PASSWORD',
-                              'USE_SSL', 'SET_ACLS', 'GROUP', 'DATABASE', 'LEADER_LABEL_VALUE', 'FOLLOWER_LABEL_VALUE',
-                              'STANDBY_LEADER_LABEL_VALUE', 'TMP_ROLE_LABEL', 'AUTH_DATA', 'BOOTSTRAP_LABELS') and name:
+                              'USERNAME', 'PASSWORD', 'USE_SSL', 'SET_ACLS', 'GROUP', 'DATABASE', 'DATABASES',
+                              'LEADER_LABEL_VALUE', 'FOLLOWER_LABEL_VALUE', 'STANDBY_LEADER_LABEL_VALUE',
+                              'TMP_ROLE_LABEL', 'AUTH_DATA', 'BOOTSTRAP_LABELS') and name:
                     value = os.environ.pop(param)
                     if name == 'CITUS':
                         if suffix == 'GROUP':
                             value = parse_int(value)
+                        elif suffix == 'DATABASES':
+                            value = _parse_list(value)
                         elif suffix != 'DATABASE':
                             continue
                     elif suffix == 'PORT':
@@ -701,13 +707,11 @@ class Config(object):
                         value = value and _parse_list(value)
                     elif suffix in ('LABELS', 'SET_ACLS', 'AUTH_DATA', 'BOOTSTRAP_LABELS'):
                         value = _parse_dict(value)
-                    elif suffix in ('USE_PROXIES', 'REGISTER_SERVICE', 'USE_ENDPOINTS', 'BYPASS_API_SERVICE', 'VERIFY'):
+                    elif suffix in ('USE_PROXIES', 'REGISTER_SERVICE', 'USE_ENDPOINTS', 'BYPASS_API_SERVICE',
+                                    'VERIFY', 'VERIFY_HOSTNAME', 'HOSTNAME_CHECKS_COMMON_NAME'):
                         value = parse_bool(value)
                     if value is not None:
                         ret[name.lower()][suffix.lower()] = value
-        for dcs in ('etcd', 'etcd3'):
-            if dcs in ret:
-                ret[dcs].update(_get_auth(dcs))
 
         return ret
 
@@ -726,8 +730,7 @@ class Config(object):
         config = self._safe_copy_dynamic_configuration(dynamic_configuration)
         for name, value in local_configuration.items():
             if name == 'citus':  # remove invalid citus configuration
-                if isinstance(value, dict) and isinstance(cast(Dict[str, Any], value).get('group'), int) \
-                        and isinstance(cast(Dict[str, Any], value).get('database'), str):
+                if get_mpp({name: value}).is_enabled():
                     config[name] = value
             elif name == 'postgresql':
                 for name, value in (value or {}).items():
@@ -777,6 +780,8 @@ class Config(object):
         updated_fields = (
             'name',
             'scope',
+            'ttl',
+            'loop_wait',
             'retry_timeout',
             'citus',
             'site'

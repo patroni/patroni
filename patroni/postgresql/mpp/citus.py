@@ -3,12 +3,11 @@ import re
 import time
 
 from threading import Condition, Event, Thread
-from typing import Any, cast, Collection, Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING, Union
+from typing import Any, cast, Collection, Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from ...dcs import Cluster
 from ...psycopg import connect, ProgrammingError, quote_ident
-from ...utils import parse_int
 from ..misc import PostgresqlRole, PostgresqlState
 from . import AbstractMPP, AbstractMPPHandler
 
@@ -339,9 +338,9 @@ class PgDistTask(PgDistGroup):
         # the worker, and once it is done notify the calling thread.
         self._event = Event()
 
-    def wait(self) -> None:
-        """Wait until this task is processed by a dedicated thread."""
-        self._event.wait()
+    def wait(self, timeout: Optional[float] = None) -> None:
+        """Wait until this task is processed by a dedicated thread, or *timeout* seconds have passed."""
+        self._event.wait(timeout)
 
     def wakeup(self) -> None:
         """Notify a thread that created a task that it was processed."""
@@ -363,13 +362,28 @@ class Citus(AbstractMPP):
     def validate_config(config: Any) -> bool:
         """Check whether provided config is good for a given MPP.
 
+        Exactly one of ``database`` (a string) or ``databases`` (a non-empty list of strings) must be set, and
+        ``group`` must be a non-negative integer.
+
+        .. note::
+            Is also used to remove an invalid ``citus`` section from the effective configuration, and must be
+            consistent with the ``citus`` section of the schema in ``patroni.validator``.
+
         :param config: configuration of ``citus`` MPP section.
 
         :returns: ``True`` is config passes validation, otherwise ``False``.
         """
-        return isinstance(config, dict) \
-            and isinstance(cast(Dict[str, Any], config).get('database'), str) \
-            and parse_int(cast(Dict[str, Any], config).get('group')) is not None
+        if not isinstance(config, dict):
+            return False
+        config = cast(Dict[str, Any], config)
+        group = config.get('group')
+        if not isinstance(group, int) or group < 0:
+            return False
+        if 'databases' not in config:
+            return isinstance(config.get('database'), str)
+        databases = config['databases']
+        return 'database' not in config and isinstance(databases, list) and len(cast(List[Any], databases)) > 0 \
+            and all(isinstance(db, str) for db in cast(List[Any], databases))
 
     @property
     def group(self) -> int:
@@ -382,22 +396,24 @@ class Citus(AbstractMPP):
         return CITUS_COORDINATOR_GROUP_ID
 
 
-class CitusHandler(Citus, AbstractMPPHandler, Thread):
+class CitusDatabaseHandler(Citus, Thread):
     """Define the interfaces for handling an underlying Citus cluster."""
 
-    def __init__(self, postgresql: 'Postgresql', config: Dict[str, Union[str, int]]) -> None:
-        """"Initialize a new instance of :class:`CitusHandler`.
+    def __init__(self, postgresql: 'Postgresql', config: Dict[str, Any]) -> None:
+        """"Initialize a new instance of :class:`CitusDatabaseHandler`.
 
         :param postgresql: the Postgres node.
         :param config: the ``citus`` MPP config section.
         """
         Thread.__init__(self)
-        AbstractMPPHandler.__init__(self, postgresql, config)
+        Citus.__init__(self, config)
+        self._postgresql = postgresql
         self.daemon = True
         if config:
             self._connection = postgresql.connection_pool.get(
-                'citus', {'dbname': config['database'],
-                          'options': '-c statement_timeout=0 -c idle_in_transaction_session_timeout=0'})
+                f'citus-{config["database"]}',
+                {'dbname': config['database'],
+                 'options': '-c statement_timeout=0 -c idle_in_transaction_session_timeout=0'})
         self._pg_dist_group: Dict[int, PgDistTask] = {}  # Cache of pg_dist_node: {groupid: PgDistTask()}
         self._tasks: List[PgDistTask] = []  # Requests to change pg_dist_group, every task is a `PgDistTask`
         self._in_flight: Optional[PgDistTask] = None  # Reference to the `PgDistTask` being changed in a transaction
@@ -405,8 +421,9 @@ class CitusHandler(Citus, AbstractMPPHandler, Thread):
         self._condition = Condition()  # protects _pg_dist_group, _tasks, _in_flight, and _schedule_load_pg_dist_group
         self._ready_to_run = Event()
         self.schedule_cache_rebuild()
-        if self.is_coordinator():
-            self.start()
+        self._bootstrapped = False
+        # on workers the thread only bootstraps the database (see run())
+        self.start()
 
     def schedule_cache_rebuild(self) -> None:
         """Cache rebuild handler.
@@ -466,13 +483,21 @@ class CitusHandler(Citus, AbstractMPPHandler, Thread):
         to maintain `pg_dist_node`, therefore at least once per heartbeat
         loop we make sure that works registered in `self._pg_dist_group`
         cache are matching the cluster view from DCS by creating tasks
-        the same way as it is done from the REST API."""
+        the same way as it is done from the REST API.
 
-        if not self.is_coordinator():
-            return
+        Is called on the primary of every group. On workers it only wakes up
+        the run() method to bootstrap the database."""
 
         # notify run() method that it should start doing its job
         self._ready_to_run.set()
+
+        if not self._bootstrapped:
+            # wake up run() method if it is waiting to retry the failed bootstrap
+            with self._condition:
+                self._condition.notify()
+
+        if not self.is_coordinator():
+            return
 
         self.add_task('after_promote', CITUS_COORDINATOR_GROUP_ID, cluster,
                       self._postgresql.name, self._postgresql.connection_string)
@@ -610,6 +635,20 @@ class CitusHandler(Citus, AbstractMPPHandler, Thread):
         self._ready_to_run.wait()
 
         while True:
+            if not self._bootstrapped:
+                try:
+                    self.bootstrap()
+                except Exception as e:
+                    logger.error('Error while bootstrapping Citus database %s: %r', self._config['database'], e)
+                    # sync_meta_data() will wake us up on the next heartbeat loop if we are still running as primary
+                    with self._condition:
+                        self._condition.wait()
+                    continue
+
+            # Only the coordinator maintains pg_dist_node, workers just need the database with the extension.
+            if not self.is_coordinator():
+                break
+
             try:
                 with self._condition:
                     if self._schedule_load_pg_dist_group:
@@ -687,8 +726,10 @@ class CitusHandler(Citus, AbstractMPPHandler, Thread):
                 task.add(secondary)
         return task if self._add_task(task) else None
 
-    def handle_event(self, cluster: Cluster, event: Dict[str, Any]) -> None:
-        if not self._ready_to_run.is_set():
+    def handle_event(self, cluster: Cluster, event: Dict[str, Any]) -> Optional[PgDistTask]:
+        # run() doesn't process tasks until the database is bootstrapped, which may never succeed. Ignore the event,
+        # tasks scheduled by sync_meta_data() will update pg_dist_node once the database is bootstrapped.
+        if not self._ready_to_run.is_set() or not self._bootstrapped:
             return
 
         worker = cluster.workers.get(event['group'])
@@ -699,12 +740,14 @@ class CitusHandler(Citus, AbstractMPPHandler, Thread):
                              worker.leader.name, worker.leader.conn_url,
                              event['timeout'], event['cooldown'] * 1000)
         if task and event['type'] == 'before_demote':
-            task.wait()
+            return task
 
     def bootstrap(self) -> None:
-        """Bootstrap handler.
+        """Create the database and the ``citus`` extension in it, and register the coordinator.
 
-        Is called when the new cluster is initialized (through ``initdb`` or a custom bootstrap method).
+        Is called when the new cluster is initialized with ``initdb``, and from :meth:`run` when the node is running as
+        a primary for the first time after Patroni started, in order to create databases that were added to the
+        configuration later. Therefore it must be idempotent.
         """
         conn_kwargs = {**self._postgresql.connection_pool.conn_kwargs,
                        'options': '-c synchronous_commit=local -c statement_timeout=0'}
@@ -732,15 +775,86 @@ class CitusHandler(Citus, AbstractMPPHandler, Thread):
                 params = {k: superuser[k] for k in ('password', 'sslcert', 'sslkey') if k in superuser}
                 if params:
                     cur.execute("INSERT INTO pg_catalog.pg_dist_authinfo VALUES"
-                                "(0, pg_catalog.current_user(), %s)",
+                                "(0, pg_catalog.current_user(), %s) ON CONFLICT DO NOTHING",
                                 (self._postgresql.config.format_dsn(params),))
 
                 if self.is_coordinator():
                     r = urlparse(self._postgresql.connection_string)
-                    cur.execute("SELECT pg_catalog.citus_set_coordinator_host(%s, %s, 'primary', 'default')",
-                                (r.hostname, r.port or 5432))
+                    cur.execute("SELECT pg_catalog.citus_set_coordinator_host(%s, %s, 'primary', 'default')"
+                                " WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_dist_node WHERE groupid = %s"
+                                " AND noderole = 'primary')", (r.hostname, r.port or 5432, self.coordinator_group_id))
         finally:
             conn.close()
+        self._bootstrapped = True
+
+    def ignore_replication_slot(self, slot: Dict[str, str]) -> bool:
+        """Check whether provided replication *slot* existing in the database should not be removed.
+
+        .. note::
+            MPP database may create replication slots for its own use, for example to migrate data between workers
+            using logical replication, and we don't want to suddenly drop them.
+
+        :param slot: dictionary containing the replication slot settings, like ``name``, ``database``, ``type``, and
+                     ``plugin``.
+
+        :returns: ``True`` if the replication slots should not be removed, otherwise ``False``.
+        """
+        if self._postgresql.is_primary() and slot['type'] == 'logical' and slot['database'] == self._config['database']:
+            m = CITUS_SLOT_NAME_RE.match(slot['name'])
+            return bool(m and {'move': 'pgoutput', 'split': 'citus'}.get(m.group(1)) == slot['plugin'])
+        return False
+
+
+class CitusHandler(Citus, AbstractMPPHandler):
+    """Define the interfaces for handling an underlying Citus cluster."""
+
+    def __init__(self, postgresql: 'Postgresql', config: Dict[str, Any]) -> None:
+        """"Initialize a new instance of :class:`CitusHandler`.
+
+        :param postgresql: the Postgres node.
+        :param config: the ``citus`` MPP config section.
+        """
+        AbstractMPPHandler.__init__(self, postgresql, config)
+
+        # validate_config() ensures that exactly one of `database` or `databases` is set. `config` must not be
+        # modified: it is shared with Patroni configuration, which is validated again when it is rebuilt.
+        databases: List[str] = config['databases'] if 'databases' in config else [config['database']]
+        # dict.fromkeys() removes duplicates, which would otherwise start threads that are never used
+        self._citus_database_handlers = {database: CitusDatabaseHandler(postgresql, {**config, 'database': database})
+                                         for database in dict.fromkeys(databases)}
+
+    def schedule_cache_rebuild(self) -> None:
+        for handler in self._citus_database_handlers.values():
+            handler.schedule_cache_rebuild()
+
+    def on_demote(self) -> None:
+        for handler in self._citus_database_handlers.values():
+            handler.on_demote()
+
+    def sync_meta_data(self, cluster: Cluster) -> None:
+        for handler in self._citus_database_handlers.values():
+            handler.sync_meta_data(cluster)
+
+    def handle_event(self, cluster: Cluster, event: Dict[str, Any]) -> None:
+        if not self.is_coordinator():
+            return
+
+        tasks: List[PgDistTask] = []
+        for handler in self._citus_database_handlers.values():
+            task = handler.handle_event(cluster, event)
+            if task:
+                tasks.append(task)
+
+        if tasks:
+            # The worker stops waiting for the response after event['timeout'] seconds, there is no reason to keep
+            # the REST API thread busy for longer, even if some task is never processed.
+            deadline = time.monotonic() + event['timeout']
+            for task in tasks:
+                task.wait(deadline - time.monotonic())
+
+    def bootstrap(self) -> None:
+        for handler in self._citus_database_handlers.values():
+            handler.bootstrap()
 
     def adjust_postgres_gucs(self, parameters: Dict[str, Any]) -> None:
         """Adjust GUCs in the current PostgreSQL configuration.
@@ -765,18 +879,4 @@ class CitusHandler(Citus, AbstractMPPHandler, Thread):
         parameters['citus.local_hostname'] = self._postgresql.connection_pool.conn_kwargs.get('host', 'localhost')
 
     def ignore_replication_slot(self, slot: Dict[str, str]) -> bool:
-        """Check whether provided replication *slot* existing in the database should not be removed.
-
-        .. note::
-            MPP database may create replication slots for its own use, for example to migrate data between workers
-            using logical replication, and we don't want to suddenly drop them.
-
-        :param slot: dictionary containing the replication slot settings, like ``name``, ``database``, ``type``, and
-                     ``plugin``.
-
-        :returns: ``True`` if the replication slots should not be removed, otherwise ``False``.
-        """
-        if self._postgresql.is_primary() and slot['type'] == 'logical' and slot['database'] == self._config['database']:
-            m = CITUS_SLOT_NAME_RE.match(slot['name'])
-            return bool(m and {'move': 'pgoutput', 'split': 'citus'}.get(m.group(1)) == slot['plugin'])
-        return False
+        return any(handler.ignore_replication_slot(slot) for handler in self._citus_database_handlers.values())

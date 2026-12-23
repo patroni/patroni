@@ -39,6 +39,8 @@ class TestBootstrap(BaseTestPostgresql):
         self.p.config._config['create_replica_methods'] = ['basebackup']
         self.p.config._config['basebackup'] = [{'max_rate': '100M'}, 'no-sync']
         self.assertEqual(self.b.create_replica(self.leader), 0)
+        self.assertIn('port=5435 keepalives_idle=20 keepalives_interval=3 keepalives_count=3',
+                      mock_cancellable_subprocess_call.call_args[0][0][4])
 
         self.p.config._config['basebackup'] = [{'max_rate': '100M', 'compress': '9'}]
         with patch('patroni.postgresql.bootstrap.logger.error', new_callable=Mock()) as mock_logger:

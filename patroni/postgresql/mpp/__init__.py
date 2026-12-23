@@ -5,10 +5,10 @@ supported MPP cluster. However, we may consider adapting other databases such as
 """
 import abc
 
-from typing import Any, Dict, Iterator, Optional, Tuple, Type, TYPE_CHECKING, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type, TYPE_CHECKING, Union
 
 from ...dcs import Cluster
-from ...dynamic_loader import iter_classes
+from ...dynamic_loader import iter_classes, iter_modules
 from ...exceptions import PatroniException
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -27,7 +27,7 @@ class AbstractMPP(abc.ABC):
 
     group_re: Any  # re.Pattern[str]
 
-    def __init__(self, config: Dict[str, Union[str, int]]) -> None:
+    def __init__(self, config: Dict[str, Any]) -> None:
         """Init method for :class:`AbstractMPP`.
 
         :param config: configuration of MPP section.
@@ -119,15 +119,17 @@ class AbstractMPP(abc.ABC):
 
         :returns: an instantiated class that implements Handler for this object.
         """
+        cls_name = self.__class__.__name__ + 'Handler'
         for cls in self._get_handler_cls():
-            return cls(postgresql, self._config)
-        raise PatroniException(f'Failed to initialize {self.__class__.__name__}Handler object')
+            if cls.__name__ == cls_name:
+                return cls(postgresql, self._config)
+        raise PatroniException(f'Failed to initialize {cls_name} object')
 
 
 class AbstractMPPHandler(AbstractMPP):
     """An abstract class which defines interfaces that should be implemented by real handlers."""
 
-    def __init__(self, postgresql: 'Postgresql', config: Dict[str, Union[str, int]]) -> None:
+    def __init__(self, postgresql: 'Postgresql', config: Dict[str, Any]) -> None:
         """Init method for :class:`AbstractMPPHandler`.
 
         :param postgresql: a reference to :class:`Postgresql` object.
@@ -229,7 +231,7 @@ class Null(AbstractMPP):
 class NullHandler(Null, AbstractMPPHandler):
     """Dummy implementation of :class:`AbstractMPPHandler`."""
 
-    def __init__(self, postgresql: 'Postgresql', config: Dict[str, Union[str, int]]) -> None:
+    def __init__(self, postgresql: 'Postgresql', config: Dict[str, Any]) -> None:
         """Init method for :class:`NullHandler`.
 
         :param postgresql: a reference to :class:`Postgresql` object.
@@ -287,6 +289,17 @@ class NullHandler(Null, AbstractMPPHandler):
         :returns: always ``False``.
         """
         return False
+
+
+def iter_mpp_modules() -> List[str]:
+    """Get names of MPP modules, depending on execution environment.
+
+    :returns: list of known module names with absolute python module path namespace,
+              e.g. ``patroni.postgresql.mpp.citus``.
+    """
+    if TYPE_CHECKING:  # pragma: no cover
+        assert isinstance(__package__, str)
+    return iter_modules(__package__)
 
 
 def iter_mpp_classes(

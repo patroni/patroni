@@ -252,7 +252,8 @@ class PatroniController(AbstractController):
         if 'bootstrap' in config:
             config['bootstrap']['post_bootstrap'] = 'psql -w -c "SELECT 1"'
             if 'initdb' in config['bootstrap']:
-                config['bootstrap']['initdb'].extend([{'auth': 'md5'}, {'auth-host': 'md5'}])
+                auth = 'scram-sha-256' if postgres_version_to_int(get_postgres_version()) >= 100000 else 'md5'
+                config['bootstrap']['initdb'].extend([{'auth': auth}, {'auth-host': auth}])
 
         if custom_config is not None:
             self.recursive_update(config, custom_config)
@@ -1202,3 +1203,5 @@ def before_scenario(context, scenario):
         scenario.skip('it is not possible to control state of {0} from tests'.format(context.dcs_ctl.name()))
     if 'reject-duplicate-name' in scenario.effective_tags and context.dcs_ctl.name() == 'raft':
         scenario.skip('Flaky test with Raft')
+    if 'reject-duplicate-name' in scenario.effective_tags and context.dcs_ctl.name() == 'kubernetes':
+        scenario.skip('Unique name check is skipped with Kubernetes')

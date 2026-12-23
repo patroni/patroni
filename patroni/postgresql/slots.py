@@ -731,7 +731,7 @@ class SlotsHandler:
         :yields: connection cursor object, note implementation varies depending on version of ``psycopg``.
         """
         conn_kwargs = leader.conn_kwargs(self._postgresql.config.rewind_credentials)
-        conn_kwargs['dbname'] = self._postgresql.database
+        conn_kwargs.update(dbname=self._postgresql.database, **self._postgresql.config.keepalive_params)
         with get_connection_cursor(**conn_kwargs) as cur:
             yield cur
 

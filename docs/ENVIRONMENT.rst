@@ -13,7 +13,7 @@ Global/Universal
 -  **PATRONI\_NAME**: name of the node where the current instance of Patroni is running. Must be unique for the cluster. The value ``__patroni_strict_sync_replica_placeholder__`` is reserved for internal use by Patroni and cannot be used as a node name.
 -  **PATRONI\_NAMESPACE**: path within the configuration store where Patroni will keep information about the cluster. Default value: "/service"
 -  **PATRONI\_SCOPE**: cluster name
--  **PATRONI\_SITE**: optional string name of the physical site or location where this Patroni node runs, such as a data center, availability zone, or region. When configured, Patroni records it in member metadata and uses it to prefer local automatic failover to the site where the last known leader is located, while also helping to prefer local clone sources for replica bootstrap and ``patronictl reinit``.
+-  **PATRONI\_SITE**: optional string name of the physical site or location where this Patroni node runs, such as a data center, availability zone, or region. When configured, Patroni records it in member metadata and uses it to prefer local automatic failover to the site where the last known leader is located, to select synchronous standbys according to the ``synchronous_cross_site`` dynamic configuration, and to prefer local clone sources for replica bootstrap and ``patronictl reinit``. See :ref:`site-aware mode <site_awareness>` for details.
 -  **PG\_MALLOC\_ARENA\_MAX**: custom value for ``MALLOC_ARENA_MAX`` environment variable for  ``postmaster`` process. If not set, ``postmaster`` will inherit ``MALLOC_ARENA_MAX`` value.
 
 Log
@@ -46,7 +46,7 @@ Citus
 Enables integration Patroni with `Citus <https://docs.citusdata.com>`__. If configured, Patroni will take care of registering Citus worker nodes on the coordinator. You can find more information about Citus support :ref:`here <citus>`.
 
 -  **PATRONI\_CITUS\_GROUP**: the Citus group id, integer. Use ``0`` for coordinator and ``1``, ``2``, etc... for workers
--  **PATRONI\_CITUS\_DATABASE**: the database where ``citus`` extension should be created. Must be the same on the coordinator and all workers. Currently only one database is supported.
+-  **PATRONI\_CITUS\_DATABASE** or **PATRONI\_CITUS\_DATABASES**: the database or databases where ``citus`` extension should be created. For databases use a non-empty list, e.g. ``["database1", "database2"]``. Exactly one of them must be set. Must be the same on the coordinator and all workers.
 
 Consul
 ------
@@ -83,6 +83,9 @@ Etcd
 -  **PATRONI\_ETCD\_CACERT**: The ca certificate. If present it will enable validation.
 -  **PATRONI\_ETCD\_CERT**: File with the client certificate.
 -  **PATRONI\_ETCD\_KEY**: File with the client key. Can be empty if the key is part of certificate.
+-  **PATRONI\_ETCD\_VERIFY**: whether to verify the etcd server's TLS certificate. Defaults to ``true``. Set to ``false`` to disable certificate and hostname verification entirely.
+-  **PATRONI\_ETCD\_VERIFY\_HOSTNAME**: whether to verify that the certificate matches the host/IP being connected to. Defaults to ``true``. Set to ``false`` to keep CA-chain validation but skip the hostname check.
+-  **PATRONI\_ETCD\_HOSTNAME\_CHECKS\_COMMON\_NAME**: whether to allow matching the certificate Common Name when it has no Subject Alternative Name. Set to ``true`` to enable Common Name fallback where supported, or ``false`` to enforce SAN-only.
 
 Etcdv3
 ------

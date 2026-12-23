@@ -19,6 +19,15 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
 
         loop_wait + 2 * retry_timeout <= ttl
 
+.. note::
+    Patroni also uses these values to configure TCP keepalives for ``libpq`` connections to other members of the
+    cluster, opened by Patroni itself and by ``pg_rewind``, ``pg_basebackup``, or a custom replica creation method
+    that uses the provided ``connstring``. Keepalive probes start after ``loop_wait + retry_timeout`` seconds of
+    inactivity and the connection is considered dead if the peer doesn't respond within ``ttl`` seconds, the same as
+    for connections to Etcd v3 and Kubernetes API. That is, ``keepalives_idle``, ``keepalives_interval``,
+    ``keepalives_count``, and for PostgreSQL 12+ ``tcp_user_timeout`` connection parameters are set. These
+    parameters are not added to ``primary_conninfo``: the WAL receiver relies on ``wal_receiver_timeout``.
+
 
 -  **primary\_race\_backoff**: postpones leader race on standbys by ``primary_race_backoff`` seconds if WAL replication from the primary is still advancing. It allows to minimize unnecessary failovers caused by briefly unresponsive Patroni. Default value: 0 (disabled).
 -  **maximum\_lag\_on\_failover**: the maximum bytes a follower may lag to be able to participate in leader election.
@@ -29,6 +38,16 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
 -  **synchronous\_mode**: turns on synchronous replication mode. Possible values: ``off``, ``on``, ``quorum``. In this mode the leader takes care of management of ``synchronous_standby_names``, and only the last known leader, or one of synchronous replicas, are allowed to participate in leader race. Synchronous mode makes sure that successfully committed transactions will not be lost at failover, at the cost of losing availability for writes when Patroni cannot ensure transaction durability. See :ref:`replication modes documentation <replication_modes>` for details.
 -  **synchronous\_mode\_strict**: prevents disabling synchronous replication if no synchronous replicas are available, blocking all client writes to the primary. When this option is set and no eligible replica is streaming, Patroni keeps ``synchronous_standby_names`` pointing to the last known synchronous nodes from the ``/sync`` DCS key, or uses the internal placeholder ``__patroni_strict_sync_replica_placeholder__`` when no prior sync state exists. The node ``name`` in ``patroni.yaml`` must not be set to ``__patroni_strict_sync_replica_placeholder__``. See :ref:`replication modes documentation <replication_modes>` for details.
 -  **synchronous\_node\_count**: if ``synchronous_mode`` is enabled, this parameter is used by Patroni to manage the precise number of synchronous standby instances and adjusts the state in DCS and the ``synchronous_standby_names`` parameter in PostgreSQL as members join and leave. If the parameter is set to a value higher than the number of eligible nodes, it will be automatically adjusted. Defaults to ``1``.
+-  **synchronous\_cross\_site**: controls how Patroni selects synchronous standbys when the cluster spans multiple sites. Only takes effect when ``synchronous_mode`` is enabled and the primary has the ``site`` attribute configured. Possible values:
+
+   -  ``any`` (default): no site-based filtering; any eligible replica may be selected as synchronous.
+   -  ``local_only``: only replicas located in the same site as the primary are eligible. If no local replicas are available, Patroni falls back to asynchronous replication, or blocks writes if ``synchronous_mode_strict`` is enabled.
+   -  ``remote_only``: only replicas located in sites other than the primary's site are eligible. If no remote replicas are available, Patroni falls back to asynchronous replication, or blocks writes if ``synchronous_mode_strict`` is enabled.
+   -  ``prefer_local``: local replicas are preferred, but the selection is padded with remote replicas if there are not enough local replicas without the ``nofailover`` tag to satisfy ``synchronous_node_count``.
+   -  ``prefer_remote``: remote replicas are preferred, but the selection is padded with local replicas if there are not enough remote replicas without the ``nofailover`` tag to satisfy ``synchronous_node_count``.
+   -  ``balanced``: replicas are picked round-robin across sites, picking one replica from each remote site, then one from the local site, repeating until ``synchronous_node_count`` replicas are selected. Remote sites are ordered by the priority of their top replica. Replicas without a configured site are considered after the replicas with a site, and replicas with the ``nofailover`` tag after all replicas without it.
+
+   Replicas without a configured site are selected only in the ``any`` and ``balanced`` modes. When ``synchronous_cross_site`` is set to ``local_only`` or ``remote_only``, ``synchronous_mode_strict`` is enabled, and no matching replica is available, all writes are blocked until a qualifying replica becomes available again. If any of the last known synchronous standbys from the ``/sync`` key is a cluster member that doesn't satisfy the mode (for example, after a cross-site failover), Patroni removes it from the ``/sync`` key and from ``synchronous_standby_names``. If the ``/sync`` key has a ``quorum`` greater than 0, as can be the case with ``synchronous_mode: quorum``, Patroni removes all of them, because a commit might exist only on the removed standby. If no standby remains, Patroni writes the ``__patroni_strict_sync_replica_placeholder__`` sentinel into ``synchronous_standby_names``. See :ref:`cross-site synchronous mode <site_awareness_synchronous>` documentation for details.
 -  **failsafe\_mode**: Enables :ref:`DCS Failsafe Mode <dcs_failsafe_mode>`. Defaults to `false`.
 -  **postgresql**:
 
@@ -68,6 +87,7 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
 
    -  **host**: an address of remote node
    -  **port**: a port of remote node
+   -  **application\_name**: application name used by the standby leader when connecting to the remote primary. If omitted, Patroni uses the standby leader's node name.
    -  **primary\_slot\_name**: which slot on the remote node to use for replication. This parameter is optional, the default value is derived from the instance name (see function `slot_name_from_member_name`).
    -  **create\_replica\_methods**: an ordered list of methods that can be used to bootstrap standby leader from the remote primary, can be different from the list defined in :ref:`postgresql_settings`
    -  **restore\_command**: command to restore WAL records from the remote primary to nodes in a standby cluster, can be different from the list defined in :ref:`postgresql_settings`
@@ -84,7 +104,7 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
       -  **plugin**: the plugin name for the logical slot.
       -  **cluster_type**: the type of cluster (``primary`` or ``standby``) the slot should only be created on, otherwise it will not be created or an already existing slot will be dropped.
 
--  **ignore\_slots**: list of sets of replication slot properties for which Patroni should ignore matching slots. This configuration/feature/etc. is useful when some replication slots are managed outside of Patroni. Any subset of matching properties will cause a slot to be ignored.
+-  **ignore\_slots**: list of sets of replication slot properties for which Patroni should ignore matching slots. This configuration/feature/etc. is useful when some replication slots are managed outside of Patroni. Any subset of matching properties will cause a slot to be ignored. On PostgreSQL 17 and later, this does not prevent Patroni from dropping inactive, non-temporary logical slots with ``failover=true`` and ``synced=false`` on a standby when another member holds the leader lock, even in pause mode.
 
    -  **name**: the name of the replication slot.
    -  **type**: slot type. Can be ``physical`` or ``logical``. If the slot is logical, you may additionally define ``database`` and/or ``plugin``.

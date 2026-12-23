@@ -43,18 +43,29 @@ class CancellableExecutor(object):
             return logger.exception('Failed to execute %s', cmd)
         return True
 
+    def _collect_children(self) -> None:
+        """Remember the running children of the process, keeping the ones that are already known.
+
+        This method must be executed only when the `_lock` is acquired"""
+
+        if self._process is None:
+            return
+        try:
+            known = {child.pid for child in self._process_children}
+            self._process_children.extend(child for child in self._process.children(recursive=True)
+                                          if child.pid not in known)
+        except psutil.Error:
+            pass
+
     def _kill_process(self) -> None:
         with self._lock:
-            if self._process is not None and self._process.is_running() and not self._process_children:
+            if self._process is not None and self._process.is_running():
                 try:
                     self._process.suspend()  # Suspend the process before getting list of children
                 except psutil.Error as e:
                     logger.info('Failed to suspend the process: %s', e)
 
-                try:
-                    self._process_children = self._process.children(recursive=True)
-                except psutil.Error:
-                    pass
+                self._collect_children()
 
                 try:
                     self._process.kill()
@@ -80,8 +91,13 @@ class CancellableExecutor(object):
 
 class CancellableSubprocess(CancellableExecutor):
 
-    def __init__(self) -> None:
+    def __init__(self, stopping: Callable[[], bool] = lambda: False) -> None:
+        """Set up a cancellable subprocess runner.
+
+        :param stopping: callback returning ``True`` when shutdown should prevent launching another subprocess.
+        """
         super(CancellableSubprocess, self).__init__()
+        self._stopping = stopping
         self._is_cancelled = False
 
     def _communicate_streaming(self, stream_cb: Callable[[str, bytes], None]) -> Tuple[bytes, bytes]:
@@ -145,22 +161,23 @@ class CancellableSubprocess(CancellableExecutor):
 
         return b''.join(stdout_chunks), b''.join(stderr_chunks)
 
-    def call(self, *args: Any, **kwargs: Any) -> Optional[int]:
+    def call(self, *args: Any, stopping: Optional[Callable[[], bool]] = None, **kwargs: Any) -> Optional[int]:
         """Start a cancellable subprocess, optionally capture/stream its output, and wait for it to finish.
 
-        Positional and keyword arguments are forwarded to :class:`psutil.Popen`, except for the two special
-        keyword arguments below, which are consumed here.
-
-        :param communicate: optional :class:`dict` used to exchange data with the process. When provided,
-                            *stdout* and *stderr* are captured and stored back into it under the ``stdout`` and
-                            ``stderr`` keys, and an optional ``input`` value is sent to *stdin*.
-        :param stream_cb: optional callback invoked as ``stream_cb(stream_name, line)`` for every complete line
-                          of *stdout*/*stderr* as it arrives. Effective only when there is no ``input`` to send;
-                          forces binary pipes.
+        :param args: positional arguments for :class:`psutil.Popen`, including the command to run.
+        :param stopping: optional callback overriding the runner's default check for this call. Returning ``True``
+                         prevents launch even if the executor has not been cancelled.
+        :param kwargs: keyword arguments for :class:`psutil.Popen`, except for the following options consumed here.
+        :keyword communicate: optional :class:`dict` used to exchange data with the process. When provided,
+                              *stdout* and *stderr* are captured and stored back into it under the ``stdout`` and
+                              ``stderr`` keys, and an optional ``input`` value is sent to *stdin*.
+        :keyword stream_cb: optional callback invoked as ``stream_cb(stream_name, line)`` for every complete line
+                            of *stdout*/*stderr* as it arrives. Effective only when there is no ``input`` to send;
+                            forces binary pipes.
 
         :raises PostgresException: if the executor was already cancelled.
 
-        :returns: the process' exit code, or ``None`` if it could not be started.
+        :returns: the process' exit code, or ``None`` if launch was refused or failed.
         """
         communicate: Optional[Dict[str, Any]] = kwargs.pop('communicate', None)
         input_data = None
@@ -188,7 +205,7 @@ class CancellableSubprocess(CancellableExecutor):
                     raise PostgresException('cancelled')
 
                 self._is_cancelled = False
-                started = self._start_process(*args, **kwargs)
+                started = not (stopping or self._stopping)() and self._start_process(*args, **kwargs)
 
             if started and self._process is not None:
                 if stream_cb and not input_data:
@@ -222,13 +239,24 @@ class CancellableSubprocess(CancellableExecutor):
                 return
 
             logger.info('Terminating %s', self._process_cmd)
+            # The process may exit on SIGTERM without stopping its children, find them while it is still alive
+            self._collect_children()
             self._process.terminate()
 
+        exited = False
         for _ in polling_loop(10):
             with self._lock:
-                if self._process is None or not self._process.is_running():
+                if self._process is None:
                     return
-            if kill:
+                try:
+                    # an exited process stays a zombie while call() is still reading its pipes
+                    exited = not self._process.is_running() or self._process.status() == psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    exited = True
+            if exited or kill:
                 break
 
-        self._kill_process()
+        if not exited:
+            self._kill_process()
+        # children that inherited the pipes keep call() from reaching its finally block
+        self._kill_children()

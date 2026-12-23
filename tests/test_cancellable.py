@@ -27,6 +27,35 @@ class TestCancellableSubprocess(unittest.TestCase):
         self.c._process_children[0].kill.side_effect = psutil.NoSuchProcess(123)
         self.c._kill_children()
 
+    @patch('patroni.postgresql.cancellable.psutil.wait_procs', Mock())
+    @patch('patroni.postgresql.cancellable.polling_loop', Mock(return_value=[0, 0]))
+    def test_cancel_kills_children_of_a_parent_that_exits_on_sigterm(self):
+        # The parent exits on SIGTERM without stopping its children, the way a wrapper around pgbackrest can.
+        # The children must be collected before the SIGTERM and killed afterwards.
+        child = Mock(pid=42)
+        process = Mock()
+        process.is_running.side_effect = [True, False]
+        process.children.return_value = [child]
+        self.c._process = process
+        self.c.cancel()
+        process.children.assert_called_once_with(recursive=True)
+        process.terminate.assert_called_once()
+        self.assertEqual(self.c._process_children, [child])
+        child.kill.assert_called_once()
+
+    def test__collect_children(self):
+        known, new = Mock(pid=1), Mock(pid=2)
+        self.c._process_children = [known]
+        self.c._collect_children()  # no process
+        self.assertEqual(self.c._process_children, [known])
+        self.c._process = Mock()
+        self.c._process.children.return_value = [known, new]
+        self.c._collect_children()  # children that are already known are not added again
+        self.assertEqual(self.c._process_children, [known, new])
+        self.c._process.children.side_effect = psutil.NoSuchProcess(123)
+        self.c._collect_children()
+        self.assertEqual(self.c._process_children, [known, new])
+
     @patch('patroni.postgresql.cancellable.polling_loop', Mock(return_value=[0, 0]))
     def test_cancel(self):
         self.c._process = Mock()
@@ -36,6 +65,20 @@ class TestCancellableSubprocess(unittest.TestCase):
         self.c.cancel()
         self.c._process.is_running.side_effect = [True, False]
         self.c.cancel()
+
+    @patch('patroni.postgresql.cancellable.polling_loop', Mock(return_value=[0]))
+    def test_cancel_exited_process(self):
+        # call() can still be reading the pipes of an exited process that it hasn't reaped yet
+        for status in ([psutil.STATUS_ZOMBIE], psutil.NoSuchProcess(1)):
+            c = CancellableSubprocess()
+            c._process = Mock()
+            c._process.is_running.return_value = True
+            c._process.status.side_effect = status
+            child = Mock()
+            c._process.children.return_value = [child]
+            c.cancel()
+            child.kill.assert_called_once_with()
+            c._process.kill.assert_not_called()
 
     @patch('patroni.thread_pool.get_executor', Mock(return_value=PatroniThreadPoolExecutor(max_workers=1)))
     @patch('patroni.postgresql.cancellable.psutil.Popen')

@@ -194,7 +194,7 @@ class Rewind(object):
 
     def _get_local_timeline_lsn(self) -> Tuple[Optional[bool], Optional[int], Optional[int]]:
         in_recovery = timeline = lsn = None
-        if self._postgresql.is_running():  # if postgres is running - get timeline from replication connection
+        if self._postgresql.is_running():  # get timeline from pg_stat_recovery (v19+) or replication connection
             try:
                 timeline = self._postgresql.get_replica_timeline()
                 lsn = self._postgresql.replay_lsn()
@@ -240,6 +240,7 @@ class Rewind(object):
         # to rewind from standby, but doing it from the real primary is always safer.
         if self._postgresql.major_version >= 100000:
             ret['target_session_attrs'] = 'read-write'
+        ret.update(self._postgresql.config.keepalive_params)
         return ret
 
     def _check_timeline_and_lsn(self, leader: Union[Leader, RemoteMember]) -> None:
@@ -561,6 +562,7 @@ class Rewind(object):
         elif not self.check_leader_is_not_in_recovery(r):
             return
 
+        self._postgresql.config.write_restore_command(leader)
         if self.pg_rewind(r):
             self._maybe_clean_pg_replslot()
             self._state = REWIND_STATUS.SUCCESS

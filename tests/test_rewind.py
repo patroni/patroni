@@ -1,7 +1,9 @@
-from unittest.mock import call, Mock, mock_open, patch, PropertyMock
+from unittest import mock
+from unittest.mock import ANY, Mock, mock_open, patch, PropertyMock
 
 from patroni.postgresql import Postgresql
 from patroni.postgresql.cancellable import CancellableSubprocess
+from patroni.postgresql.config import ConfigHandler
 from patroni.postgresql.rewind import Rewind
 
 from . import BaseTestPostgresql, MockCursor, psycopg_connect
@@ -107,6 +109,32 @@ class TestRewind(BaseTestPostgresql):
             with patch.object(CancellableSubprocess, 'call', mock_cancellable_call1):
                 self.assertFalse(self.r.pg_rewind(r))
 
+    @patch.object(Postgresql, 'is_running', Mock(return_value=False))
+    def test_execute_writes_restore_command(self):
+        calls = Mock()
+        with patch.object(ConfigHandler, 'write_restore_command', calls.write_restore_command), \
+                patch.object(Rewind, 'pg_rewind', calls.pg_rewind), \
+                patch.object(Rewind, 'check_leader_is_not_in_recovery', Mock(return_value=True)):
+            self.leader.member.data.update(version='4.1.5', role='primary')
+            self.r.execute(self.leader)
+        self.assertEqual(calls.mock_calls[:2], [mock.call.write_restore_command(self.leader), mock.call.pg_rewind(ANY)])
+
+    def test_pg_rewind_restore_target_wal(self):
+        r = {'user': '', 'host': '', 'port': '', 'database': '', 'password': ''}
+        for version in (140000, 150000, 180000):
+            with patch.object(Postgresql, 'major_version', PropertyMock(return_value=version)), \
+                    patch.object(ConfigHandler, 'config_dir', PropertyMock(return_value=self.p.data_dir)), \
+                    patch('subprocess.check_output', Mock(return_value=b'cp /archive/%f %p')), \
+                    patch.object(CancellableSubprocess, 'call', Mock(side_effect=mock_cancellable_call0)) as mock_call:
+                self.assertTrue(self.r.pg_rewind(r))
+                self.assertIn('--restore-target-wal', mock_call.call_args[0][0])
+
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=150000)), \
+                patch('subprocess.check_output', Mock(return_value=b'')), \
+                patch.object(CancellableSubprocess, 'call', Mock(side_effect=mock_cancellable_call)) as mock_call:
+            self.assertFalse(self.r.pg_rewind(r))
+            self.assertNotIn('--restore-target-wal', mock_call.call_args[0][0])
+
     def test_pg_rewind_user_options(self):
         """Test pg_rewind with custom user options."""
         r = {'user': '', 'host': '', 'port': '', 'database': '', 'password': ''}
@@ -192,7 +220,7 @@ class TestRewind(BaseTestPostgresql):
             with patch('patroni.postgresql.rewind.logger.info') as mock_info:
                 self.assertTrue(self.r.pg_rewind(r))
                 self.assertEqual(mock_info.call_args_list[-2:],
-                                 [call(' stdout=%s', ''), call(' stderr=%s', '')])
+                                 [mock.call(' stdout=%s', ''), mock.call(' stderr=%s', '')])
             self.assertIsNone(mock_call_with_stream_cb.stream_cb)
 
         with patch('patroni.postgresql.rewind.logger.info') as mock_info:
@@ -270,7 +298,8 @@ class TestRewind(BaseTestPostgresql):
         with patch('patroni.postgresql.rewind.logger.info') as mock_logger:
             self.r.execute(self.leader)
             self.assertEqual(mock_logger.call_args_list[0][0],
-                             ('running pg_rewind from %s', 'dbname=postgres user=foo host=127.0.0.1 port=5435'))
+                             ('running pg_rewind from %s', 'dbname=postgres user=foo host=127.0.0.1 port=5435 '
+                              'keepalives_idle=20 keepalives_interval=3 keepalives_count=3'))
         with patch.object(Postgresql, 'major_version', PropertyMock(return_value=130000)):
             self.r.execute(self.leader)
             with patch.object(MockCursor, 'fetchone', Mock(side_effect=Exception)):
@@ -302,6 +331,20 @@ class TestRewind(BaseTestPostgresql):
         self.r._log_primary_history(history, 1)
         expected = '\n'.join(['{0}\t0/{0}\t'.format(n) for n in range(1, 4)] + ['...', '9\t0/9\t'])
         self.assertEqual(mock_logger.call_args[0][1], expected)
+
+    @patch.object(Rewind, 'can_rewind', PropertyMock(return_value=True))
+    @patch.object(Rewind, '_get_local_timeline_lsn', Mock(return_value=(True, 2, 67197377)))
+    def test_leader_connections_keepalives(self):
+        self.r.trigger_check_diverged_lsn()
+        with patch('patroni.psycopg.connect', Mock(side_effect=psycopg_connect)) as mock_connect:
+            self.r.rewind_or_reinitialize_needed_and_possible(self.leader.member)
+        keepalives = {'keepalives_idle': 20, 'keepalives_interval': 3, 'keepalives_count': 3}
+        # the check that the leader is not in recovery and IDENTIFY_SYSTEM via replication connection
+        self.assertEqual(mock_connect.call_count, 2)
+        self.assertNotIn('replication', mock_connect.call_args_list[0][1])
+        self.assertEqual(mock_connect.call_args_list[1][1]['replication'], 1)
+        for args in mock_connect.call_args_list:
+            self.assertTrue(keepalives.items() <= args[1].items())
 
     @patch.object(Postgresql, 'start', Mock())
     @patch.object(Rewind, 'can_rewind', PropertyMock(return_value=True))

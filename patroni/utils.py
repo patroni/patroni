@@ -23,6 +23,7 @@ import tempfile
 import time
 
 from collections import OrderedDict
+from enum import Enum
 from json import JSONDecoder
 from shlex import split
 from typing import Any, Callable, cast, Dict, Iterator, List, Mapping, Optional, Tuple, Type, TYPE_CHECKING, Union
@@ -46,6 +47,29 @@ DEC_RE = re.compile(r'^[-+]?(0|[1-9][0-9]*)')
 HEX_RE = re.compile(r'^[-+]?0x[0-9a-fA-F]+')
 DBL_RE = re.compile(r'^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?')
 WHITESPACE_RE = re.compile(r'[ \t\n\r]*', re.VERBOSE | re.MULTILINE | re.DOTALL)
+
+
+class SyncCrossSiteMode(str, Enum):
+    """Possible values of ``synchronous_cross_site``, which controls the sites of synchronous standbys.
+
+    Sites are compared with the site of the primary, see :ref:`site_awareness_synchronous` for details.
+
+    :cvar ANY: replicas from any site.
+    :cvar BALANCED: replicas picked round-robin across sites.
+    :cvar LOCAL_ONLY: only replicas from the site of the primary.
+    :cvar REMOTE_ONLY: only replicas from other sites.
+    :cvar PREFER_LOCAL: replicas from the site of the primary, padded with replicas from other sites if there are
+        not enough.
+    :cvar PREFER_REMOTE: replicas from other sites, padded with replicas from the site of the primary if there are
+        not enough.
+    """
+
+    ANY = 'any'
+    BALANCED = 'balanced'
+    LOCAL_ONLY = 'local_only'
+    REMOTE_ONLY = 'remote_only'
+    PREFER_LOCAL = 'prefer_local'
+    PREFER_REMOTE = 'prefer_remote'
 
 
 def get_conversion_table(base_unit: str) -> Dict[str, Dict[str, Union[int, float]]]:
@@ -294,10 +318,13 @@ def convert_to_base_unit(value: Union[int, float], unit: str, base_unit: Optiona
     :Example:
 
         >>> convert_to_base_unit(1, 'GB', '256MB')
-        4
+        4.0
 
         >>> convert_to_base_unit(1, 'GB', 'MB')
-        1024
+        1024.0
+
+        >>> convert_to_base_unit(30.1, 'GB', '8kB')
+        3945216.0
 
         >>> convert_to_base_unit(1, 'gB', '512MB') is None
         True
@@ -315,7 +342,7 @@ def convert_to_base_unit(value: Union[int, float], unit: str, base_unit: Optiona
     if unit in convert_tbl and base_unit in convert_tbl[unit]:
         value *= convert_tbl[unit][base_unit] / float(base_value)
         if unit in round_order:
-            multiplier = convert_tbl[round_order[unit]][base_unit]
+            multiplier = convert_tbl[round_order[unit]][base_unit] / float(base_value)
             value = round(value / float(multiplier)) * multiplier
         return value
 
@@ -601,6 +628,9 @@ def compare_values(vartype: str, unit: Optional[str], settings_value: Any, confi
 
         >>> compare_values('integer', 'kB', 4098, '4097.5kB')
         True
+
+        >>> compare_values('integer', '8kB', 170368, '1.3GB')
+        True
     """
     converters: Dict[str, Callable[[str, Optional[str]], Union[None, bool, int, float, str]]] = {
         'bool': lambda v1, v2: parse_bool(v1),
@@ -802,6 +832,40 @@ def polling_loop(timeout: Union[int, float], interval: Union[int, float] = 1) ->
         time.sleep(float(interval))
 
 
+AddrInfo = Tuple[socket.AddressFamily, socket.SocketKind, int, str, Union[Tuple[str, int], Tuple[str, int, int, int]]]
+
+
+def getaddrinfo(host: Optional[str], port: Union[str, int, None], family: int = 0, socktype: int = 0,
+                proto: int = 0, flags: int = 0) -> List[AddrInfo]:
+    """Resolve *host* and *port* to IPv4 and/or IPv6 addresses.
+
+    A wrapper around :func:`socket.getaddrinfo` that returns only entries whose socket address is a
+    ``(host, port, ...)`` tuple, i.e. the ``AF_INET`` and ``AF_INET6`` ones.
+
+    .. note::
+        When Python is compiled without IPv6 support (``--disable-ipv6``) but runs on a system that has IPv6, the
+        resolver still returns ``AF_INET6`` entries. Python can't decode their socket address and represents it as a
+        ``(family, raw_bytes)`` tuple instead of ``(host, port, flowinfo, scope_id)``. Such entries are useless to the
+        callers, which expect a textual address, and are therefore dropped.
+
+    :param host: host name or IP address to resolve, or ``None`` for the wildcard address when *flags* contains
+        :data:`socket.AI_PASSIVE`.
+    :param port: port number or service name.
+    :param family: address family, ``0`` means any.
+    :param socktype: socket type, ``0`` means any.
+    :param proto: protocol, ``0`` means any.
+    :param flags: :func:`socket.getaddrinfo` flags.
+
+    :returns: list of ``(family, type, proto, canonname, sockaddr)`` tuples, in the order returned by
+        :func:`socket.getaddrinfo`.
+
+    :raises:
+        :class:`socket.gaierror`: if *host* can't be resolved.
+    """
+    return [cast(AddrInfo, a) for a in socket.getaddrinfo(host, port, family, socktype, proto, flags)
+            if isinstance(a[4][0], str) and isinstance(a[4][1], int)]
+
+
 def split_host_port(value: str, default_port: Optional[int]) -> Tuple[str, int]:
     """Extract host(s) and port from *value*.
 
@@ -925,7 +989,8 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
         * ``members``: list of members in the cluster. Each value is a :class:`dict` that may have the following keys:
 
             * ``name``: the name of the host (unique in the cluster). The ``members`` list is sorted by this key;
-            * ``role``: ``leader``, ``standby_leader``, ``sync_standby``, ``quorum_standby``, or ``replica``;
+            * ``role``: ``leader``, ``promoted`` (holds the leader lock but promotion has not completed yet),
+                ``standby_leader``, ``sync_standby``, ``quorum_standby``, or ``replica``;
             * ``state``: one of :class:`~patroni.postgresql.misc.PostgresqlState`;
             * ``api_url``: REST API URL based on ``restapi->connect_address`` configuration;
             * ``host``: PostgreSQL host based on ``postgresql->connect_address``;
@@ -951,7 +1016,7 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
             * ``to``: name of the member to be promoted.
     """
     from . import global_config
-    from .postgresql.misc import format_lsn
+    from .postgresql.misc import format_lsn, PostgresqlRole
 
     config = global_config.from_cluster(cluster)
     leader_name = cluster.leader.name if cluster.leader else None
@@ -961,13 +1026,20 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
     sync_role = 'quorum_standby' if config.is_quorum_commit_mode else 'sync_standby'
     for m in cluster.members:
         if m.name == leader_name:
-            role = 'standby_leader' if config.is_standby_cluster else 'leader'
+            if config.is_standby_cluster:
+                role = 'standby_leader'
+            elif m.data.get('role') == PostgresqlRole.PROMOTED:
+                # the member holds the leader lock, but Postgres promotion has not completed yet (still in recovery)
+                role = 'promoted'
+            else:
+                role = 'leader'
         elif config.is_synchronous_mode and cluster.sync.matches(m.name):
             role = sync_role
         else:
             role = 'replica'
 
-        state = (m.data.get('replication_state', '') if role != 'leader' else '') or m.data.get('state', '')
+        state = (m.data.get('replication_state', '') if role not in ('leader', 'promoted') else '')\
+            or m.data.get('state', '')
         member = {'name': m.name, 'role': role, 'state': state, 'api_url': m.api_url}
         conn_kwargs = m.conn_kwargs()
         if conn_kwargs.get('host'):
@@ -1167,6 +1239,27 @@ def keepalive_socket_options(timeout: int, idle: int, cnt: int = 3) -> Iterator[
     if TCP_KEEPCNT is not None:
         cnt = apply_keepalive_limit('TCP_KEEPCNT', cnt)
         yield (socket.IPPROTO_TCP, TCP_KEEPCNT, cnt)
+
+
+def keepalive_libpq_params(timeout: int, idle: int, cnt: int = 3) -> Dict[str, int]:
+    """Get libpq connection parameters that configure TCP keepalive the same way as :func:`keepalive_socket_options`.
+
+    .. note::
+        libpq ignores parameters that are not supported by the platform, but fails to connect if a value is out of the
+        range allowed by the platform, therefore values are limited with :func:`apply_keepalive_limit`.
+
+    :param timeout: value for ``tcp_user_timeout``, in seconds.
+    :param idle: value for ``keepalives_idle``.
+    :param cnt: value for ``keepalives_count``.
+
+    :returns: a :class:`dict` with ``keepalives_idle``, ``keepalives_interval``, ``keepalives_count``, and
+        ``tcp_user_timeout`` (in milliseconds) connection parameters.
+    """
+    idle = apply_keepalive_limit('TCP_KEEPIDLE', idle)
+    return {'keepalives_idle': idle,
+            'keepalives_interval': keepalive_intvl(timeout, idle, cnt),
+            'keepalives_count': apply_keepalive_limit('TCP_KEEPCNT', cnt),
+            'tcp_user_timeout': apply_keepalive_limit('TCP_USER_TIMEOUT', int(timeout * 1000))}
 
 
 def enable_keepalive(sock: socket.socket, timeout: int, idle: int, cnt: int = 3) -> None:
