@@ -834,6 +834,14 @@ class TestCtl(unittest.TestCase):
                     self.assertEqual(result.exit_code, 1)
                     self.assertIn('the provided document is ' + kind, result.output)
 
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as temp_dir:
+                empty = os.path.join(temp_dir, 'empty.yml')
+                with open(empty, 'w'):
+                    pass
+                result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force', option, empty])
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn('the provided document is empty', result.output)
+
         def clear_file(args):
             with open(args[1], 'w'):
                 return 0
@@ -842,6 +850,26 @@ class TestCtl(unittest.TestCase):
             result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force'])
             self.assertEqual(result.exit_code, 1)
             self.assertIn('the provided document is empty', result.output)
+
+        mock_set_config_value.assert_not_called()
+
+    @patch('patroni.dcs.etcd.Etcd.set_config_value')
+    def test_edit_config_invalid_yaml(self, mock_set_config_value):
+        def break_file(args):
+            with open(args[1], 'w') as f:
+                f.write('ttl: [')
+            return 0
+
+        with patch('subprocess.call', Mock(side_effect=break_file)), patch.dict(os.environ, {'EDITOR': 'true'}):
+            for args, content, error in ((('--apply', '-'), 'ttl: [', 'Error: Configuration is not valid YAML'),
+                                         (('--replace', '-'), 'ttl: [', 'Error: Configuration is not valid YAML'),
+                                         (('--set', 'ttl=['), None,
+                                          'Error: Invalid YAML value in parameter setting ttl=['),
+                                         ((), None, 'Error: Configuration is not valid YAML')):
+                with self.subTest(args=args):
+                    result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force'] + list(args), input=content)
+                    self.assertEqual(result.exit_code, 1)
+                    self.assertIn(error, result.output)
 
         mock_set_config_value.assert_not_called()
 

@@ -2107,7 +2107,11 @@ def apply_config_changes(before_editing: str, data: Dict[str, Any], kvpairs: Lis
         if not pair or "=" not in pair:
             raise PatroniCtlException("Invalid parameter setting {0}".format(pair))
         key_path, value = pair.split("=", 1)
-        set_path_value(changed_data, key_path.strip().split("."), yaml.safe_load(value))
+        try:
+            parsed_value = yaml.safe_load(value)
+        except yaml.YAMLError as e:
+            raise PatroniCtlException("Invalid YAML value in parameter setting {0}: {1}".format(pair, e))
+        set_path_value(changed_data, key_path.strip().split("."), parsed_value)
 
     return format_config_for_editing(changed_data), changed_data
 
@@ -2122,9 +2126,12 @@ def parse_yaml_config(content: Any) -> Dict[str, Any]:
     :returns: the parsed configuration.
 
     :raises:
-        :class:`PatroniCtlException`: if the document is empty or is not a mapping.
+        :class:`PatroniCtlException`: if the document is not valid YAML, is empty or is not a mapping.
     """
-    data = yaml.safe_load(content)
+    try:
+        data = yaml.safe_load(content)
+    except yaml.YAMLError as e:
+        raise PatroniCtlException('Configuration is not valid YAML: {0}'.format(e))
     if not isinstance(data, dict):
         raise PatroniCtlException('Configuration must be a YAML mapping, but the provided document is {0}'.format(
             'empty' if data is None else 'of type ' + type(data).__name__))
@@ -2163,7 +2170,7 @@ def apply_yaml_file(data: Dict[str, Any], filename: str) -> Tuple[str, Dict[str,
     :returns: tuple of human-readable and parsed data structure after changes.
 
     :raises:
-        :class:`PatroniCtlException`: if the YAML document is empty or is not a mapping.
+        :class:`PatroniCtlException`: if the document is not valid YAML, is empty or is not a mapping.
     """
     changed_data = copy.deepcopy(data)
 
@@ -2196,7 +2203,7 @@ def invoke_editor(before_editing: str, cluster_name: str) -> Tuple[str, Dict[str
         :class:`PatroniCtlException`: if
             * No suitable editor can be found; or
             * Editor call exits with unexpected return code; or
-            * The edited document is empty or is not a mapping.
+            * The edited document is not valid YAML, is empty or is not a mapping.
     """
     editor_cmd = os.environ.get('EDITOR')
     if not editor_cmd:
