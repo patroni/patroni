@@ -1637,6 +1637,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.interrupter = Interrupter()
         self.__listen = None
         self.__started = False
+        self.__dual_stack = False
         self.request_queue_size = int(config.get('request_queue_size', 5))
         self.request_timeout: int = 5
         self.max_request_body_size: int = DEFAULT_MAX_REQUEST_BODY_SIZE
@@ -1833,6 +1834,9 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         ``HTTPServer.server_bind`` performs a reverse DNS lookup that Patroni does not need and that can block startup
         when name resolution is slow.
         """
+        if self.__dual_stack:
+            # Whether an IPv6 socket accepts IPv4 connections by default depends on the platform
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, False)
         TCPServer.server_bind(self)
         self.server_name = str(self.server_address[0])
         self.server_port = self.server_address[1]
@@ -1876,6 +1880,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         info.sort(key=lambda x: x[0] == socket.AF_INET, reverse=not dual_stack)
 
         self.address_family = info[0][0]
+        self.__dual_stack = dual_stack and hostname is None and self.address_family == socket.AF_INET6
         try:
             HTTPServer.__init__(self, (info[0][1], info[0][2]), RestApiHandler)
         except socket.error:

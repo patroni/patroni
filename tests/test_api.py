@@ -896,6 +896,28 @@ class TestRestApiServer(unittest.TestCase):
         mock_getfqdn.assert_not_called()
 
     @patch.object(HTTPServer, '__init__', Mock())
+    def test_listen_on_all_addresses(self):
+        ipv4 = (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('0.0.0.0', 8008))
+        ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 0, '', ('::', 8008, 0, 0))
+        for host, dual_stack, info, family, accept_ipv4 in (
+                ('*', True, [ipv4, ipv6], socket.AF_INET6, True),
+                ('', True, [ipv4, ipv6], socket.AF_INET6, True),
+                ('*', True, [ipv4], socket.AF_INET, False),
+                ('*', False, [ipv4, ipv6], socket.AF_INET, False),
+                ('::', True, [ipv6], socket.AF_INET6, False)):
+            with self.subTest(host=host, dual_stack=dual_stack, info=info), \
+                    patch('patroni.api.getaddrinfo', Mock(return_value=info)), \
+                    patch.object(RestApiServer, '_RestApiServer__has_dual_stack', Mock(return_value=dual_stack)):
+                self.srv._RestApiServer__httpserver_init(host, 8008)
+                self.assertEqual(self.srv.address_family, family)
+                self.srv.server_address = info[0][4]
+                self.srv.socket = Mock()
+                self.srv.socket.getsockname.return_value = info[0][4]
+                self.srv.server_bind()
+                self.assertEqual(mock.call(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, False)
+                                 in self.srv.socket.setsockopt.mock_calls, accept_ipv4)
+
+    @patch.object(HTTPServer, '__init__', Mock())
     def test_reload_config(self):
         import ssl
 
