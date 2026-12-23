@@ -1566,7 +1566,7 @@ class AbstractDCS(ClusterSite, abc.ABC):
         self._cluster_thread_lock = Lock()
         self._last_lsn: int = 0
         self._last_seen: int = 0
-        self._last_status: Dict[str, Any] = {'retain_slots': []}
+        self._last_status: Dict[str, Any] = {}
         self._last_retain_slots: Dict[str, float] = {}
         self._last_failsafe: Optional[Dict[str, str]] = {}
         self.event = Event()
@@ -1795,10 +1795,10 @@ class AbstractDCS(ClusterSite, abc.ABC):
             # Intentionally use wall-clock time: _last_seen is exposed via the REST API and may
             # be compared with timestamps from other nodes, so it must be a real (system) timestamp.
             self._last_seen = int(time.time())
-            self._last_status = {self._OPTIME: cluster.status.last_lsn, 'retain_slots': cluster.status.retain_slots,
-                                 'current_site': cluster.status.current_site}
-            if cluster.status.slots:
-                self._last_status['slots'] = cluster.status.slots
+            # Only defined fields, because write_status() omits the others and compares the result with this value.
+            # The dictionary must be assigned in one step, because other methods read it without taking the lock.
+            self._last_status = {self._OPTIME if name == 'last_lsn' else name: value
+                                 for name, value in cluster.status._asdict().items() if value}
             self._last_failsafe = cluster.failsafe
 
             return cluster
@@ -2012,7 +2012,7 @@ class AbstractDCS(ClusterSite, abc.ABC):
         if ret:
             timestamp = time.monotonic()
             # every time we promote we need to reset retention time for slots recorded in the /status key
-            self._last_retain_slots = {name: timestamp for name in self._last_status['retain_slots']}
+            self._last_retain_slots = {name: timestamp for name in self._last_status.get('retain_slots', [])}
         return ret
 
     @abc.abstractmethod
