@@ -11,13 +11,13 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from enum import IntEnum
-from threading import current_thread, Lock
+from threading import current_thread, Lock, Thread
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING, Union
 
 from dateutil import tz
 from psutil import AccessDenied, Process, TimeoutExpired
 
-from .. import global_config, psycopg, thread_pool
+from .. import global_config, psycopg
 from ..async_executor import CriticalTask
 from ..collections import CaseInsensitiveDict, CaseInsensitiveSet, EMPTY_DICT
 from ..daemon import notify_systemd
@@ -524,25 +524,31 @@ class Postgresql(ClusterSite):
             self._should_query_slots = global_config.member_slots_ttl > 0 or cluster.has_permanent_slots(self, tags)
 
     def _query_cluster_info(self) -> List[Tuple[Any, ...]]:
-        """Execute :attr:`cluster_info_query`, waiting for the result at most ``retry_timeout / 2`` seconds.
+        """Execute :attr:`cluster_info_query`, waiting for the result until the deadline of :attr:`_is_leader_retry`.
 
         .. note::
             ``statement_timeout`` is enforced by PostgreSQL itself, which could be too late when the backend is
-            starved of resources. Therefore the query runs in the thread pool and could outlive the wait. The
-            connection stays busy until the query finishes, so next calls wait for the same query instead of
-            sending a new one. The timeout is not retried, like a query canceled by ``statement_timeout``.
+            starved of resources. Therefore the query runs in a daemon thread and could outlive the wait. The
+            connection stays busy until the query finishes, so the next call waits for it before sending a new
+            one, and ignores its result, because PostgreSQL could have been restarted in the meantime. The timeout
+            is not retried, like a query canceled by ``statement_timeout``.
 
         :returns: a query response as a list of tuples.
         :raises:
             :exc:`concurrent.futures.TimeoutError`: if the query did not finish in time.
         """
-        future = self._cluster_info_future = self._cluster_info_future or \
-            thread_pool.get_executor().submit(self._query, self.cluster_info_query)
-        try:
-            return future.result(float(self.config.get('retry_timeout', 10) or 0) / 2.0)
-        finally:
-            if future.done():
-                self._cluster_info_future = None
+        if self._cluster_info_future:
+            self._cluster_info_future.exception(self._is_leader_retry.stoptime - time.monotonic())
+        future = self._cluster_info_future = concurrent.futures.Future()
+
+        def query() -> None:
+            try:
+                future.set_result(self._query(self.cluster_info_query))
+            except Exception as e:
+                future.set_exception(e)
+
+        Thread(target=query, daemon=True).start()
+        return future.result(self._is_leader_retry.stoptime - time.monotonic())
 
     def _cluster_info_state_get(self, name: str) -> Optional[Any]:
         if not self._cluster_info_state:

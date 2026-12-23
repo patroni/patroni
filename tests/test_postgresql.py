@@ -1624,7 +1624,7 @@ class TestPostgresql(BaseTestPostgresql):
             self.assertRaises(psycopg.OperationalError, self.p.received_timeline)
 
     def test__query_cluster_info(self):
-        self.p.config._config['retry_timeout'] = 0.02
+        self.p._is_leader_retry.deadline = 0.02
         event = Event()
         query = self.p._query
         with patch.object(Postgresql, '_query', Mock(side_effect=lambda *args: event.wait() and query(*args))) as mock:
@@ -1632,10 +1632,10 @@ class TestPostgresql(BaseTestPostgresql):
                 self.p.reset_cluster_info_state(None)
                 self.assertFalse(self.p.is_primary())
             event.set()
-            self.p._cluster_info_future.result()
+            self.p._is_leader_retry.deadline = 5
             self.p.reset_cluster_info_state(None)
             self.assertTrue(self.p.is_primary())
-            mock.assert_called_once()
+            self.assertEqual(mock.call_count, 2)
 
 
 @patch('subprocess.call', Mock(return_value=0))

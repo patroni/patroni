@@ -530,7 +530,6 @@ class TestRewind(BaseTestPostgresql):
         self.assertIsNone(self.r.ensure_clean_shutdown())
 
     @patch('patroni.thread_pool.get_executor')
-    @patch.object(Postgresql, 'is_primary', Mock(return_value=True))
     @patch.object(Postgresql, 'controldata')
     @patch.object(Postgresql, 'checkpoint')
     @patch.object(Postgresql, 'get_primary_timeline')
