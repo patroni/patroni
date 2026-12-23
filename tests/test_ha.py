@@ -3,7 +3,7 @@ import os
 import sys
 
 from threading import Event, Thread
-from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
+from unittest.mock import ANY, MagicMock, Mock, mock_open, patch, PropertyMock
 
 import etcd
 
@@ -2073,6 +2073,156 @@ class TestHa(PostgresInit):
         self.ha.cluster.config.data['primary_stop_timeout'] = None
         global_config.update(self.ha.cluster)
         self.assertIsNone(self.ha.primary_stop_timeout())
+
+    def test_prepare_logical_walsender_shutdown(self):
+        self.p.name = 'leader'
+        self.p._major_version = 150000
+        cluster = get_cluster_initialized_with_leader(failover=Failover(1, 'leader', 'other', None, None))
+        cluster.config.data['terminate_logical_walsenders_on_switchover'] = True
+        global_config.update(cluster)
+        self.ha.cluster = cluster
+        self.e.get_cluster = Mock(side_effect=AssertionError('unexpected DCS read'))
+        postmaster = Mock()
+        terminate = postmaster.terminate_logical_walsenders
+        slots = {'ls': {'slot_name': 'ls', 'active_pid': 123, 'create_time': 1000}}
+        status = Mock(reachable=True, in_recovery=True, data={'logical_slots_ready': ['ls']})
+        with patch.object(self.p.slots_handler, 'logical_walsenders', return_value=slots) as senders, \
+                patch.object(self.p.slots_handler, 'logical_slots_ready_on_replica', return_value=True) as ready, \
+                patch.object(self.p.slots_handler, 'logical_walsenders_unchanged', return_value=True) as unchanged, \
+                patch.object(self.ha, 'fetch_node_status', return_value=status):
+            callback = self.ha._prepare_logical_walsender_shutdown()
+            self.assertIsNotNone(callback)
+            self.assertEqual(ready.call_count, len(cluster.members) - 1)
+            ready.assert_called_with(cluster, ANY, slots, ['ls'])
+            terminate.assert_not_called()
+            callback(postmaster, None)
+            terminate.assert_called_once_with({123: 1000}, None)
+
+            terminate.reset_mock()
+            self.ha.cluster = Cluster(
+                cluster.initialize, cluster.config, cluster.leader._replace(session=17), cluster.status,
+                [member._replace(session=17) for member in cluster.members], cluster.failover, cluster.sync,
+                cluster.history, cluster.failsafe, cluster.workers)
+            callback(postmaster, None)
+            terminate.assert_called_once_with({123: 1000}, None)
+
+            terminate.reset_mock()
+            self.ha.cluster = get_cluster_initialized_with_leader(
+                failover=Failover(2, 'leader', 'postgresql0', None, None))
+            callback(postmaster, None)
+            terminate.assert_not_called()
+
+            changed = get_cluster_initialized_with_leader(failover=cluster.failover)
+            changed.members.append(Member(1, 'new', 1, {}))
+            self.ha.cluster = changed
+            callback(postmaster, None)
+            terminate.assert_not_called()
+
+            self.ha.cluster = cluster
+            terminate.side_effect = Exception('terminate failed')
+            callback(postmaster, None)
+            terminate.side_effect = None
+
+            def change_cluster(*args):
+                self.ha.cluster = get_cluster_initialized_with_leader()
+                return True
+
+            self.ha.cluster = cluster
+            ready.side_effect = change_cluster
+            self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            ready.side_effect = None
+            self.ha.cluster = cluster
+            unchanged.return_value = False
+            self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            unchanged.side_effect = Exception('recheck failed')
+            self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            unchanged.side_effect = None
+            unchanged.return_value = True
+            ready.return_value = False
+            self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            ready.side_effect = Exception('unreachable replica')
+            with self.assertLogs('patroni.ha', 'WARNING') as logs:
+                self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            self.assertIn('Could not check logical slots on', logs.output[0])
+            self.assertFalse(any(record.exc_info for record in logs.records))
+            ready.side_effect = None
+            ready.return_value = True
+            ready.reset_mock()
+            for bad in (Mock(reachable=False, in_recovery=None, data={}),
+                        Mock(reachable=True, in_recovery=False, data={'logical_slots_ready': ['ls']}),
+                        Mock(reachable=True, in_recovery=True, data={'logical_slots_ready': 'ls'})):
+                self.ha.fetch_node_status.return_value = bad
+                self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            ready.assert_not_called()
+            # a replica not reporting the key is treated as having no ready copied slots
+            self.ha.fetch_node_status.return_value = Mock(reachable=True, in_recovery=True, data={})
+            self.assertIsNotNone(self.ha._prepare_logical_walsender_shutdown())
+            ready.assert_called_with(cluster, ANY, slots, [])
+            entered = senders.call_count
+            self.ha.cluster = cluster
+            with patch.object(Member, 'nofailover', PropertyMock(return_value=True)):
+                self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            with patch.object(Postgresql, 'major_version', PropertyMock(return_value=100000)):
+                self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            self.assertEqual(senders.call_count, entered)
+            senders.return_value = {}
+            self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            senders.return_value = slots
+            entered = senders.call_count
+            self.ha.cluster = get_cluster_initialized_with_leader(
+                failover=Failover(1, '', 'other', None, None))
+            self.assertIsNone(self.ha._prepare_logical_walsender_shutdown())
+            self.assertEqual(senders.call_count, entered)
+            self.e.get_cluster.assert_not_called()
+
+    @patch.object(Postgresql, 'follow', Mock())
+    @patch.object(Postgresql, 'latest_checkpoint_locations', Mock(return_value=(7, 7)))
+    def test_demote_logical_walsenders(self):
+        self.p.name = 'leader'
+        self.ha.cluster = get_cluster_initialized_with_leader(failover=Failover(1, 'leader', 'other', None, None))
+        self.ha.cluster.config.data['terminate_logical_walsenders_on_switchover'] = True
+        global_config.update(self.ha.cluster)
+        self.e.get_cluster = Mock(return_value=self.ha.cluster)
+        self.ha.release_leader_key_voluntarily = Mock()
+        self.ha._wait_for_new_leader = Mock()
+        terminate = Mock()
+
+        def stop(*args, **kwargs):
+            if kwargs.get('before_shutdown'):
+                kwargs['before_shutdown']()
+            if kwargs.get('on_shutdown_started'):
+                kwargs['on_shutdown_started'](Mock(), kwargs.get('stop_timeout'))
+            return True
+
+        with patch.object(self.ha, '_prepare_logical_walsender_shutdown', return_value=terminate) as prepare, \
+                patch.object(self.p, 'stop', side_effect=stop) as stop_mock:
+            self.ha.demote('graceful')
+            prepare.assert_called_once()
+            terminate.assert_called_once_with(ANY, None)
+            self.assertEqual(stop_mock.call_args[0], ('fast',))
+            self.assertTrue(stop_mock.call_args[1]['checkpoint'])
+            self.assertIsNotNone(stop_mock.call_args[1]['on_shutdown'])
+            prepare.assert_called_once()
+            self.assertIn('on_shutdown_started', stop_mock.call_args[1])
+            prepare.return_value = None
+            self.ha.demote('graceful')
+            self.assertNotIn('on_shutdown_started', stop_mock.call_args[1])
+            prepare.return_value = terminate
+            prepare.reset_mock()
+            terminate.reset_mock()
+            for mode in ('offline', 'immediate', 'immediate-nolock', 'demote-cluster'):
+                self.ha.demote(mode)
+            self.ha.cluster.config.data['terminate_logical_walsenders_on_switchover'] = False
+            self.ha.demote('graceful')
+            prepare.assert_not_called()
+            terminate.assert_not_called()
+
+            self.ha.cluster.config.data['terminate_logical_walsenders_on_switchover'] = True
+            with patch('patroni.ha.os') as mock_os:
+                mock_os.name = 'nt'
+                self.ha.demote('graceful')
+            prepare.assert_not_called()
+            self.assertNotIn('on_shutdown_started', stop_mock.call_args[1])
 
     @patch('patroni.postgresql.Postgresql.follow')
     def test_demote_immediate(self, follow):

@@ -373,6 +373,37 @@ class TestPostgresql(BaseTestPostgresql):
         with patch.object(Postgresql, 'controldata', Mock(return_value={'Database cluster state': 'shutting down'})):
             self.assertTrue(self.p.stop(on_shutdown=mock_callback, stop_timeout=3))
 
+    @patch.object(Postgresql, 'is_running')
+    def test_stop_shutdown_started(self, is_running):
+        postmaster = is_running.return_value = MockPostmaster()
+        events = []
+        postmaster.signal_stop.side_effect = lambda *args: events.append('signal')
+        postmaster.wait_for_user_backends_to_close.side_effect = lambda *args: events.append('backends') or True
+        shutdown_started = Mock(side_effect=lambda *args: events.append('terminate'))
+        with patch.object(self.p, '_wait_for_connection_close', side_effect=lambda *args: events.append('closed')):
+            self.assertTrue(self.p.stop(checkpoint=False, before_shutdown=lambda: events.append('prepare'),
+                                        on_safepoint=lambda: events.append('safepoint'),
+                                        on_shutdown_started=shutdown_started, stop_timeout=3))
+            self.assertEqual(events[:6], ['prepare', 'signal', 'closed', 'backends', 'safepoint', 'terminate'])
+            shutdown_started.assert_called_once_with(postmaster, 3)
+            events.clear()
+            shutdown_started.reset_mock()
+            self.assertTrue(self.p.stop(checkpoint=False, on_shutdown_started=shutdown_started, stop_timeout=3))
+            self.assertEqual(events, ['signal', 'closed', 'backends', 'terminate'])
+            shutdown_started.assert_called_once_with(postmaster, 3)
+            postmaster.wait_for_user_backends_to_close.return_value = None
+            postmaster.wait_for_user_backends_to_close.side_effect = None
+            shutdown_started.reset_mock()
+            self.assertTrue(self.p.stop(checkpoint=False, on_shutdown_started=shutdown_started, stop_timeout=3))
+            shutdown_started.assert_not_called()
+            callback = Mock()
+            for mode in ('smart', 'immediate'):
+                self.assertTrue(self.p.stop(mode, checkpoint=False, on_shutdown_started=callback))
+            postmaster.signal_stop.side_effect = None
+            postmaster.signal_stop.return_value = False
+            self.assertFalse(self.p.stop(checkpoint=False, on_shutdown_started=callback))
+            callback.assert_not_called()
+
     def test_restart(self):
         self.p.start = Mock(return_value=False)
         self.assertFalse(self.p.restart())

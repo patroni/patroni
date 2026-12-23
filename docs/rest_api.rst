@@ -109,6 +109,8 @@ Monitoring endpoint
 
 The ``GET /patroni`` is used by Patroni during the leader race. It also could be used by your monitoring system. The JSON document produced by this endpoint has the same structure as the JSON produced by the health check endpoints.
 
+On replicas that hold copied logical slots, the document also contains ``logical_slots_ready``: the list of those slots Patroni has confirmed safe to use after a promotion. The primary reads it when ``terminate_logical_walsenders_on_switchover`` is enabled, see :ref:`dynamic_configuration`.
+
 **Example:** A healthy cluster
 
 .. code-block:: bash

@@ -210,6 +210,15 @@ class TestValidator(unittest.TestCase):
         output = "\n".join(errors)
         self.assertEqual(['postgresql.bin_dir', 'raft.bind_addr', 'raft.self_addr'], parse_output(output))
 
+    def test_terminate_logical_walsenders_config(self, mock_out, mock_err):
+        for value, valid in ((True, True), (False, True), ('not-a-boolean', False)):
+            with self.subTest(value=value):
+                config_copy = copy.deepcopy(config)
+                config_copy['bootstrap']['dcs']['terminate_logical_walsenders_on_switchover'] = value
+                errors = schema(config_copy)
+                self.assertEqual(valid, not any(error.startswith(
+                    'bootstrap.dcs.terminate_logical_walsenders_on_switchover') for error in errors), errors)
+
     def test_nested_or_results(self, mock_out, mock_err):
         results = list(Schema(Or(str, dict)).validate('progress'))
         self.assertEqual([result.status for result in results], [True])

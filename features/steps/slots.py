@@ -1,4 +1,8 @@
 import json
+import os
+import shutil
+import signal
+import subprocess
 import time
 
 from behave import step, then
@@ -83,6 +87,76 @@ def slots_in_sync(context, slot_type, slot_name, pg_name1, pg_name2, time_limit)
 @step('I get all changes from logical slot {slot_name:w} on {pg_name:name}')
 def logical_slot_get_changes(context, slot_name, pg_name):
     context.pctl.query(pg_name, "SELECT * FROM pg_logical_slot_get_changes('{0}', NULL, NULL)".format(slot_name))
+
+
+def _start_logical_consumer(context, slot_name, pg_name):
+    """Start pg_recvlogical on the slot and return it with the PID of its logical walsender."""
+    kwargs = context.pctl.connection_kwargs(pg_name)
+    env = os.environ.copy()
+    for key in ('host', 'port', 'user', 'password', 'sslmode', 'sslrootcert', 'sslcert', 'sslkey'):
+        if kwargs.get(key) is not None:
+            env['PG' + key.upper()] = str(kwargs[key])
+    receiver = subprocess.Popen(['pg_recvlogical', '--start', '--no-loop', '--status-interval=1',
+                                 '--slot', slot_name, '--dbname', kwargs['dbname'], '--file', os.devnull],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    try:
+        deadline = time.monotonic() + 10 * context.timeout_multiplier
+        while time.monotonic() < deadline and receiver.poll() is None:
+            row = context.pctl.query(pg_name, "SELECT active_pid FROM pg_replication_slots"
+                                     " WHERE slot_name = '{0}'".format(slot_name)).fetchone()
+            if row and row[0]:
+                return receiver, row[0]
+            time.sleep(0.1)
+        error = receiver.communicate(timeout=1)[1].decode('utf-8', 'replace') if receiver.poll() is not None else ''
+        raise AssertionError('Logical walsender did not start: ' + error)
+    except BaseException:
+        _stop_logical_consumer(receiver)
+        raise
+
+
+def _stop_logical_consumer(receiver):
+    if receiver.poll() is None:
+        receiver.send_signal(signal.SIGCONT)  # a stopped process would not handle SIGTERM
+        receiver.terminate()
+    try:
+        receiver.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        receiver.kill()
+        receiver.communicate()
+
+
+@step('pg_recvlogical is available')
+def pg_recvlogical_is_available(context):
+    if os.name != 'posix' or not shutil.which('pg_recvlogical'):
+        context.scenario.skip('logical walsender termination requires POSIX and pg_recvlogical')
+
+
+@step('I start a stalled logical consumer on slot {slot_name:w} of {pg_name:name}')
+def start_stalled_logical_consumer(context, slot_name, pg_name):
+    # With the receiver stopped and a large backlog to decode the walsender blocks on the socket write
+    # and can't finish on its own when the primary shuts down.
+    receiver, _ = _start_logical_consumer(context, slot_name, pg_name)
+    context.logical_consumer = receiver
+    context.add_cleanup(_stop_logical_consumer, receiver)
+    receiver.send_signal(signal.SIGSTOP)
+    context.pctl.query(pg_name, "CREATE TABLE IF NOT EXISTS public.logical_backlog(payload text)")
+    context.pctl.query(pg_name, "INSERT INTO public.logical_backlog"
+                       " SELECT repeat('x', 1000) FROM generate_series(1, 20000)")
+
+
+@step('the stalled logical consumer is disconnected after {time_limit:d} seconds')
+def stalled_logical_consumer_disconnected(context, time_limit):
+    receiver = context.logical_consumer
+    receiver.send_signal(signal.SIGCONT)
+    try:
+        receiver.wait(timeout=time_limit * context.timeout_multiplier)
+    except subprocess.TimeoutExpired:
+        assert False, f'The logical consumer is still connected after {time_limit} seconds'
+
+
+@step('I drop the stalled logical consumer backlog on {pg_name:name}')
+def drop_logical_backlog(context, pg_name):
+    context.pctl.query(pg_name, "DROP TABLE IF EXISTS public.logical_backlog")
 
 
 @step('I get all changes from physical slot {slot_name:w} on {pg_name:name}')

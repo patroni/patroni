@@ -3,6 +3,7 @@ import datetime
 import functools
 import json
 import logging
+import os
 import sys
 import time
 import uuid
@@ -1901,6 +1902,74 @@ class Ha(object):
         self.touch_member()
         logger.info("Leader key released")
 
+    @staticmethod
+    def _logical_switchover_snapshot(cluster: Cluster) -> Tuple[Any, ...]:
+        """Capture membership and switchover identity without treating ordinary WAL feedback as a topology change."""
+        members = [
+            (member.name, member.conn_url, json.dumps(member.tags, sort_keys=True))
+            for member in cluster.members
+        ]
+        return (
+            cluster.initialize, cluster.config and cluster.config.modify_version,
+            cluster.leader and cluster.leader.name,
+            cluster.failover, tuple(sorted(members))
+        )
+
+    def _prepare_logical_walsender_shutdown(self) -> Optional[Callable[[PostmasterProcess, Optional[float]], None]]:
+        """Prepare best-effort sender termination only after checking every promotable replica."""
+        try:
+            cluster = self.cluster
+            if self.patroni.received_sigterm or self.is_standby_cluster() or not cluster.leader \
+                    or cluster.leader.name != self.state_handler.name or not cluster.failover \
+                    or cluster.failover.leader != self.state_handler.name \
+                    or self.state_handler.major_version < 110000:
+                return None
+            snapshot = self._logical_switchover_snapshot(cluster)
+            # A candidate that fails to promote can be replaced by any other promotable member.
+            replicas = [member for member in cluster.members
+                        if member.name != self.state_handler.name and not member.nofailover]
+            if not replicas or any(not member.conn_url for member in replicas):
+                return None
+            slots_handler = self.state_handler.slots_handler
+            slots = slots_handler.logical_walsenders()
+            if not slots:
+                return None
+
+            def is_ready(member: Member) -> bool:
+                try:
+                    status = self.fetch_node_status(member)
+                    ready_slots = status.data.get('logical_slots_ready', [])
+                    return status.reachable and bool(status.in_recovery) and isinstance(ready_slots, list) \
+                        and slots_handler.logical_slots_ready_on_replica(
+                            cluster, member, slots, cast(List[str], ready_slots))
+                except Exception as e:
+                    logger.warning('Could not check logical slots on %s: %r', member.name, e)
+                    return False
+
+            futures = [thread_pool.get_executor().submit(is_ready, member) for member in replicas]
+            for member, future in zip(replicas, futures):
+                if not future.result():
+                    logger.info('Logical slots are not ready on %s; retaining normal shutdown', member.name)
+                    return None
+            if snapshot != self._logical_switchover_snapshot(self.cluster) \
+                    or not slots_handler.logical_walsenders_unchanged(slots):
+                logger.info('Switchover or logical senders changed; retaining normal shutdown')
+                return None
+
+            def on_shutdown_started(postmaster: PostmasterProcess, stop_timeout: Optional[float]) -> None:
+                try:
+                    if not self.patroni.received_sigterm \
+                            and global_config.check_mode('terminate_logical_walsenders_on_switchover') \
+                            and snapshot == self._logical_switchover_snapshot(self.cluster):
+                        pids = {slot['active_pid']: slot['create_time'] for slot in slots.values()}
+                        postmaster.terminate_logical_walsenders(pids, stop_timeout)
+                except Exception:
+                    logger.exception('Could not recheck switchover; retaining normal shutdown')
+
+            return on_shutdown_started
+        except Exception:
+            logger.exception('Could not verify logical slot readiness; retaining normal shutdown')
+
     def demote(self, mode: str) -> Optional[bool]:
         """Demote PostgreSQL running as primary.
 
@@ -1976,17 +2045,24 @@ class Ha(object):
                     self.release_leader_key_voluntarily(last_lsn)
                     status['released'] = True
 
+        # Checked before the shutdown checkpoint and the MPP pause, which would otherwise wait for the checks.
+        logical_shutdown = self._prepare_logical_walsender_shutdown() \
+            if mode == 'graceful' and os.name == 'posix' \
+            and global_config.check_mode('terminate_logical_walsenders_on_switchover') else None
+
         def before_shutdown() -> None:
             if self.state_handler.mpp_handler.is_coordinator():
                 self.state_handler.mpp_handler.on_demote()
             else:
                 self.notify_mpp_coordinator('before_demote')
 
+        stop_kwargs: Dict[str, Any] = {'on_shutdown_started': logical_shutdown} if logical_shutdown else {}
         self.state_handler.stop(str(mode_control['stop']), checkpoint=bool(mode_control['checkpoint']),
                                 on_safepoint=self.watchdog.disable if self.watchdog.is_running else None,
                                 on_shutdown=on_shutdown if mode_control['release'] else None,
                                 before_shutdown=before_shutdown if mode == 'graceful' else None,
-                                stop_timeout=None if demote_cluster_with_archive else self.primary_stop_timeout())
+                                stop_timeout=None if demote_cluster_with_archive else self.primary_stop_timeout(),
+                                **stop_kwargs)
         self.state_handler.set_role(PostgresqlRole.DEMOTED)
 
         # for demotion to a standby cluster we need shutdown checkpoint lsn to be written to optime, not the prev one

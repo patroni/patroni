@@ -324,6 +324,9 @@ class PatroniController(AbstractController):
             if not fail_ok:
                 raise
 
+    def connection_kwargs(self):
+        return dict(self._connkwargs)
+
     def check_role_has_changed_to(self, new_role, timeout=10):
         bound_time = time.monotonic() + timeout
         recovery_status = new_role != 'primary'
@@ -866,7 +869,8 @@ class PatroniPoolController(object):
 
     def __getattr__(self, func):
         if func not in ['stop', 'query', 'write_label', 'read_label', 'read_config', 'check_role_has_changed_to',
-                        'add_tag_to_config', 'get_watchdog', 'patroni_hang', 'backup', 'read_patroni_log']:
+                        'add_tag_to_config', 'get_watchdog', 'patroni_hang', 'backup', 'read_patroni_log',
+                        'connection_kwargs']:
             raise AttributeError("PatroniPoolController instance has no attribute '{0}'".format(func))
 
         def wrapper(name, *args, **kwargs):

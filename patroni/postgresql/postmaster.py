@@ -265,6 +265,70 @@ class PostmasterProcess(psutil.Process):
 
         return None
 
+    def get_logical_walsender_processes(self, pids: Dict[int, Optional[float]]) -> List[psutil.Process]:
+        """Return verified direct logical-walsender child processes.
+
+        PIDs come from a fresh PostgreSQL logical-slot query, and start times are captured before shutdown.
+        Available command lines must resemble a database-bound walsender; unavailable command lines fall
+        back to direct-parent and process-start-time matching. The title alone does not establish slot type.
+        """
+        if not pids or os.name != 'posix':
+            return []
+
+        try:
+            children = self.children()
+        except psutil.Error:
+            return []
+
+        ret: List[psutil.Process] = []
+        walsender_re = re.compile(r"(?:^|[: ])walsender +\S+ +\S+ +(?:\S+\([0-9]+\)|\[local\])(?: |$)")
+        for child in children:
+            if child.pid not in pids:
+                continue
+            try:
+                create_time = pids[child.pid]
+                if create_time is None or child.create_time() != create_time:
+                    continue
+                try:
+                    cmdline = child.cmdline()
+                except psutil.Error:
+                    cmdline = []
+                if cmdline:
+                    title = cmdline[0]
+                    if not walsender_re.search(title):
+                        continue
+                ret.append(child)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return ret
+
+    def wait_for_logical_walsenders_to_close(self, pids: Dict[int, Optional[float]],
+                                             timeout: Optional[float]) -> List[psutil.Process]:
+        """Wait briefly for verified logical walsenders to exit after fast shutdown starts."""
+        timeout = min(timeout, 1) if timeout and timeout > 0 else 1
+        processes = self.get_logical_walsender_processes(pids)
+        if not processes:
+            return []
+        _, alive = psutil.wait_procs(processes, timeout=timeout)
+        return self.get_logical_walsender_processes({process.pid: pids[process.pid] for process in alive})
+
+    def terminate_logical_walsenders(self, pids: Dict[int, Optional[float]], timeout: Optional[float] = None) -> None:
+        """Wait for verified logical walsenders, then terminate remaining processes with SIGTERM.
+
+        A sender blocked on a stalled client can hang while reporting its own termination to that client and
+        only gives up on a second SIGTERM, therefore survivors are signalled once more after a short wait.
+        """
+        live = self.wait_for_logical_walsenders_to_close(pids, timeout)
+        for attempt in range(2):
+            for process in live:
+                try:
+                    process.send_signal(signal.SIGTERM)
+                    logger.info("Terminated logical walsender process %d", process.pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    pass
+            if attempt == 0 and live:
+                live = self.wait_for_logical_walsenders_to_close({p.pid: pids[p.pid] for p in live}, 1)
+
     def pg_ctl_kill(self, mode: str, pg_ctl: str) -> Optional[bool]:
         try:
             status = subprocess.call([pg_ctl, "kill", STOP_SIGNALS[mode], str(self.pid)])

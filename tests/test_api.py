@@ -65,6 +65,7 @@ class MockPostgresql:
     POSTMASTER_START_TIME = 'pg_catalog.pg_postmaster_start_time()'
     TL_LSN = 'CASE WHEN pg_catalog.pg_is_in_recovery()'
     mpp_handler = Mock()
+    slots_handler = Mock(ready_logical_slots=[])
 
     @staticmethod
     def postmaster_start_time():
@@ -428,6 +429,20 @@ class TestRestApiHandler(unittest.TestCase):
             ' pg_catalog.pg_stat_get_recovery() AS rc'))
         mock_timeline.assert_not_called()
         connections['heartbeat'].query.assert_not_called()
+
+    @patch.object(MockPatroni, 'dcs')
+    def test_do_GET_patroni_logical_slots_ready(self, mock_dcs):
+        mock_dcs.cluster = get_cluster_initialized_without_leader()
+        replica_row = (postmaster_start_time, 0, '', 0, '', False, postmaster_start_time, 1, 'streaming', None, 0)
+        primary_row = (postmaster_start_time, 1, 'abc', 0, '', False, postmaster_start_time, 1, 'streaming', None, 0)
+        for row, role, expected in ((replica_row, PostgresqlRole.REPLICA, ['ls']),
+                                    (primary_row, PostgresqlRole.PRIMARY, None)):
+            with patch.object(MockPostgresql, 'slots_handler', Mock(ready_logical_slots=['ls'])), \
+                    patch.object(RestApiHandler, 'query', Mock(return_value=[row + (None,)])), \
+                    patch.object(RestApiHandler, '_write_status_response') as mock_response:
+                MockRestApiServer(RestApiHandler, 'GET /patroni')
+            self.assertEqual(mock_response.call_args[0][1]['role'], role)
+            self.assertEqual(mock_response.call_args[0][1].get('logical_slots_ready'), expected)
 
     def test_basicauth(self):
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'POST /restart HTTP/1.0'))

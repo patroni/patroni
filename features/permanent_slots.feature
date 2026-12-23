@@ -71,6 +71,26 @@ Feature: permanent slots
     And "status" key in DCS has postgres_2 in retain_slots
     And "status" key in DCS does not have postgres_3 in retain_slots
 
+  @pg110000
+  Scenario: check that a stalled logical walsender is terminated during a planned switchover
+    Given pg_recvlogical is available
+    And I issue a PATCH request to http://127.0.0.1:8008/config with {"terminate_logical_walsenders_on_switchover": true}
+    Then I receive a response code 200
+    And Response on GET http://127.0.0.1:8009/patroni contains logical_slots_ready after 30 seconds
+    And Response on GET http://127.0.0.1:8011/patroni contains logical_slots_ready after 30 seconds
+    When I start a stalled logical consumer on slot test_logical of postgres-0
+    And I run patronictl.py switchover batman --primary postgres-0 --candidate postgres-1 --force
+    Then postgres-1 is a leader after 30 seconds
+    And there is one of ["Terminated logical walsender process"] INFO in the postgres-0 patroni log after 10 seconds
+    And the stalled logical consumer is disconnected after 10 seconds
+    And postgres-0 has a logical replication slot named test_logical with the test_decoding plugin after 10 seconds
+    When I issue a PATCH request to http://127.0.0.1:8008/config with {"terminate_logical_walsenders_on_switchover": false}
+    Then I receive a response code 200
+    When I run patronictl.py switchover batman --primary postgres-1 --candidate postgres-0 --force
+    Then postgres-0 is a leader after 30 seconds
+    And postgres-0 role is the primary after 10 seconds
+    And I drop the stalled logical consumer backlog on postgres-0
+
   Scenario: check permanent physical replication slot after failover
     Given I shut down postgres-3
     And I shut down postgres-2

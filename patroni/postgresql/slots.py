@@ -10,15 +10,17 @@ import shutil
 from collections import defaultdict
 from contextlib import contextmanager
 from threading import Condition, Thread
-from typing import Any, Collection, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, cast, Collection, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING, Union
+
+import psutil
 
 from .. import global_config
-from ..dcs import Cluster, Leader, slot_name_from_member_name
+from ..dcs import Cluster, Leader, Member, slot_name_from_member_name
 from ..file_perm import pg_perm
 from ..psycopg import OperationalError
 from ..tags import Tags
 from .connection import get_connection_cursor
-from .misc import format_lsn, fsync_dir, PostgresqlRole
+from .misc import format_lsn, fsync_dir, parse_lsn, PostgresqlRole
 from .sync import SYNC_STRICT_PLACEHOLDER
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -367,6 +369,134 @@ class SlotsHandler:
         return "SELECT slot_name, slot_type AS type, xmin, " \
             f"{pg_wal_lsn_diff}(restart_lsn, '0/0')::bigint AS restart_lsn, plugin{database}, " \
             f"datoid::bigint{extra} FROM pg_catalog.{pg_replication_slots_obj}{where_condition}"
+
+    def logical_switchover_slots_query(self, walsenders_only: bool = False) -> str:
+        """Return logical slots as JSON rows, with the columns of this PostgreSQL version, for switchover checks.
+
+        :param walsenders_only: restrict the rows to the slots of active logical walsenders on the primary.
+        """
+        filters = ["slot_type = 'logical'"]
+        if walsenders_only:
+            filters += ["NOT pg_catalog.pg_is_in_recovery()",
+                        "EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a"
+                        " WHERE a.pid = active_pid AND a.datid = datoid AND a.backend_type = 'walsender')"]
+        return "SELECT pg_catalog.row_to_json(s) FROM (SELECT * FROM pg_catalog.pg_replication_slots" \
+            f" WHERE {' AND '.join(filters)}) AS s"
+
+    @staticmethod
+    def logical_slot_is_valid(slot: Dict[str, Any], major_version: int) -> bool:
+        """Check initialization and validity, independently of failover readiness."""
+        return bool(not slot.get('temporary', True) and slot.get('catalog_xmin')
+                    and slot.get('restart_lsn') and slot.get('confirmed_flush_lsn')
+                    and not slot.get('invalidation_reason') and not slot.get('conflicting')
+                    and (major_version < 130000 or slot.get('wal_status') in ('reserved', 'extended')))
+
+    def logical_walsenders_unchanged(self, slots: Dict[str, Dict[str, Any]]) -> bool:
+        """Revalidate the selected logical senders without accepting replacement connections."""
+        current = {row[0]['slot_name']: row[0] for row in
+                   self._query(self.logical_switchover_slots_query(walsenders_only=True))}
+        if current.keys() != slots.keys():
+            return False
+        for name, slot in slots.items():
+            current_slot = current.get(name)
+            if not current_slot or not self.logical_slot_is_valid(current_slot, self._postgresql.major_version):
+                return False
+            if not all(current_slot.get(key) == slot.get(key)
+                       for key in ('database', 'datoid', 'plugin', 'active_pid', 'failover', 'two_phase')):
+                return False
+            create_time = slot.get('create_time')
+            if create_time is None:
+                return False
+            try:
+                if psutil.Process(slot['active_pid']).create_time() != create_time:
+                    return False
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                return False
+        return True
+
+    def logical_walsenders(self) -> Dict[str, Dict[str, Any]]:
+        """Capture verified logical sender PIDs and process start times until fast shutdown."""
+        slots: Dict[str, Dict[str, Any]] = {}
+        try:
+            slots = {row[0]['slot_name']: row[0] for row in
+                     self._query(self.logical_switchover_slots_query(walsenders_only=True))}
+            for slot in slots.values():
+                pid = slot.get('active_pid')
+                try:
+                    if not pid:
+                        raise ValueError('Missing active logical walsender PID')
+                    slot['create_time'] = psutil.Process(pid).create_time()
+                except (ValueError, psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    slots = {}
+                    break
+        except Exception:
+            logger.exception('Could not verify logical walsenders; retaining normal shutdown')
+            slots = {}
+        return slots
+
+    @property
+    def ready_logical_slots(self) -> List[str]:
+        """Names of copied logical slots that this replica has confirmed safe to use after a promotion."""
+        if self._force_readiness_check:  # the processing queue is rebuilt by the next slot sync
+            return []
+        return sorted(name for name, slot in list(self._replication_slots.items())
+                      if slot['type'] == 'logical' and not slot.get('failover')
+                      and name not in self._logical_slots_processing_queue)
+
+    def logical_slots_ready_on_replica(self, cluster: Cluster, member: Member,
+                                       slots: Dict[str, Dict[str, Any]], ready_slots: Collection[str]) -> bool:
+        """Check fresh slot validity on a replica plus native synchronization or reported copied-slot readiness.
+
+        :param cluster: cached cluster view.
+        :param member: replica to check.
+        :param slots: verified logical slots on the primary.
+        :param ready_slots: copied slots the replica reports as safe after promotion, see :attr:`ready_logical_slots`.
+
+        :returns: ``True`` only if every slot is usable on the replica.
+        """
+        kwargs = member.conn_kwargs(self._postgresql.config.superuser)
+        kwargs.update(dbname=self._postgresql.database, connect_timeout=2, options='-c statement_timeout=2000',
+                      **self._postgresql.config.keepalive_params)
+        with get_connection_cursor(**kwargs) as cur:
+            cur.execute("SELECT pg_catalog.pg_is_in_recovery(),"
+                        " pg_catalog.current_setting('server_version_num')::integer,"
+                        " system_identifier::text, (SELECT received_tli FROM pg_catalog.pg_stat_wal_receiver"
+                        " WHERE status = 'streaming')"
+                        " FROM pg_catalog.pg_control_system()")
+            row = cur.fetchone()
+            if not row or not row[0] or row[1] // 10000 != self._postgresql.major_version // 10000 \
+                    or row[2] != self._postgresql.sysid or row[3] != self._postgresql.get_primary_timeline():
+                return False
+            cur.execute(self.logical_switchover_slots_query().encode('utf-8'))
+            replica_slots = {row[0]['slot_name']: row[0] for row in cur}
+
+        permanent = global_config.from_cluster(cluster).permanent_slots
+        identity = ('database', 'datoid', 'plugin', 'failover', 'two_phase')
+        for name, slot in slots.items():
+            replica = replica_slots.get(name, {})
+            if (
+                not self.logical_slot_is_valid(slot, self._postgresql.major_version)
+                or not self.logical_slot_is_valid(replica, self._postgresql.major_version)
+                or replica.get('active_pid') is not None
+                or parse_lsn(replica['confirmed_flush_lsn']) > parse_lsn(slot['confirmed_flush_lsn'])
+                or any(slot.get(key) != replica.get(key) for key in identity)
+            ):
+                return False
+            if slot.get('failover'):
+                if not replica.get('synced'):
+                    return False
+            else:
+                configured = permanent.get(name)
+                if not isinstance(configured, dict):
+                    return False
+                configured_slot = cast(Dict[str, Any], configured)
+                if (
+                    configured_slot.get('type', 'logical') != 'logical'
+                    or any(configured_slot.get(key) != slot.get(key) for key in ('database', 'plugin'))
+                    or name not in ready_slots
+                ):
+                    return False
+        return True
 
     def load_replication_slots(self) -> None:
         """Query replication slot information from the database and store it for processing by other tasks.

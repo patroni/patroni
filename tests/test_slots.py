@@ -5,6 +5,8 @@ from threading import Thread
 from unittest import mock
 from unittest.mock import Mock, patch, PropertyMock
 
+import psutil
+
 from patroni import global_config, psycopg
 from patroni.dcs import Cluster, ClusterConfig, Member, Status, SyncState
 from patroni.postgresql import Postgresql
@@ -119,6 +121,132 @@ class TestSlotsHandler(BaseTestPostgresql):
             mock_query.return_value = [('ls', 'logical', 104, 'b', 'a', 5, 12345, 105)]
             ret = self.s.sync_replication_slots(cluster, self.tags)
         self.assertEqual(ret, [])
+
+    def test_logical_switchover_slots_query(self):
+        query = self.s.logical_switchover_slots_query()
+        self.assertIn("slot_type = 'logical'", query)
+        self.assertIn('row_to_json', query)
+        self.assertNotIn('pg_stat_activity', query)
+        senders = self.s.logical_switchover_slots_query(walsenders_only=True)
+        self.assertIn("a.backend_type = 'walsender'", senders)
+        self.assertIn('a.datid = datoid', senders)
+        self.assertIn('NOT pg_catalog.pg_is_in_recovery()', senders)
+
+    def test_logical_slot_is_valid(self):
+        slot = {'temporary': False, 'catalog_xmin': '100', 'restart_lsn': '0/64',
+                'confirmed_flush_lsn': '0/C8', 'wal_status': 'reserved', 'invalidation_reason': None}
+        self.assertTrue(self.s.logical_slot_is_valid(slot, 170000))
+        for key, value in (('temporary', True), ('catalog_xmin', None), ('restart_lsn', None),
+                           ('confirmed_flush_lsn', None), ('wal_status', 'lost'),
+                           ('wal_status', 'unreserved'), ('invalidation_reason', 'rows_removed'),
+                           ('conflicting', True)):
+            with self.subTest(key=key, value=value):
+                self.assertFalse(self.s.logical_slot_is_valid(dict(slot, **{key: value}), 170000))
+        self.assertTrue(self.s.logical_slot_is_valid(dict(slot, wal_status=None), 110000))
+
+    def test_logical_walsenders(self):
+        slot = {'slot_name': 'ls', 'active_pid': 123, 'temporary': False, 'catalog_xmin': '100',
+                'restart_lsn': '0/64', 'confirmed_flush_lsn': '0/C8', 'wal_status': 'reserved',
+                'database': 'a', 'plugin': 'b', 'failover': False}
+        process = Mock()
+        process.create_time.return_value = 1000
+        with patch.object(self.s, '_query', return_value=[(slot,)]) as query, \
+                patch('patroni.postgresql.slots.psutil.Process', return_value=process):
+            slots = self.s.logical_walsenders()
+            self.assertEqual(slots['ls']['active_pid'], 123)
+            self.assertEqual(slots['ls']['create_time'], 1000)
+            self.assertEqual(query.call_count, 1)
+            self.assertIn("a.backend_type = 'walsender'", query.call_args[0][0])
+            self.assertIn('a.datid = datoid', query.call_args[0][0])
+
+            query.side_effect = [[(slot,)], [(dict(slot, active_pid=124),)]]
+            slots = self.s.logical_walsenders()
+            self.assertFalse(self.s.logical_walsenders_unchanged(slots))
+
+            query.side_effect = None
+            process.create_time.side_effect = psutil.NoSuchProcess(123)
+            self.assertFalse(self.s.logical_walsenders())
+
+            other = dict(slot, slot_name='other', active_pid=124)
+            process.create_time.side_effect = [1000, psutil.AccessDenied(124)]
+            query.return_value = [(slot,), (other,)]
+            self.assertFalse(self.s.logical_walsenders())
+
+            process.create_time.side_effect = None
+            query.side_effect = [[(slot,)], [(slot,), (other,)]]
+            slots = self.s.logical_walsenders()
+            self.assertFalse(self.s.logical_walsenders_unchanged(slots))
+
+            query.side_effect = None
+            query.return_value = [(slot,)]
+            process.create_time.side_effect = [1000, 1000.5]
+            slots = self.s.logical_walsenders()
+            self.assertFalse(self.s.logical_walsenders_unchanged(slots))
+
+            process.create_time.side_effect = None
+            slots = self.s.logical_walsenders()
+            self.assertTrue(self.s.logical_walsenders_unchanged(slots))
+            process.create_time.side_effect = psutil.NoSuchProcess(123)
+            self.assertFalse(self.s.logical_walsenders_unchanged(slots))
+            process.create_time.side_effect = None
+            query.return_value = [(dict(slot, temporary=True),)]
+            self.assertFalse(self.s.logical_walsenders_unchanged(slots))
+            query.return_value = [(slot,)]
+            slots['ls'].pop('create_time')
+            self.assertFalse(self.s.logical_walsenders_unchanged(slots))
+
+            query.return_value = [(dict(slot, active_pid=None),)]
+            self.assertFalse(self.s.logical_walsenders())
+            query.side_effect = Exception('query failed')
+            self.assertFalse(self.s.logical_walsenders())
+
+    def test_logical_slots_ready_on_replica(self):
+        slot = {'slot_name': 'ls', 'active_pid': None, 'temporary': False, 'catalog_xmin': '100',
+                'restart_lsn': '0/64', 'confirmed_flush_lsn': '0/C8', 'wal_status': 'reserved',
+                'database': 'a', 'plugin': 'b', 'failover': False, 'synced': False}
+        with patch('patroni.postgresql.slots.get_connection_cursor') as connect, \
+                patch.object(self.s, '_query') as query:
+            cur = connect.return_value.__enter__.return_value
+            metadata = (True, 170005, self.p.sysid, self.p.get_primary_timeline())
+            cur.fetchone.return_value = metadata
+            cur.__iter__.side_effect = lambda: iter([(slot,)])
+            self.assertTrue(self.s.logical_slots_ready_on_replica(self.cluster, self.other, {'ls': slot}, ['ls']))
+            query.assert_not_called()
+            for ready in ([], ['other']):
+                self.assertFalse(self.s.logical_slots_ready_on_replica(self.cluster, self.other, {'ls': slot}, ready))
+
+            unconfigured = dict(slot, slot_name='unconfigured')
+            cur.__iter__.side_effect = lambda: iter([(unconfigured,)])
+            self.assertFalse(self.s.logical_slots_ready_on_replica(
+                self.cluster, self.other, {'unconfigured': unconfigured}, ['unconfigured']))
+            cur.__iter__.side_effect = lambda: iter([(slot,)])
+
+            native = dict(slot, failover=True, synced=True)
+            cur.__iter__.side_effect = lambda: iter([(native,)])
+            self.assertTrue(self.s.logical_slots_ready_on_replica(self.cluster, self.other, {'ls': native}, []))
+            for key, value in (('synced', False), ('temporary', True), ('wal_status', 'lost'),
+                               ('invalidation_reason', 'rows_removed'), ('plugin', 'different'),
+                               ('datoid', 42), ('two_phase', True), ('active_pid', 123),
+                               ('confirmed_flush_lsn', '0/C9')):
+                cur.__iter__.side_effect = lambda key=key, value=value: iter([(dict(native, **{key: value}),)])
+                self.assertFalse(self.s.logical_slots_ready_on_replica(self.cluster, self.other, {'ls': native}, []))
+            cur.__iter__.side_effect = lambda: iter([])
+            self.assertFalse(self.s.logical_slots_ready_on_replica(self.cluster, self.other, {'ls': native}, []))
+            cur.__iter__.side_effect = lambda: iter([(native,)])
+            for metadata_change in ((False, *metadata[1:]), (True, 160005, *metadata[2:]),
+                                    (True, 170005, 'different', *metadata[3:]),
+                                    (*metadata[:3], None)):
+                cur.fetchone.return_value = metadata_change
+                self.assertFalse(self.s.logical_slots_ready_on_replica(self.cluster, self.other, {'ls': native}, []))
+
+    def test_ready_logical_slots(self):
+        self.s._replication_slots = {'ready': {'type': 'logical'}, 'pending': {'type': 'logical'},
+                                     'native': {'type': 'logical', 'failover': True}, 'phys': {'type': 'physical'}}
+        self.s._logical_slots_processing_queue = {'pending': None}
+        self.s._force_readiness_check = False
+        self.assertEqual(self.s.ready_logical_slots, ['ready'])
+        self.s._force_readiness_check = True
+        self.assertEqual(self.s.ready_logical_slots, [])
 
     def test_process_permanent_slots(self):
         config = ClusterConfig(1, {'slots': {'ls': {'database': 'a', 'plugin': 'b'}, 'blabla': {'type': 'physical'}},

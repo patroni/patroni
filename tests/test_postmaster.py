@@ -1,12 +1,13 @@
 import multiprocessing
 import os
+import signal
 import unittest
 
 from functools import partial
 from pickle import UnpicklingError
 from threading import Thread
 from unittest import mock
-from unittest.mock import MagicMock, Mock, mock_open, patch
+from unittest.mock import call, MagicMock, Mock, mock_open, patch
 
 import psutil
 
@@ -132,6 +133,95 @@ class TestPostmasterProcess(unittest.TestCase):
         self.assertEqual(proc.signal_stop('immediate'), None)
         self.assertEqual(proc.signal_stop('immediate'), False)
         self.assertEqual(proc.signal_stop('immediate'), True)
+
+    def test_logical_walsender_process_matching(self):
+        proc = object.__new__(PostmasterProcess)
+        proc._pid = 123
+        with patch.object(PostmasterProcess, 'children', Mock(return_value=[])):
+            self.assertFalse(proc.get_logical_walsender_processes({456: 1000}))
+
+        logical = Mock(pid=456)
+        logical.ppid.return_value = 123
+        logical.create_time.return_value = 1000
+        logical.cmdline.return_value = [
+            'postgres: cluster: walsender fes_user product_store_feeder_v2 10.2.150.27(59734) START_REPLICATION']
+        physical = Mock(pid=457)
+        physical.ppid.return_value = 123
+        physical.create_time.return_value = 1000
+        physical.cmdline.return_value = ['postgres: cluster: walsender standby 10.2.86.56(46776) streaming 7C/510008B8']
+        with patch.object(PostmasterProcess, 'children', Mock(return_value=[logical, physical])):
+            matched = proc.get_logical_walsender_processes({456: 1000, 457: 1000})
+            self.assertEqual(matched, [logical])
+            logical.cmdline.return_value = ['postgres: walsender user db [local] START_REPLICATION']
+            self.assertEqual(proc.get_logical_walsender_processes({456: 1000}), [logical])
+            logical.cmdline.return_value = ['postgres: walsender user db 2001:db8::1(1234) START_REPLICATION']
+            self.assertEqual(proc.get_logical_walsender_processes({456: 1000}), [logical])
+            physical.cmdline.return_value = ['postgres: walsender standby db host(1234) streaming']
+            self.assertEqual(proc.get_logical_walsender_processes({456: 1000}), [logical])
+            self.assertFalse(proc.get_logical_walsender_processes({456: 1000.5}))
+            self.assertFalse(proc.get_logical_walsender_processes({456: None}))
+            logical.cmdline.return_value = ['postgres: checkpointer']
+            self.assertFalse(proc.get_logical_walsender_processes({456: 1000}))
+
+        logical.cmdline.side_effect = psutil.AccessDenied(456)
+        with patch.object(PostmasterProcess, 'children', Mock(return_value=[logical])):
+            matched = proc.get_logical_walsender_processes({456: 1000})
+            self.assertEqual(matched, [logical])
+            logical.create_time.side_effect = psutil.NoSuchProcess(456)
+            self.assertFalse(proc.get_logical_walsender_processes({456: 1000}))
+            logical.create_time.side_effect = None
+        with patch.object(PostmasterProcess, 'children', Mock(side_effect=psutil.NoSuchProcess(123))):
+            self.assertFalse(proc.get_logical_walsender_processes({456: 1000}))
+        with patch('patroni.postgresql.postmaster.os') as mock_os, \
+                patch.object(PostmasterProcess, 'children') as children:
+            mock_os.name = 'nt'
+            self.assertFalse(proc.get_logical_walsender_processes({456: 1000}))
+            children.assert_not_called()
+
+    def test_terminate_logical_walsenders(self):
+        proc = object.__new__(PostmasterProcess)
+        proc._pid = 123
+        logical = Mock(pid=456)
+        logical.ppid.return_value = 123
+        logical.create_time.return_value = 1000
+        logical.cmdline.return_value = ['postgres: cluster: walsender user db host(1234) START_REPLICATION']
+        with patch.object(PostmasterProcess, 'children', Mock(return_value=[logical])), \
+                patch('psutil.wait_procs', return_value=([], [logical])) as wait:
+            proc.terminate_logical_walsenders({456: 1000}, timeout=1)
+        self.assertEqual(wait.call_args_list, [call([logical], timeout=1)] * 2)
+        self.assertEqual(logical.send_signal.call_args_list, [call(signal.SIGTERM)] * 2)
+
+        logical.reset_mock()
+        with patch.object(PostmasterProcess, 'children', Mock(return_value=[logical])), \
+                patch('psutil.wait_procs', side_effect=[([], [logical]), ([logical], [])]) as wait:
+            proc.terminate_logical_walsenders({456: 1000}, timeout=1)
+        self.assertEqual(wait.call_count, 2)
+        logical.send_signal.assert_called_once_with(signal.SIGTERM)
+
+        logical.reset_mock()
+        with patch.object(proc, 'get_logical_walsender_processes', side_effect=[[logical], []]), \
+                patch('psutil.wait_procs', return_value=([logical], [])) as wait:
+            proc.terminate_logical_walsenders({456: 1000}, timeout=30)
+        wait.assert_called_once_with([logical], timeout=1)
+        logical.send_signal.assert_not_called()
+
+        with patch.object(proc, 'get_logical_walsender_processes', return_value=[logical]), \
+                patch('psutil.wait_procs', return_value=([], [logical])) as wait:
+            proc.terminate_logical_walsenders({456: 1000}, timeout=0.25)
+        self.assertEqual(wait.call_args_list, [call([logical], timeout=0.25), call([logical], timeout=1)])
+        self.assertEqual(logical.send_signal.call_args_list, [call(signal.SIGTERM)] * 2)
+
+        logical.reset_mock()
+        logical.send_signal.side_effect = psutil.NoSuchProcess(456)
+        with patch.object(proc, 'get_logical_walsender_processes', return_value=[logical]), \
+                patch('psutil.wait_procs', return_value=([], [logical])):
+            proc.terminate_logical_walsenders({456: 1000}, timeout=0.25)
+        logical.send_signal.side_effect = None
+
+        with patch.object(proc, 'get_logical_walsender_processes', return_value=[]), \
+                patch('psutil.wait_procs') as wait:
+            proc.terminate_logical_walsenders({456: 1000}, timeout=0.25)
+        wait.assert_not_called()
 
     @patch('psutil.Process.__init__', Mock())
     @patch('psutil.wait_procs')

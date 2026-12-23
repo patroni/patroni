@@ -1431,6 +1431,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 * ``sync_state``: ``pg_stat_replication.sync_state``;
                 * ``usename``: ``pg_stat_activity.usename``.
 
+            * ``logical_slots_ready``: names of copied logical slots that are safe to use after a promotion, only on
+                replicas that have such slots;
             * ``pause``: ``True`` if cluster is in maintenance mode;
             * ``cluster_unlocked``: ``True`` if cluster has no node holding the leader lock;
             * ``failsafe_mode_is_active``: ``True`` if DCS failsafe mode is currently active;
@@ -1502,6 +1504,10 @@ class RestApiHandler(BaseHTTPRequestHandler):
             if row[11]:
                 result['replication'] = row[11]
 
+            if result['role'] == PostgresqlRole.REPLICA:
+                logical_slots_ready = postgresql.slots_handler.ready_logical_slots
+                if logical_slots_ready:
+                    result['logical_slots_ready'] = logical_slots_ready
         except (psycopg.Error, RetryFailedError, PostgresConnectionException):
             state = postgresql.state
             if state == PostgresqlState.RUNNING:

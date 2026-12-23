@@ -958,7 +958,8 @@ class Postgresql(ClusterSite):
 
     def stop(self, mode: str = 'fast', block_callbacks: bool = False, checkpoint: Optional[bool] = None,
              on_safepoint: Optional[Callable[..., Any]] = None, on_shutdown: Optional[Callable[[int, int], Any]] = None,
-             before_shutdown: Optional[Callable[..., Any]] = None, stop_timeout: Optional[int] = None) -> bool:
+             before_shutdown: Optional[Callable[..., Any]] = None, stop_timeout: Optional[int] = None,
+             on_shutdown_started: Optional[Callable[[PostmasterProcess, Optional[float]], None]] = None) -> bool:
         """Stop PostgreSQL and wait for the postmaster to exit.
 
         :param mode: shutdown mode: ``smart``, ``fast`` (default), or ``immediate``.
@@ -972,13 +973,15 @@ class Postgresql(ClusterSite):
         :param before_shutdown: optional callback invoked without arguments after the ``before_stop`` hook and before
                                 the postmaster is signaled.
         :param stop_timeout: seconds to wait for the postmaster before escalating; ``None`` to wait indefinitely.
+        :param on_shutdown_started: optional fast-shutdown callback after user backends have closed and the safepoint
+                        callback has run, if provided. Receives the postmaster and stop timeout.
         :returns: ``True`` if PostgreSQL stopped or was already down, ``False`` if the stop signal failed.
         """
         if checkpoint is None:
             checkpoint = False if mode == 'immediate' else True
 
         success, pg_signaled = self._do_stop(mode, block_callbacks, checkpoint, on_safepoint,
-                                             on_shutdown, before_shutdown, stop_timeout)
+                                             on_shutdown, before_shutdown, stop_timeout, on_shutdown_started)
         if success:
             # block_callbacks is used during restart to avoid
             # running start/stop callbacks in addition to restart ones
@@ -993,7 +996,9 @@ class Postgresql(ClusterSite):
 
     def _do_stop(self, mode: str, block_callbacks: bool, checkpoint: bool,
                  on_safepoint: Optional[Callable[..., Any]], on_shutdown: Optional[Callable[[int, int], Any]],
-                 before_shutdown: Optional[Callable[..., Any]], stop_timeout: Optional[int]) -> Tuple[bool, bool]:
+                 before_shutdown: Optional[Callable[..., Any]], stop_timeout: Optional[int],
+                 on_shutdown_started: Optional[Callable[[PostmasterProcess, Optional[float]], None]] = None
+                 ) -> Tuple[bool, bool]:
         """Stop PostgreSQL with the hooks and safepoints used by normal HA shutdown.
 
         :param mode: PostgreSQL shutdown mode.
@@ -1003,6 +1008,8 @@ class Postgresql(ClusterSite):
         :param on_shutdown: optional callback receiving the shutdown checkpoint and preceding WAL switch LSNs.
         :param before_shutdown: optional callback invoked after the pre-stop hook and before signaling the postmaster.
         :param stop_timeout: seconds to wait before escalating, or ``None`` for no timeout.
+        :param on_shutdown_started: optional callback after user backends have closed and the safepoint callback has
+                        run, if provided.
         :returns: a tuple ``(success, pg_signaled)``. ``(True, False)`` means no postmaster was found;
               ``(True, True)`` means it stopped or was already gone when Patroni tried to signal it;
               ``(False, True)`` means Patroni tried to signal it but the request failed.
@@ -1039,8 +1046,13 @@ class Postgresql(ClusterSite):
         # Re-assert READY=1 to counteract that when NotifyAccess=all is configured.
         notify_systemd("READY=1")
 
-        if on_safepoint and postmaster.wait_for_user_backends_to_close(stop_timeout):
-            on_safepoint()
+        wait_for_backends = bool(on_safepoint or mode == 'fast' and on_shutdown_started)
+        backends_closed = wait_for_backends and postmaster.wait_for_user_backends_to_close(stop_timeout)
+        if backends_closed:
+            if on_safepoint:
+                on_safepoint()
+            if mode == 'fast' and on_shutdown_started:
+                on_shutdown_started(postmaster, stop_timeout)
 
         if on_shutdown and mode in ('fast', 'smart'):
             i = 0
