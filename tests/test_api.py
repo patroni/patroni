@@ -498,6 +498,13 @@ class TestRestApiHandler(unittest.TestCase):
         mock_dcs.get_cluster.return_value.config = None
         MockRestApiServer(RestApiHandler, request)
 
+    def test_request_body_limit(self):
+        request = 'PUT /config HTTP/1.0' + self._authorization + '\nContent-Length: '
+        with patch.object(RestApiHandler, 'send_error', Mock(return_value=None)) as mock_send_error:
+            MockRestApiServer(RestApiHandler, request + '-1\n\n{"a": "b"}')
+            MockRestApiServer(RestApiHandler, request + '1048577\n\n')
+        self.assertEqual(mock_send_error.call_args_list, [mock.call(400), mock.call(413)])
+
     @patch.object(MockPatroni, 'dcs')
     def test_do_PUT_config(self, mock_dcs):
         mock_dcs.get_cluster.return_value.config = ClusterConfig.from_node(1, '{}')

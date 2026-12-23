@@ -36,6 +36,8 @@ from .utils import cluster_as_json, deep_compare, enable_keepalive, getaddrinfo,
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576
+
 
 def check_access(*args: Any, **kwargs: Any) -> Callable[..., Any]:
     """Check the source ip, authorization header, or client certificates.
@@ -792,6 +794,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
             If request body is expected but `content-length` HTTP header is absent, then write an HTTP response
             with HTTP status ``411``.
 
+            If `content-length` is bigger than ``restapi.max_request_body_size``, then write an HTTP response with HTTP
+            status ``413``, without reading the body.
+
             If request body is expected but contains nothing, or if an exception is faced, then write an HTTP
             response with HTTP status ``400``.
 
@@ -805,6 +810,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
             return self.send_error(411) if not body_is_optional else {}
         try:
             content_length = int(self.headers.get('content-length') or 0)
+            if content_length < 0 or content_length > self.server.max_request_body_size:
+                return self.send_error(400 if content_length < 0 else 413)
             if content_length == 0 and body_is_optional:
                 return {}
             request = json.loads(self.rfile.read(content_length).decode('utf-8'))
@@ -1632,6 +1639,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.__started = False
         self.request_queue_size = int(config.get('request_queue_size', 5))
         self.request_timeout: int = 5
+        self.max_request_body_size: int = DEFAULT_MAX_REQUEST_BODY_SIZE
         try:
             thread_pool_size = max(5, int(config.get('thread_pool_size', 5)))
         except Exception as e:
@@ -2156,8 +2164,10 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.__access_policy = _AccessPolicy(
             allowlist, bool(config.get('allowlist_include_members')), auth_key,
             self.__protocol == 'https' and ssl_options.get('verify_client') in ('required', 'optional'))
-        self.__handshake_timeout = self._parse_timeout(config, 'handshake_timeout', 2)
-        self.request_timeout = self._parse_timeout(config, 'request_timeout', 5)
+        self.__handshake_timeout = self._parse_int(config, 'handshake_timeout', 2)
+        self.request_timeout = self._parse_int(config, 'request_timeout', 5)
+        self.max_request_body_size = self._parse_int(config, 'max_request_body_size', DEFAULT_MAX_REQUEST_BODY_SIZE,
+                                                     minimum=1024)
         self.http_extra_headers = http_extra_headers
         if restart:
             self.start()
@@ -2172,17 +2182,18 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         self.server_header = self.construct_server_tokens(config.get('server_tokens', 'original'))
 
     @staticmethod
-    def _parse_timeout(config: Dict[str, Any], name: str, default: int) -> int:
-        """Get the value of the *name* timeout, in seconds.
+    def _parse_int(config: Dict[str, Any], name: str, default: int, minimum: int = 1) -> int:
+        """Get an integer value of the *name* setting from the ``restapi`` configuration section.
 
         :param config: dictionary representing values under the ``restapi`` configuration section.
-        :param name: name of the timeout setting in *config*.
+        :param name: name of the setting in *config*.
         :param default: value to be used if *name* is absent or invalid.
+        :param minimum: lowest value that is accepted; smaller values are raised to it.
 
-        :returns: value of ``restapi.<name>``, never below one second.
+        :returns: value of ``restapi.<name>``, never below *minimum*, or *default* if it cannot be parsed.
         """
         try:
-            return max(1, int(config.get(name, default)))
+            return max(minimum, int(config.get(name, default)))
         except Exception as e:
             logger.warning('Failed to parse restapi.%s value "%s": %r', name, config.get(name), e)
             return default
