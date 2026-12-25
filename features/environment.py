@@ -255,9 +255,6 @@ class PatroniController(AbstractController):
                 auth = 'scram-sha-256' if postgres_version_to_int(get_postgres_version()) >= 100000 else 'md5'
                 config['bootstrap']['initdb'].extend([{'auth': auth}, {'auth-host': auth}])
 
-        if custom_config is not None:
-            self.recursive_update(config, custom_config)
-
         self.recursive_update(config, {
             'log': {
                 'format': '%(asctime)s %(levelname)s [%(pathname)s:%(lineno)d - %(funcName)s]: %(message)s',
@@ -287,6 +284,8 @@ class PatroniController(AbstractController):
                 }
             }
         })
+        if custom_config is not None:
+            self.recursive_update(config, custom_config)
         if config['postgresql'].get('callbacks', {}).get('on_role_change'):
             config['postgresql']['callbacks']['on_role_change'] += ' ' + str(self.__PORT)
 
