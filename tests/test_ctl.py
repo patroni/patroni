@@ -29,6 +29,7 @@ from patroni.ctl import apply_config_changes, CONFIG_FILE_PATH, ctl, format_conf
     format_pg_version, get_all_members, get_any_member, get_cursor, get_dcs, invoke_editor, load_config, \
     output_members, parse_dcs, PatroniCtlException, PatronictlPrettyTable, query_member, show_diff
 from patroni.dcs import Cluster, Failover
+from patroni.exceptions import DCSError
 from patroni.postgresql.config import get_param_diff
 from patroni.postgresql.mpp import get_mpp
 from patroni.psycopg import OperationalError
@@ -113,6 +114,11 @@ class TestCtl(unittest.TestCase):
             # Valid member provided
             self.assertIsNotNone(get_cursor(get_cluster_initialized_with_leader(), None, {'dbname': 'foo'},
                                             member_name='other'))
+
+            # The leader lock is there but the member key of its owner is not, so there is nothing to connect to
+            leader = Leader(0, 0, Member(-1, 'gone', None, {}))
+            cluster = get_cluster('12345678901', leader, [], None, SyncState.empty(), None)
+            self.assertIsNone(get_cursor(cluster, None, {}))
 
     def test_parse_dcs(self):
         assert parse_dcs(None) is None
@@ -362,6 +368,25 @@ class TestCtl(unittest.TestCase):
         result = self.runner.invoke(ctl, ['query', 'alpha', '--command', 'SELECT 1', '--username', 'root',
                                           '--password', '--dbname', 'postgres'], input='ab\nab')
         assert 'mock column' in result.output
+
+    @patch('patroni.ctl.watching', Mock(return_value=[0, 0, 0]))
+    @patch('patroni.psycopg.connect', psycopg_connect)
+    def test_query_watch(self):
+        before = get_cluster_initialized_with_leader()
+        new_leader = Leader(0, 0, before.members[1])
+        after = get_cluster('12345678901', new_leader, before.members, None, SyncState.empty(), None)
+        with patch('patroni.dcs.AbstractDCS.get_cluster',
+                   Mock(side_effect=[before, after, DCSError('DCS is unavailable')])), \
+                patch('patroni.ctl.get_cursor', wraps=get_cursor) as mock_get_cursor:
+            result = self.runner.invoke(ctl, ['query', 'alpha', '-W', '--command', 'SELECT 1'])
+        self.assertEqual(result.exit_code, 0)
+        # every iteration uses the latest view of the cluster, or the previous one if DCS can't be read
+        self.assertEqual([c[0][0].leader.name for c in mock_get_cursor.call_args_list], ['leader', 'other', 'other'])
+
+        # there is no previous view on the first iteration
+        with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(side_effect=DCSError('DCS is unavailable'))):
+            result = self.runner.invoke(ctl, ['query', 'alpha', '--command', 'SELECT 1'])
+        self.assertIsInstance(result.exception, DCSError)
 
     def test_query_member(self):
         with patch('patroni.ctl.get_cursor', Mock(return_value=MockConnect().cursor())):
