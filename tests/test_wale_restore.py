@@ -9,7 +9,7 @@ import patroni.psycopg as psycopg
 from patroni.scripts import wale_restore
 from patroni.scripts.wale_restore import get_major_version, main as _main, WALERestore
 
-from . import MockConnect, psycopg_connect
+from . import MockConnect, MockCursor, psycopg_connect
 
 wale_output_header = (
     b'name\tlast_modified\t'
@@ -86,6 +86,11 @@ class TestWALERestore(unittest.TestCase):
         with patch('subprocess.check_output',
                    Mock(return_value=wale_output.replace(b'expanded_size_bytes', b'expanded_size_foo'))):
             self.assertFalse(self.wale_restore.should_use_s3_to_create_replica())
+
+    def test_backup_start_lsn(self):
+        with patch.object(MockCursor, 'execute', Mock()) as mock_execute:
+            self.wale_restore.should_use_s3_to_create_replica()
+        self.assertEqual(mock_execute.call_args[0][1], ('00000000/7f000028',) * 3)
 
     def test_create_replica_with_s3(self):
         with patch('subprocess.call', Mock(return_value=0)):
