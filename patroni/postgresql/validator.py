@@ -444,6 +444,24 @@ def _transform_parameter_value(validators: MutableMapping[str, Tuple[_Transforma
     logger.warning('Removing unexpected parameter=%s value=%s from the config', name, value)
 
 
+def _contains_newline(name: str, value: Any) -> bool:
+    """Check whether *value* of GUC *name* contains a newline.
+
+    PostgreSQL doesn't allow a newline in a value in a configuration file and refuses to load the whole file, therefore
+    ``ALTER SYSTEM`` rejects such values. A carriage return is allowed.
+
+    :param name: name of the Postgres GUC.
+    :param value: value of the Postgres GUC.
+
+    :returns: ``True`` if *value* contains a newline. In this case a warning is logged.
+    """
+    if '\n' in str(value):
+        # The value isn't logged, it can be sensitive
+        logger.warning('Removing parameter=%s from the config because its value contains a newline', name)
+        return True
+    return False
+
+
 def transform_postgresql_parameter_value(version: int, name: str, value: Any,
                                          available_gucs: CaseInsensitiveSet) -> Optional[Any]:
     """Validate *value* of GUC *name* for Postgres *version* using ``parameters`` and *available_gucs*.
@@ -457,17 +475,18 @@ def transform_postgresql_parameter_value(version: int, name: str, value: Any,
 
     :returns: The return value may be one among:
 
-        * The original *value* if *name* seems to be an extension GUC (contains a period '.'); or
         * ``None`` if **name** is a recovery GUC; or
+        * ``None`` if *value* contains a newline; or
+        * The original *value* if *name* seems to be an extension GUC (contains a period '.'); or
         * *value* transformed to the expected format for GUC *name* in Postgres *version* using validators defined in
             ``parameters``. Can also return ``None``. See :func:`_transform_parameter_value`.
     """
+    if name in recovery_parameters or _contains_newline(name, value):
+        return None
     if '.' in name and name not in parameters:
         # likely an extension GUC, so just return as it is. Otherwise, if `name` is in `parameters`, it's likely a
         # namespaced GUC from a custom Postgres build, so we treat that over the usual validation means.
         return value
-    if name in recovery_parameters:
-        return None
     return _transform_parameter_value(parameters, version, name, value, available_gucs)
 
 
@@ -483,8 +502,11 @@ def transform_recovery_parameter_value(version: int, name: str, value: Any,
         Postgres *version*.
 
     :returns: *value* transformed to the expected format for recovery GUC *name* in Postgres *version* using validators
-        defined in ``recovery_parameters``. It can also return ``None``. See :func:`_transform_parameter_value`.
+        defined in ``recovery_parameters``. It can also return ``None``, for example if *value* contains a newline. See
+        :func:`_transform_parameter_value`.
     """
+    if _contains_newline(name, value):
+        return None
     # Recovery settings are not present in ``postgres --describe-config`` output of Postgres <= 11. In that case we
     # just pass down the list of settings defined in Patroni validators so :func:`_transform_parameter_value` will not
     # discard the recovery GUCs when running Postgres <= 11.

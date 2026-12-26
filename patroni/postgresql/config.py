@@ -473,6 +473,7 @@ class ConfigHandler(object):
         self._current_recovery_params: Optional[CaseInsensitiveDict] = None
         self._config = {}
         self._recovery_params = CaseInsensitiveDict()
+        self._transformed_recovery_params: Dict[str, Tuple[Tuple[int, str], Any]] = {}
         self._server_parameters: CaseInsensitiveDict = CaseInsensitiveDict()
         self.reload_config(config)
 
@@ -761,6 +762,26 @@ class ConfigHandler(object):
         return ' '.join('{0}={1}'.format(kw, escape(params[kw])) for kw in keywords
                         if params.get(kw) not in (None, '') and self._postgresql.major_version >= key_ver.get(kw, 0))
 
+    def _transform_recovery_param(self, name: str, value: Any) -> Optional[Any]:
+        """Validate *value* of the recovery parameter *name*.
+
+        .. note::
+            Recovery parameters are compared on every HA loop. The result is remembered until the value or the
+            configuration changes, so that a warning about an invalid value isn't logged every time.
+
+        :param name: name of the recovery parameter.
+        :param value: value of the recovery parameter.
+
+        :returns: the value to be written to the configuration file, or ``None`` if the parameter must not be written.
+        """
+        key = (self._postgresql.major_version, str(value))
+        transformed = self._transformed_recovery_params.get(name)
+        if transformed is None or transformed[0] != key:
+            transformed = (key, transform_recovery_parameter_value(self._postgresql.major_version, name, value,
+                                                                   self._postgresql.available_gucs))
+            self._transformed_recovery_params[name] = transformed
+        return transformed[1]
+
     def _write_recovery_params(self, fd: ConfigWriter, recovery_params: CaseInsensitiveDict) -> None:
         if self._postgresql.major_version >= 90500:
             pause_at_recovery_target = parse_bool(recovery_params.pop('pause_at_recovery_target', None))
@@ -776,8 +797,7 @@ class ConfigHandler(object):
                     self._passfile_mtime = mtime(self._pgpass)
                 value = self.format_dsn(value)
             else:
-                value = transform_recovery_parameter_value(self._postgresql.major_version, name, value,
-                                                           self._postgresql.available_gucs)
+                value = self._transform_recovery_param(name, value)
                 if value is None:
                     continue
             fd.write_param(name, value)
@@ -812,6 +832,17 @@ class ConfigHandler(object):
         standby_cluster_params = ['restore_command', 'archive_cleanup_command']\
             + (['recovery_min_apply_delay'] if is_remote_member else [])
         recovery_params.update({p: member.data.get(p) for p in standby_cluster_params if member and member.data.get(p)})
+
+        # From the configured values keep only what will be written, otherwise a rejected value would never match the
+        # current one. Other parameters are set above, and pause_at_recovery_target is converted when it is written.
+        for name, value in list(recovery_params.items()):
+            if not name.lower().startswith('recovery_target') and name.lower() not in \
+                    ('pause_at_recovery_target', 'primary_conninfo', 'primary_slot_name', 'standby_mode'):
+                value = self._transform_recovery_param(name, value)
+                if value is None:
+                    del recovery_params[name]
+                else:
+                    recovery_params[name] = value
         return recovery_params
 
     def recovery_conf_exists(self) -> bool:
@@ -1424,6 +1455,7 @@ class ConfigHandler(object):
                 hosts_changed = self._config.get('pg_hosts', []) != config['pg_hosts']
 
         self._config = config
+        self._transformed_recovery_params.clear()
         self._server_parameters = server_parameters
         self._adjust_recovery_parameters()
         self._krbsrvname = config.get('krbsrvname')

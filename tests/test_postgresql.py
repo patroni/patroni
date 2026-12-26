@@ -31,9 +31,9 @@ from patroni.postgresql.config import _conninfo_dsn_parse, _false_validator, Con
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
 from patroni.postgresql.postmaster import PostmasterProcess
 from patroni.postgresql.validator import _get_postgres_guc_validators, _load_postgres_gucs_validators, \
-    _read_postgres_gucs_validators_file, Bool, Enum, EnumBool, Integer, InvalidGucValidatorsFile, \
-    Real, String, transform_postgresql_parameter_value, ValidatorFactory, ValidatorFactoryInvalidSpec, \
-    ValidatorFactoryInvalidType, ValidatorFactoryNoType
+    _read_postgres_gucs_validators_file, Bool, Enum, EnumBool, Integer, InvalidGucValidatorsFile, Real, \
+    String, transform_postgresql_parameter_value, transform_recovery_parameter_value, ValidatorFactory, \
+    ValidatorFactoryInvalidSpec, ValidatorFactoryInvalidType, ValidatorFactoryNoType
 from patroni.utils import RetryFailedError
 
 from . import BaseTestPostgresql, GET_PG_SETTINGS_RESULT, \
@@ -447,6 +447,62 @@ class TestPostgresql(BaseTestPostgresql):
                     'primary_slot_name', '', '', 'string', 'postmaster', self.p.config._postgresql_conf]
                 self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
 
+    @patch.object(Postgresql, 'is_running', MockPostmaster)
+    @patch.object(MockPostmaster, 'create_time', Mock(return_value=1234567), create=True)
+    @patch('patroni.postgresql.config.mtime', mock_mtime)
+    @patch('patroni.postgresql.validator.logger.warning')
+    @patch('patroni.postgresql.config.ConfigHandler._get_pg_settings')
+    def test_check_recovery_conf_rejected_value(self, mock_get_pg_settings, mock_warning):
+        self.p.call_nowait(CallbackAction.ON_START)
+        self.p.set_state(PostgresqlState.STOPPED)  # don't compare postgresql.parameters with pg_settings
+        config = deepcopy(self.p.config._config)
+        del config['parameters']['trigger_file']
+        config['recovery_conf'] = {'restore_command': 'cp /archive/%f %p\n', 'recovery_min_apply_delay': 'abc'}
+        for version in (170000, 130000, 110000):
+            with patch.object(Postgresql, 'major_version', PropertyMock(return_value=version)):
+                # rejected values are neither written nor expected
+                self.p.config.reload_config(deepcopy(config))
+                mock_warning.reset_mock()
+                recovery_params = self.p.config.build_recovery_params(None)
+                self.assertNotIn('restore_command', recovery_params)
+                self.assertNotIn('recovery_min_apply_delay', recovery_params)
+                self.p.config.write_recovery_conf(recovery_params)
+                self.p.config.write_postgresql_conf()
+
+                # postgres is starting, values that were just written are used for comparison
+                if version >= 120000:
+                    with patch.object(Postgresql, 'is_starting', Mock(return_value=True)):
+                        self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+
+                context = 'postmaster' if version < 140000 else 'sighup'
+                mock_get_pg_settings.return_value = {
+                    'primary_conninfo': ['primary_conninfo', '', None, 'string', context, None],
+                    'restore_command': ['restore_command', '', None, 'string', context, None],
+                    'recovery_min_apply_delay': ['recovery_min_apply_delay', '0', 'ms', 'integer', 'sighup', None]}
+                for _ in range(3):
+                    self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+                # the value from the included file is not overridden
+                if version >= 120000:
+                    mock_get_pg_settings.return_value['restore_command'][1] = 'foo'
+                    mock_get_pg_settings.return_value['restore_command'][5] = self.p.config._postgresql_base_conf
+                    self.assertEqual(self.p.config.check_recovery_conf(None), (False, False))
+
+                # the warning is logged only once, until the configuration is reloaded
+                newline_warnings = [c for c in mock_warning.call_args_list if 'newline' in c[0][0]]
+                self.assertEqual(newline_warnings, [
+                    mock.call('Removing parameter=%s from the config because its value contains a newline',
+                              'restore_command')])
+                self.p.config.reload_config(deepcopy(config))
+                mock_warning.reset_mock()
+                self.p.config.build_recovery_params(None)
+                self.assertIn(newline_warnings[0], mock_warning.call_args_list)
+
+                # the parameter is applied when the value is fixed
+                fixed_config = deepcopy(config)
+                fixed_config['recovery_conf'] = {'restore_command': 'cp /archive/%f %p'}
+                self.p.config.reload_config(fixed_config)
+                self.assertEqual(self.p.config.check_recovery_conf(None), (True, version < 140000))
+
     @patch('patroni.postgresql.config.mtime', mock_mtime)
     @patch.object(Postgresql, 'is_running', MockPostmaster)
     @patch.object(MockPostmaster, 'create_time', Mock(return_value=1234567), create=True)
@@ -518,7 +574,8 @@ class TestPostgresql(BaseTestPostgresql):
         self.p.config.write_recovery_conf({'standby_mode': 'off', 'primary_conninfo': {'password': 'foo'}})
         self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
         self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
-        self.p.config.write_recovery_conf({'restore_command': '\n'})
+        with open(self.p.config._recovery_conf, 'w') as f:
+            f.write("restore_command = '\n'\n")
         with patch('patroni.postgresql.config.mtime', mock_mtime):
             self.assertEqual(self.p.config.check_recovery_conf(None), (True, True))
 
@@ -1396,6 +1453,26 @@ class TestPostgresql(BaseTestPostgresql):
                 mock_warning.assert_called_once_with(
                     'Removing unexpected parameter=%s value=%s from the config', i[0], i[1])
             mock_warning.reset_mock()
+
+    @patch('patroni.postgresql.validator.logger.warning')
+    def test_transform_parameter_value_with_newline(self, mock_warning):
+        gucs = mock_available_gucs.return_value
+        # a parameter with a validator, a parameter without a validator, an extension parameter
+        for name in ('archive_command', 'fork_specific_param', 'foo.bar'):
+            for value in ('cp %p /archive/%f\n', 'a\nb'):
+                self.assertIsNone(transform_postgresql_parameter_value(170000, name, value, gucs))
+                mock_warning.assert_called_once_with(
+                    'Removing parameter=%s from the config because its value contains a newline', name)
+                mock_warning.reset_mock()
+        # recovery parameters, written to postgresql.conf or to recovery.conf
+        for version in (170000, 110000):
+            self.assertIsNone(transform_recovery_parameter_value(version, 'restore_command', 'cp %f %p\n', gucs))
+            mock_warning.assert_called_once()
+            mock_warning.reset_mock()
+        # a carriage return is allowed
+        self.assertEqual(transform_postgresql_parameter_value(170000, 'archive_command', 'a\rb', gucs), 'a\rb')
+        self.assertEqual(transform_recovery_parameter_value(170000, 'restore_command', 'a\rb', gucs), 'a\rb')
+        mock_warning.assert_not_called()
 
     def test_validator_factory(self):
         # validator with no type
