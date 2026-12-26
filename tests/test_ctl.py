@@ -129,7 +129,12 @@ class TestCtl(unittest.TestCase):
         assert parse_dcs('exhibitor://dummy') == {'exhibitor': {'hosts': ['dummy'], 'port': 8181}}
         assert parse_dcs('consul://localhost') == {'consul': {'host': 'localhost:8500'}}
         assert parse_dcs('etcd3://random.com:2399') == {'etcd3': {'host': 'random.com:2399'}}
+        assert parse_dcs('etcd://[::1]:2399') == {'etcd': {'host': '[::1]:2399'}}
+        assert parse_dcs('zookeeper://[fe80::1]') == {'zookeeper': {'hosts': ['[fe80::1]:2181']}}
+        assert parse_dcs('exhibitor://[::1]') == {'exhibitor': {'hosts': ['::1'], 'port': 8181}}
         self.assertRaises(PatroniCtlException, parse_dcs, 'invalid://test')
+        self.assertRaises(PatroniCtlException, parse_dcs, 'etcd://localhost:abc')
+        self.assertRaises(PatroniCtlException, parse_dcs, 'etcd://localhost:99999')
 
     def test_output_members(self):
         with click.Context(click.Command('list')) as ctx:
