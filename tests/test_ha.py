@@ -979,6 +979,44 @@ class TestHa(PostgresInit):
         self.assertEqual(self.ha.run_cycle(), 'running post_bootstrap')
         self.assertEqual(self.ha.run_cycle(), 'initialized a new cluster')
 
+    @patch('patroni.psycopg.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.quote_ident', Mock())
+    @patch.object(Postgresql, 'connection', Mock(return_value=None))
+    def test_bootstrap_writes_sync_state(self):
+        self.ha.cluster = get_cluster_not_initialized_without_leader()
+        self.e.initialize = true
+        self.assertEqual(self.ha.bootstrap(), 'trying to bootstrap a new cluster')
+        self.p.is_primary = false
+        self.assertEqual(self.ha.run_cycle(), 'waiting for end of recovery after bootstrap')
+        self.p.is_primary = true
+        self.ha.is_synchronous_mode = true
+        with patch.object(self.ha.dcs, 'write_sync_state', Mock(return_value=True)) as write_sync_state:
+            self.assertEqual(self.ha.run_cycle(), 'running post_bootstrap')
+            self.assertEqual(self.ha.run_cycle(), 'initialized a new cluster')
+            write_sync_state.assert_called_once_with(self.ha.state_handler.name, [], 0)
+
+    @patch('patroni.psycopg.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.quote_ident', Mock())
+    @patch.object(Postgresql, 'connection', Mock(return_value=None))
+    def test_bootstrap_does_not_write_sync_state(self):
+        for sync_mode, quorum_commit in ((false, false), (true, true)):
+            self.ha.cluster = get_cluster_not_initialized_without_leader()
+            self.e.initialize = true
+            self.assertEqual(self.ha.bootstrap(), 'trying to bootstrap a new cluster')
+            self.p.is_primary = false
+            self.assertEqual(self.ha.run_cycle(), 'waiting for end of recovery after bootstrap')
+            self.p.is_primary = true
+            self.ha.is_synchronous_mode = sync_mode
+            self.ha.is_quorum_commit_mode = quorum_commit
+            with patch.object(self.ha.dcs, 'write_sync_state', Mock(return_value=True)) as write_sync_state:
+                self.assertEqual(self.ha.run_cycle(), 'running post_bootstrap')
+                self.assertEqual(self.ha.run_cycle(), 'initialized a new cluster')
+                write_sync_state.assert_not_called()
+            # reset the state so the next iteration of the loop starts from scratch
+            self.ha.set_is_leader(False)
+
     def test_bootstrap_release_initialize_key_on_failure(self):
         self.ha.cluster = get_cluster_not_initialized_without_leader()
         self.e.initialize = true

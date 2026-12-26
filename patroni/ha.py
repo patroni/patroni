@@ -2491,6 +2491,11 @@ class Ha(object):
         self.set_is_leader(True)
         if self.is_synchronous_mode():
             self.state_handler.sync_handler.set_synchronous_standby_names([], global_config.min_synchronous_nodes)
+            if not self.is_quorum_commit_mode():
+                # Make the /sync key exist right away, so that a replica that has not been picked as a
+                # synchronous standby yet doesn't win the leader race if the primary dies before its
+                # next HA loop. The next loop will add the synchronous standby to the key.
+                self.dcs.write_sync_state(self.state_handler.name, [], 0)
         self.state_handler.call_nowait(CallbackAction.ON_START)
         self.load_cluster_from_dcs()
 
