@@ -329,9 +329,24 @@ class TestSlotsHandler(BaseTestPostgresql):
             self.s._advance._condition.wait = Mock()
             self.assertRaises(Exception, self.s._advance.run)
 
+        # wait for the next HA loop instead of retrying in a busy loop if it isn't possible to connect to the database
         with patch.object(SlotsHandler, 'get_local_connection_cursor', Mock(side_effect=Exception)):
             self.s._advance.schedule({'foo': {'bar': 100}})
             self.s._advance.sync_slots()
+            self.assertEqual(self.s._advance._scheduled, {})
+
+    def test_slots_advance_thread_clean(self):
+        # scheduled slots are cleaned, e.g. by promote, while the thread is trying to advance them
+        def execute(*args):
+            self.s._advance.clean()
+            raise psycopg.OperationalError
+
+        with patch.object(MockCursor, 'execute', Mock(side_effect=execute)), \
+                patch.object(psycopg.OperationalError, 'diag') as mock_diag:
+            type(mock_diag).sqlstate = PropertyMock(return_value='55000')
+            self.s._advance.schedule({'foo': {'bar': 100}})
+            self.s._advance.sync_slots()
+        self.assertEqual(self.s._advance._scheduled, {})
 
     def test_advance_physical_primary(self):
         self.p.name = self.me.name
