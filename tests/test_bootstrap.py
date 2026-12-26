@@ -111,6 +111,15 @@ class TestBootstrap(BaseTestPostgresql):
                 ['pg_basebackup', f'--pgdata={self.p.data_dir}', '-X', 'stream', '--dbname=', '--foo=bar'],
             )
 
+        # YAML numbers don't have to be quoted
+        with patch('patroni.postgresql.bootstrap.logger.debug') as mock_debug:
+            self.p.cancellable.reset_is_cancelled()
+            self.b.basebackup("", None, {'max-rate': 1024})
+            mock_debug.assert_called_with(
+                'calling: %r',
+                ['pg_basebackup', f'--pgdata={self.p.data_dir}', '-X', 'stream', '--dbname=', '--max-rate=1024'],
+            )
+
         # Test compress option: server-side compression should be allowed on PG15+ (issue #3532)
         with patch('patroni.postgresql.bootstrap.logger.debug') as mock_debug:
             self.p.cancellable.reset_is_cancelled()
