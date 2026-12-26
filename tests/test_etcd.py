@@ -9,7 +9,7 @@ import urllib3.util.connection
 from dns.exception import DNSException
 from urllib3.exceptions import ReadTimeoutError
 
-from patroni.dcs import get_dcs
+from patroni.dcs import get_dcs, Status, SyncState
 from patroni.dcs.etcd import AbstractDCS, Cluster, DnsCachingResolver, Etcd, EtcdClient, EtcdError
 from patroni.exceptions import DCSError
 from patroni.postgresql.mpp import get_mpp
@@ -390,6 +390,26 @@ class TestEtcd(unittest.TestCase):
             self.etcd._site = None
             self.assertTrue(self.etcd.update_leader(cluster, 2))
             self.assertNotIn('current_site', mock_write_status.call_args[0][0])
+
+    def test_update_leader_unchanged_status(self):
+        leader = self.etcd.get_cluster().leader
+        with patch.object(Etcd, '_postgresql_cluster_loader') as mock_loader, \
+                patch.object(Etcd, '_write_status', Mock(return_value=True)) as mock_write_status:
+            for site, slots, retain_slots in ((None, None, []), (None, {'foo': 5}, ['foo']), ('dc1', None, [])):
+                with self.subTest(site=site, slots=slots):
+                    self.etcd._site = site
+                    mock_loader.return_value = Cluster(None, None, leader, Status(10, slots, retain_slots, site), [],
+                                                       None, SyncState.empty(), None, None)
+                    cluster = self.etcd.get_cluster()
+                    self.assertTrue(self.etcd.acquire_leader_lock())
+                    self.assertEqual(list(self.etcd._last_retain_slots), retain_slots)
+
+                    self.assertTrue(self.etcd.update_leader(cluster, 10, slots))
+                    mock_write_status.assert_not_called()
+
+                    self.assertTrue(self.etcd.update_leader(cluster, 11, slots))
+                    mock_write_status.assert_called_once()
+                    mock_write_status.reset_mock()
 
     def test_initialize(self):
         self.assertFalse(self.etcd.initialize())
