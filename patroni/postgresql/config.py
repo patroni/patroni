@@ -1358,11 +1358,52 @@ class ConfigHandler(object):
         # "notify" connection_pool about the "new" local connection address
         self._postgresql.connection_pool.conn_kwargs = local_conn_kwargs
 
-    def _get_pg_settings(self, names: Collection[str]) -> Dict[Any, Tuple[Any, ...]]:
-        return {r[0]: r for r in self._postgresql.query(('SELECT name, setting, unit, vartype, context, sourcefile'
-                                                         + ' FROM pg_catalog.pg_settings '
-                                                         + ' WHERE pg_catalog.lower(name) = ANY(%s)'),
-                                                        [n.lower() for n in names])}
+    def _get_pg_settings(self, names: Collection[str], file_settings: bool = False) -> Dict[Any, Tuple[Any, ...]]:
+        """Read parameters from ``pg_settings``.
+
+        :param names: names of parameters to read.
+        :param file_settings: on PostgreSQL 9.5 and newer, also read the last value of each parameter from
+            ``pg_file_settings``, see :meth:`_is_applied_from_file`.
+
+        :returns: rows by parameter name, with ``name``, ``setting``, ``unit``, ``vartype``, ``context``, and
+            ``sourcefile``. If the values from ``pg_file_settings`` were read, each row also contains the value of the
+            parameter in the configuration file and whether PostgreSQL uses this value.
+        """
+        names = [n.lower() for n in names]
+        if not file_settings or self._postgresql.major_version < 90500:
+            return {r[0]: r for r in self._postgresql.query('SELECT name, setting, unit, vartype, context, sourcefile'
+                                                            ' FROM pg_catalog.pg_settings'
+                                                            ' WHERE pg_catalog.lower(name) = ANY(%s)', names)}
+        # The last occurrence of a parameter in the configuration files wins
+        return {r[0]: r for r in self._postgresql.query(
+            'SELECT name, setting, unit, vartype, context, sourcefile, file_setting, file_applied'
+            ' FROM pg_catalog.pg_settings LEFT JOIN (SELECT DISTINCT ON (pg_catalog.lower(name))'
+            ' pg_catalog.lower(name) AS file_name, setting AS file_setting, applied AND sourcefile = %s'
+            ' AND (pg_catalog.pg_stat_file(sourcefile, true)).modification <= pg_catalog.pg_conf_load_time()'
+            ' AS file_applied FROM pg_catalog.pg_file_settings ORDER BY pg_catalog.lower(name), seqno DESC) f'
+            ' ON file_name = pg_catalog.lower(name) WHERE pg_catalog.lower(name) = ANY(%s)',
+            self._postgresql_conf, names)}
+
+    @staticmethod
+    def _is_applied_from_file(row: Tuple[Any, ...], value: Any) -> bool:
+        """Check whether PostgreSQL already uses *value* from ``postgresql.conf``.
+
+        ``pg_settings`` may show a value that differs from the one in the file even if the file is applied: for example
+        it was overridden for the current session, or PostgreSQL shows it in a different form (``on`` instead of
+        ``True``, ``pglz`` instead of ``on``). ``pg_file_settings`` contains the values as they are written in the file.
+
+        .. note::
+            The file is ignored if it was modified after PostgreSQL loaded it, because in this case its content doesn't
+            say anything about the values used by PostgreSQL.
+
+        :param row: a row returned by :meth:`_get_pg_settings`.
+        :param value: the value of the parameter in the Patroni configuration.
+
+        :returns: ``True`` if the last occurrence of the parameter is in ``postgresql.conf``, has the same value, is
+            applied, and the file wasn't modified after PostgreSQL loaded it. ``False`` if the values from
+            ``pg_file_settings`` were not read.
+        """
+        return len(row) > 7 and bool(row[7]) and row[6] == str(value)
 
     @staticmethod
     def _handle_wal_buffers(old_values: Dict[Any, Tuple[Any, ...]], changes: CaseInsensitiveDict) -> None:
@@ -1402,7 +1443,7 @@ class ConfigHandler(object):
                     undef = [p for p in ('shared_buffers', 'wal_segment_size', 'wal_block_size') if p not in changes]
                     changes.update({p: None for p in undef})
                 # XXX: query can raise an exception
-                old_values = self._get_pg_settings(changes.keys())
+                old_values = self._get_pg_settings(changes.keys(), True)
                 if 'wal_buffers' in changes:
                     self._handle_wal_buffers(old_values, changes)
                     for p in undef:
@@ -1411,6 +1452,8 @@ class ConfigHandler(object):
                 for r in old_values.values():
                     if r[4] != 'internal' and r[0] in changes:
                         new_value = changes.pop(r[0])
+                        if new_value is not None and self._is_applied_from_file(r, new_value):
+                            continue
                         if new_value is None or not compare_values(r[3], r[2], r[1], new_value):
                             conf_changed = True
                             if r[4] == 'postmaster':

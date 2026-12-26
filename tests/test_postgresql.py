@@ -1153,6 +1153,54 @@ class TestPostgresql(BaseTestPostgresql):
             self.p.reload_config(config, True)
             self.assertEqual(mock_warning.call_args_list[-1][0][0], 'Exception %r when running query')
 
+    @patch('time.sleep', Mock())
+    @patch.object(Postgresql, 'is_running', Mock(return_value=True))
+    @patch('patroni.postgresql.config.logger.info')
+    def test_reload_config_applied_from_file(self, mock_info):
+        config = deepcopy(self.p.config._config)
+        config['parameters'].update(statement_timeout='30s', archive_mode=False, wal_compression='on',
+                                    DateStyle='iso, dmy')
+        self.p.config._server_parameters = self.p.config.get_server_parameters(config)
+        # name, setting, unit, vartype, context, sourcefile, value in postgresql.conf, whether PostgreSQL uses it
+        settings = [('statement_timeout', '2000', 'ms', 'integer', 'user', None, '30s', True),
+                    ('archive_mode', 'off', None, 'enum', 'postmaster', None, 'False', True),
+                    ('DateStyle', 'ISO, DMY', None, 'string', 'user', None, 'iso, dmy', True)]
+        wal_compression = ('wal_compression', 'pglz', None, 'enum', 'superuser', None)
+        wal_compression_changed = [mock.call("Changed %s from '%s' to '%s'", 'wal_compression', 'pglz', 'on'),
+                                   mock.call('Reloading PostgreSQL configuration.')]
+
+        def reload_config(rows):
+            queries = []
+
+            def query(sql, *params):
+                if sql.startswith('SELECT name, setting'):
+                    queries.append((sql, params))
+                    # pg_settings without values from pg_file_settings
+                    return GET_PG_SETTINGS_RESULT + [r if 'pg_file_settings' in sql else r[:6] for r in rows]
+                return []
+
+            mock_info.reset_mock()
+            with patch.object(Postgresql, '_query', Mock(side_effect=query)):
+                self.p.reload_config(config)
+            self.assertEqual(len(queries), 1)
+            return queries[0], mock_info.call_args_list
+
+        # pg_settings shows different values, but they are the same in postgresql.conf and the file is applied
+        (sql, params), calls = reload_config(settings + [wal_compression + ('on', True)])
+        self.assertEqual(calls, [mock.call('No PostgreSQL configuration items changed, nothing to reload.')])
+        self.assertIn('pg_file_settings', sql)
+        self.assertEqual(params[0], self.p.config._postgresql_conf)
+
+        # the file has another value, or the value isn't applied, or there is no such parameter in the file
+        for row in (('lz4', True), ('on', False), (None, None)):
+            self.assertEqual(reload_config(settings + [wal_compression + row])[1], wal_compression_changed)
+
+        # pg_file_settings doesn't exist before 9.5: rely only on pg_settings
+        with patch.object(Postgresql, 'major_version', PropertyMock(return_value=90400)):
+            (sql, _), calls = reload_config(settings + [wal_compression + ('on', True)])
+        self.assertNotIn('pg_file_settings', sql)
+        self.assertTrue(all(any(c[0][1] == r[0] for c in calls) for r in settings + [wal_compression]))
+
     def test_resolve_connection_addresses(self):
         self.p.config._config['use_unix_socket'] = self.p.config._config['use_unix_socket_repl'] = True
         self.p.config.resolve_connection_addresses()
