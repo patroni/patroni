@@ -768,6 +768,7 @@ class Etcd3(AbstractEtcd):
                            socket_options: Optional[Collection[Tuple[int, int, int]]]) -> None:
         if TYPE_CHECKING:  # pragma: no cover
             assert self._retry.deadline is not None
+        super(Etcd3, self).set_socket_options(sock, socket_options)
         enable_keepalive(sock, self.ttl, int(self.loop_wait + self._retry.deadline))
 
     def set_ttl(self, ttl: int) -> Optional[bool]:
