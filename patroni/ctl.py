@@ -63,7 +63,7 @@ except ImportError:  # pragma: no cover
 from . import global_config
 from .config import Config
 from .dcs import AbstractDCS, Cluster, get_dcs as _get_dcs, Leader, Member
-from .exceptions import PatroniException
+from .exceptions import DCSError, PatroniException
 from .postgresql.misc import postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .postgresql.mpp import get_mpp
 from .request import PatroniRequest
@@ -630,6 +630,8 @@ def get_cursor(cluster: Cluster, group: Optional[int], connect_parameters: Dict[
         return None
 
     params = member.conn_kwargs(connect_parameters)
+    if not params:  # e.g. the leader lock is still there, but the member key of its owner is not
+        return None
     params.update({'fallback_application_name': 'Patroni ctl', 'connect_timeout': '5'})
     if 'dbname' in connect_parameters:
         params['dbname'] = connect_parameters['dbname']
@@ -889,8 +891,12 @@ def query(
 
     cluster = cursor = None
     for _ in watching(w, watch, clear=False):
-        if cluster is None:
-            cluster = dcs.get_cluster()
+        try:
+            cluster = dcs.get_cluster()  # the leader or members' addresses might have changed
+        except DCSError as e:
+            if cluster is None:
+                raise
+            logging.warning('Failed to read DCS, using the previous cluster view: %s', e)
 
         output, header = query_member(cluster, group, cursor, member, role, sql, connect_parameters)
         print_output(header, output, fmt=fmt, delimiter=delimiter)
