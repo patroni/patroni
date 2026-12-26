@@ -5,6 +5,7 @@ import unittest
 
 from http.server import HTTPServer
 from io import BytesIO as IO
+from ipaddress import ip_network
 from threading import Event, Thread
 from unittest import mock
 from unittest.mock import Mock, patch, PropertyMock
@@ -990,6 +991,27 @@ class TestRestApiServer(unittest.TestCase):
         mock_rh.client_address = ('127.0.0.1',)
         mock_rh.request.getpeercert.return_value = None
         self.assertIsNot(self.srv.check_access(mock_rh), True)
+
+    @patch('socket.getaddrinfo', socket_getaddrinfo)
+    @patch.object(MockPatroni, 'dcs')
+    def test_check_access_ipv4_mapped_address(self, mock_dcs):
+        mock_dcs.cluster = get_cluster_initialized_without_leader()
+        policy = self.srv._RestApiServer__access_policy
+        for address, allowlist, include_members, expected in (
+                ('::ffff:127.0.0.1', ['127.0.0.1'], False, True),
+                ('::ffff:127.0.0.1', ['127.0.0.0/8'], False, True),
+                ('::ffff:127.0.0.1', ['::ffff:127.0.0.0/104'], False, True),
+                ('::ffff:127.0.0.1', [], True, True),
+                ('::ffff:127.0.0.2', ['127.0.0.1'], True, None),
+                ('::2', ['127.0.0.1'], True, None)):
+            with self.subTest(address=address, allowlist=allowlist, include_members=include_members):
+                self.srv._RestApiServer__access_policy = policy._replace(
+                    allowlist=tuple(map(ip_network, allowlist)), allowlist_include_members=include_members)
+                handler = Mock(client_address=(address, 8008, 0, 0), headers={})
+                handler.write_response.return_value = None
+                self.assertIs(self.srv.check_access(handler), expected)
+                if not expected:
+                    handler.write_response.assert_called_once_with(403, 'Access is denied')
 
     @patch.object(HTTPServer, '__init__', Mock())
     @patch.object(MockRestApiServer, 'server_close', Mock())

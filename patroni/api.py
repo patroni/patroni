@@ -17,7 +17,7 @@ import sys
 import time
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from ipaddress import ip_address, ip_network, IPv4Network, IPv6Network
+from ipaddress import ip_address, ip_network, IPv4Network, IPv6Address, IPv6Network
 from socketserver import TCPServer, ThreadingMixIn
 from typing import Any, Callable, cast, Dict, Iterator, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import parse_qs, urlparse
@@ -1812,10 +1812,14 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
         allowlist_check_members = allowlist_check_members and policy.allowlist_include_members
         if policy.allowlist or allowlist_check_members:
             incoming_ip = ip_address(rh.client_address[0])
+            incoming_ips = [incoming_ip]
+            # A dual stack socket reports IPv4 clients as IPv4-mapped IPv6 addresses, e.g. ::ffff:127.0.0.1
+            if isinstance(incoming_ip, IPv6Address) and incoming_ip.ipv4_mapped:
+                incoming_ips.append(incoming_ip.ipv4_mapped)
 
             members_ips = tuple(self.__members_ips()) if allowlist_check_members else ()
 
-            if not any(incoming_ip in net for net in policy.allowlist + members_ips):
+            if not any(ip in net for net in policy.allowlist + members_ips for ip in incoming_ips):
                 return rh.write_response(403, 'Access is denied')
 
         if policy.require_client_cert and (not hasattr(rh.request, 'getpeercert') or not rh.request.getpeercert()):
