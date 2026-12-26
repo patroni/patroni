@@ -21,6 +21,7 @@ import patroni.psycopg as psycopg
 from patroni import global_config
 from patroni.async_executor import CriticalTask
 from patroni.collections import CaseInsensitiveDict, CaseInsensitiveSet
+from patroni.config import Config
 from patroni.dcs import Member, RemoteMember
 from patroni.exceptions import PatroniException, PostgresConnectionException
 from patroni.file_perm import pg_perm
@@ -1330,6 +1331,16 @@ class TestPostgresql(BaseTestPostgresql):
                                       'listen': '0'}
             params = self.p.config.get_server_parameters(config_with_user_value)
             self.assertNotIn('synchronized_standby_slots', params)
+
+    def test_get_server_parameters_max_locks_per_transaction(self):
+        config = {'parameters': Config.get_default_config()['postgresql']['parameters'], 'listen': '0'}
+        self.p._major_version = 180000
+        self.assertEqual(self.p.config.get_server_parameters(config)['max_locks_per_transaction'], 64)
+        self.p._major_version = 190000
+        self.assertEqual(self.p.config.get_server_parameters(config)['max_locks_per_transaction'], 128)
+        # explicitly configured value is used as is
+        config['parameters']['max_locks_per_transaction'] = 64
+        self.assertEqual(self.p.config.get_server_parameters(config)['max_locks_per_transaction'], 64)
 
     @patch('time.sleep', Mock())
     def test__wait_for_connection_close(self):

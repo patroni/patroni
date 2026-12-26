@@ -216,6 +216,20 @@ class TestGenerateConfig(unittest.TestCase):
         self.assertEqual(e.exception.code, 0)
 
     @patch('os.makedirs', Mock())
+    def test_generate_sample_config_19(self):
+        with patch('sys.argv', ['patroni.py', '--generate-sample-config', '/foo/bar.yml']), \
+             patch('subprocess.check_output', Mock(return_value=b"postgres (PostgreSQL) 19.0")), \
+             patch('builtins.open', _mock_open()) as mocked_file, \
+             self.assertRaises(SystemExit) as e:
+            _main()
+        self.assertEqual(e.exception.code, 0)
+        config = yaml.safe_load(mocked_file().write.call_args_list[0][0][0])
+        parameters = config['bootstrap']['dcs']['postgresql']['parameters']
+        self.assertEqual(parameters['max_locks_per_transaction'], 128)
+        self.assertEqual(parameters['wal_keep_size'], '128MB')
+        self.assertNotIn('wal_keep_segments', parameters)
+
+    @patch('os.makedirs', Mock())
     @patch('sys.stdout')
     @patch.object(MockConnect, 'server_version', PropertyMock(return_value=140000))
     def test_generate_config_running_instance_14(self, mock_sys_stdout):

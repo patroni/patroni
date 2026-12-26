@@ -112,7 +112,8 @@ class Config(object):
         'postgresql': {
             'use_slots': True,
             'parameters': CaseInsensitiveDict({p: v[0] for p, v in ConfigHandler.CMDLINE_OPTIONS.items()
-                                               if v[0] is not None and p not in ('wal_keep_segments', 'wal_keep_size')})
+                                               if v[0] is not None and p not in ('wal_keep_segments', 'wal_keep_size',
+                                                                                 'max_locks_per_transaction')})
         }
     }
 
@@ -428,6 +429,11 @@ class Config(object):
                 if validator(value):
                     int_val = parse_int(value) if isinstance(validator, IntValidator) else None
                     pg_params[name] = int_val if isinstance(int_val, int) else value
+                elif name.lower() == 'max_locks_per_transaction':
+                    logger.warning("postgresql parameter %s=%s failed validation, defaulting to %s "
+                                   "(%s on PostgreSQL 19 and newer)", name, value,
+                                   ConfigHandler.default_max_locks_per_transaction(0),
+                                   ConfigHandler.default_max_locks_per_transaction(190000))
                 else:
                     logger.warning("postgresql parameter %s=%s failed validation, defaulting to %s",
                                    name, value, ConfigHandler.CMDLINE_OPTIONS[name][0])
