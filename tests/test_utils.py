@@ -16,6 +16,10 @@ class TestUtils(unittest.TestCase):
         self.assertIsNone(parse_int('1e999'))
         self.assertIsNone(parse_int('1e999MB', 'B'))
 
+    def test_parse_int_uppercase_hex_prefix(self):
+        self.assertEqual(parse_int('0X400'), 1024)
+        self.assertEqual(parse_int('0X1MB', 'kB'), 1024)
+
     @patch('time.sleep', Mock())
     @patch('time.monotonic', Mock(side_effect=[0, 0, 0.001]))
     def test_polling_loop(self):
