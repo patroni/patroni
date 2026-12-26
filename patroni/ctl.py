@@ -74,7 +74,7 @@ CONFIG_DIR_PATH = click.get_app_dir('patroni')
 CONFIG_FILE_PATH = os.path.join(CONFIG_DIR_PATH, 'patronictl.yaml')
 DCS_DEFAULTS: Dict[str, Dict[str, Any]] = {
     'zookeeper': {'port': 2181, 'template': "zookeeper:\n hosts: ['{host}:{port}']"},
-    'exhibitor': {'port': 8181, 'template': "exhibitor:\n hosts: [{host}]\n port: {port}"},
+    'exhibitor': {'port': 8181, 'template': "exhibitor:\n hosts: ['{host}']\n port: {port}"},
     'consul': {'port': 8500, 'template': "consul:\n host: '{host}:{port}'"},
     'etcd': {'port': 2379, 'template': "etcd:\n host: '{host}:{port}'"},
     'etcd3': {'port': 2379, 'template': "etcd3:\n host: '{host}:{port}'"}}
@@ -250,7 +250,10 @@ def parse_dcs(dcs: Optional[str]) -> Optional[Dict[str, Any]]:
 
     parsed = urlparse(dcs)
     scheme = parsed.scheme
-    port = int(parsed.port) if parsed.port else None
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise PatroniCtlException('Invalid dcs url: {0}'.format(e))
 
     if scheme == '':
         scheme = ([k for k, v in DCS_DEFAULTS.items() if v['port'] == port] or ['etcd'])[0]
@@ -258,7 +261,10 @@ def parse_dcs(dcs: Optional[str]) -> Optional[Dict[str, Any]]:
         raise PatroniCtlException('Unknown dcs scheme: {}'.format(scheme))
 
     default = DCS_DEFAULTS[scheme]
-    ret = yaml.safe_load(default['template'].format(host=parsed.hostname or 'localhost', port=port or default['port']))
+    host = parsed.hostname or 'localhost'
+    if ':' in host and scheme != 'exhibitor':
+        host = '[{0}]'.format(host)
+    ret = yaml.safe_load(default['template'].format(host=host, port=port or default['port']))
 
     if parsed.path and parsed.path.strip() != '/':
         ret['namespace'] = parsed.path.strip()
