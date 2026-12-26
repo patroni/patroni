@@ -1241,6 +1241,52 @@ validate_etcd = {
     Optional("hostname_checks_common_name"): bool
 }
 
+validate_dynamic_config = {
+    Optional("ttl"): IntValidator(min=20, raise_assert=True),
+    Optional("loop_wait"): IntValidator(min=1, raise_assert=True),
+    Optional("retry_timeout"): IntValidator(min=3, raise_assert=True),
+    Optional("maximum_lag_on_failover"): IntValidator(min=0, raise_assert=True),
+    Optional("maximum_lag_on_syncnode"): IntValidator(min=-1, raise_assert=True),
+    Optional('member_slots_ttl'): IntValidator(min=0, base_unit='s', raise_assert=True),
+    Optional("postgresql"): {
+        Optional("parameters"): {
+            Optional("max_connections"): IntValidator(min=1, max=262143, raise_assert=True),
+            Optional("max_locks_per_transaction"): IntValidator(min=10, max=2147483647, raise_assert=True),
+            Optional("max_prepared_transactions"): IntValidator(min=0, max=262143, raise_assert=True),
+            Optional("max_replication_slots"): IntValidator(min=0, max=262143, raise_assert=True),
+            Optional("max_wal_senders"): IntValidator(min=0, max=262143, raise_assert=True),
+            Optional("max_worker_processes"): IntValidator(min=0, max=262143, raise_assert=True),
+        },
+        Optional("use_pg_rewind"): bool,
+        Optional("rewind"): [Or(str, dict)],
+        Optional("basebackup"): Or([Or(str, dict)], dict),
+        Optional("pg_hba"): [str],
+        Optional("pg_ident"): [str],
+        Optional("pg_hosts"): [str],
+        Optional("pg_ctl_timeout"): IntValidator(min=0, raise_assert=True),
+        Optional("use_slots"): bool,
+    },
+    Optional("primary_start_timeout"): IntValidator(min=0, raise_assert=True),
+    Optional("primary_stop_timeout"): IntValidator(min=0, raise_assert=True),
+    Optional("standby_cluster"): {
+        Or("host", "port", "restore_command"): Case({
+            "host": str,
+            "port": validate_standby_cluster_port,
+            "restore_command": str
+        }),
+        Optional("primary_slot_name"): str,
+        Optional("application_name"): str,
+        Optional("create_replica_methods"): [str],
+        Optional("archive_cleanup_command"): str,
+        Optional("recovery_min_apply_delay"): str
+    },
+    Optional("synchronous_mode"): validate_synchronous_mode,
+    Optional("synchronous_mode_strict"): bool,
+    Optional("synchronous_cross_site"): validate_sync_cross_site,
+    Optional("synchronous_node_count"): IntValidator(min=1, raise_assert=True),
+    Optional("manage_synchronized_standby_slots"): bool,
+}
+
 schema = Schema({
     "name": validate_name,
     "scope": str,
@@ -1298,51 +1344,7 @@ schema = Schema({
                                                  case_sensitive=False, raise_assert=True)
     },
     Optional("bootstrap"): {
-        "dcs": {
-            Optional("ttl"): IntValidator(min=20, raise_assert=True),
-            Optional("loop_wait"): IntValidator(min=1, raise_assert=True),
-            Optional("retry_timeout"): IntValidator(min=3, raise_assert=True),
-            Optional("maximum_lag_on_failover"): IntValidator(min=0, raise_assert=True),
-            Optional("maximum_lag_on_syncnode"): IntValidator(min=-1, raise_assert=True),
-            Optional('member_slots_ttl'): IntValidator(min=0, base_unit='s', raise_assert=True),
-            Optional("postgresql"): {
-                Optional("parameters"): {
-                    Optional("max_connections"): IntValidator(min=1, max=262143, raise_assert=True),
-                    Optional("max_locks_per_transaction"): IntValidator(min=10, max=2147483647, raise_assert=True),
-                    Optional("max_prepared_transactions"): IntValidator(min=0, max=262143, raise_assert=True),
-                    Optional("max_replication_slots"): IntValidator(min=0, max=262143, raise_assert=True),
-                    Optional("max_wal_senders"): IntValidator(min=0, max=262143, raise_assert=True),
-                    Optional("max_worker_processes"): IntValidator(min=0, max=262143, raise_assert=True),
-                },
-                Optional("use_pg_rewind"): bool,
-                Optional("rewind"): [Or(str, dict)],
-                Optional("basebackup"): Or([Or(str, dict)], dict),
-                Optional("pg_hba"): [str],
-                Optional("pg_ident"): [str],
-                Optional("pg_hosts"): [str],
-                Optional("pg_ctl_timeout"): IntValidator(min=0, raise_assert=True),
-                Optional("use_slots"): bool,
-            },
-            Optional("primary_start_timeout"): IntValidator(min=0, raise_assert=True),
-            Optional("primary_stop_timeout"): IntValidator(min=0, raise_assert=True),
-            Optional("standby_cluster"): {
-                Or("host", "port", "restore_command"): Case({
-                    "host": str,
-                    "port": validate_standby_cluster_port,
-                    "restore_command": str
-                }),
-                Optional("primary_slot_name"): str,
-                Optional("application_name"): str,
-                Optional("create_replica_methods"): [str],
-                Optional("archive_cleanup_command"): str,
-                Optional("recovery_min_apply_delay"): str
-            },
-            Optional("synchronous_mode"): validate_synchronous_mode,
-            Optional("synchronous_mode_strict"): bool,
-            Optional("synchronous_cross_site"): validate_sync_cross_site,
-            Optional("synchronous_node_count"): IntValidator(min=1, raise_assert=True),
-            Optional("manage_synchronized_standby_slots"): bool,
-        },
+        "dcs": validate_dynamic_config,
         Optional("initdb"): [Or(str, dict)],
         Optional("method"): str
     },
