@@ -29,7 +29,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, cast, Dict, Generator, Iterator, List, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, cast, Dict, Generator, Iterator, List, Optional, Tuple, Type, TYPE_CHECKING, Union
 from urllib.parse import urlparse
 
 import click
@@ -419,6 +419,31 @@ def request_patroni(member: Member, method: str = 'GET',
     return request_executor(member, method, endpoint, data)
 
 
+def _serialize_value(value: Any) -> str:
+    """Convert a value that JSON or YAML can't represent, e.g. ``numeric`` or ``interval``, to a string.
+
+    :param value: the value to be converted.
+
+    :returns: ``bytea`` values in the hex format of Postgres, the string representation for all other types.
+    """
+    if isinstance(value, (bytes, memoryview)):
+        return '\\x' + bytes(cast(bytes, value)).hex()
+    return str(value)
+
+
+class _OutputDumper(yaml.SafeDumper):
+    """YAML dumper that converts values of unsupported types with :func:`_serialize_value` instead of failing."""
+
+
+def _represent_value(dumper: _OutputDumper, value: Any) -> yaml.Node:
+    """Represent *value* as a YAML string, see :func:`_serialize_value`."""
+    return dumper.represent_str(_serialize_value(value))
+
+
+_OutputDumper.add_representer(bytes, _represent_value)
+_OutputDumper.add_multi_representer(object, _represent_value)
+
+
 def print_output(columns: Optional[List[str]], rows: List[List[Any]], alignment: Optional[Dict[str, str]] = None,
                  fmt: str = 'pretty', header: str = '', delimiter: str = '\t') -> None:
     """Print tabular information.
@@ -447,8 +472,10 @@ def print_output(columns: Optional[List[str]], rows: List[List[Any]], alignment:
     """
     if fmt in {'json', 'yaml', 'yml'}:
         elements = [{k: v for k, v in zip(columns or [], r) if not header or str(v)} for r in rows]
-        func = json.dumps if fmt == 'json' else format_config_for_editing
-        click.echo(func(elements))
+        if fmt == 'json':
+            click.echo(json.dumps(elements, default=_serialize_value))
+        else:
+            click.echo(format_config_for_editing(elements, dumper=_OutputDumper))
     elif fmt in {'pretty', 'tsv', 'topology'}:
         list_cluster = bool(header and columns and columns[0] == 'Cluster')
         if list_cluster and columns and 'Tags' in columns:  # we want to format member tags as YAML
@@ -923,12 +950,13 @@ def query_member(cluster: Cluster, group: Optional[int], cursor: Union['cursor',
         * List of rows returned by the executed *command*;
         * List of columns related to the rows returned by the executed *command*.
 
-        If an error occurs while executing *command*, then returns the following values in the tuple:
+        If *command* doesn't return rows or an error occurs while executing it, then returns the following values in
+        the tuple:
 
         * List with 2 items:
 
           * Current timestamp;
-          * Error message.
+          * Command status, e.g. ``INSERT 0 1``, or error message.
 
         * ``None``.
     """
@@ -948,7 +976,9 @@ def query_member(cluster: Cluster, group: Optional[int], cursor: Union['cursor',
             return [[timestamp(0), message]], None
 
         cursor.execute(command.encode('utf-8'))
-        return [list(row) for row in cursor], cursor.description and [d.name for d in cursor.description]
+        if cursor.description is None:  # the command doesn't return rows, e.g. INSERT or CREATE TABLE
+            return [[timestamp(0), cursor.statusmessage]], None
+        return [list(row) for row in cursor], [d.name for d in cursor.description]
     except psycopg.DatabaseError as de:
         logging.debug(de)
         if cursor is not None and not cursor.connection.closed:
@@ -2047,15 +2077,18 @@ def show_diff(before_editing: str, after_editing: str) -> None:
             click.echo(line.rstrip('\n'))
 
 
-def format_config_for_editing(data: Any, default_flow_style: bool = False) -> str:
+def format_config_for_editing(data: Any, default_flow_style: bool = False,
+                              dumper: Type[yaml.SafeDumper] = yaml.SafeDumper) -> str:
     """Format configuration as YAML for human consumption.
 
     :param data: configuration as nested dictionaries.
-    :param default_flow_style: passed down as ``default_flow_style`` argument of :func:`yaml.safe_dump`.
+    :param default_flow_style: passed down as ``default_flow_style`` argument of :func:`yaml.dump`.
+    :param dumper: YAML dumper to be used.
 
     :returns: unicode YAML of the configuration.
     """
-    return yaml.safe_dump(data, default_flow_style=default_flow_style, encoding=None, allow_unicode=True, width=200)
+    return yaml.dump(data, Dumper=dumper, default_flow_style=default_flow_style,
+                     encoding=None, allow_unicode=True, width=200)
 
 
 def apply_config_changes(before_editing: str, data: Dict[str, Any], kvpairs: List[str]) -> Tuple[str, Dict[str, Any]]:

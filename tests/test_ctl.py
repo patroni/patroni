@@ -1,13 +1,16 @@
+import json
 import os
 import tempfile
 import unittest
 
 from datetime import datetime, timedelta
+from decimal import Decimal
 from unittest import mock
 from unittest.mock import Mock, patch, PropertyMock
 
 import click
 import etcd
+import yaml
 
 from click.testing import CliRunner
 from prettytable import PrettyTable
@@ -32,7 +35,7 @@ from patroni.dcs import Cluster, Failover
 from patroni.exceptions import DCSError
 from patroni.postgresql.config import get_param_diff
 from patroni.postgresql.mpp import get_mpp
-from patroni.psycopg import OperationalError
+from patroni.psycopg import OperationalError, ProgrammingError
 from patroni.utils import tzutc
 
 from . import MockConnect, MockCursor, MockResponse, psycopg_connect
@@ -387,6 +390,39 @@ class TestCtl(unittest.TestCase):
         with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(side_effect=DCSError('DCS is unavailable'))):
             result = self.runner.invoke(ctl, ['query', 'alpha', '--command', 'SELECT 1'])
         self.assertIsInstance(result.exception, DCSError)
+
+    def test_query_output_types(self):
+        values = {
+            'ts': datetime(2026, 12, 27, 10, 30, tzinfo=tzutc),
+            'num': Decimal('1.50'),
+            'nums': [Decimal('0.1'), None],
+            'intvl': timedelta(days=1),
+            'raw': memoryview(b'ab'),
+            'int': 1,
+            'null': None,
+        }
+        converted = {**values, 'ts': '2026-12-27 10:30:00+00:00', 'num': '1.50', 'nums': ['0.1', None],
+                     'intvl': '1 day, 0:00:00', 'raw': '\\x6162'}
+
+        with patch('patroni.ctl.query_member', Mock(return_value=([list(values.values())], list(values)))):
+            result = self.runner.invoke(ctl, ['query', 'alpha', '--command', 'SELECT 1', '--format', 'json'])
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(json.loads(result.output), [converted])
+
+            result = self.runner.invoke(ctl, ['query', 'alpha', '--command', 'SELECT 1', '--format', 'yaml'])
+            self.assertEqual(result.exit_code, 0)
+            # YAML has a native type for timestamps
+            self.assertEqual(yaml.safe_load(result.output), [{**converted, 'ts': values['ts']}])
+
+    def test_query_member_no_result(self):
+        cursor = MockConnect().cursor()
+        cursor.description = None
+        cursor.statusmessage = 'INSERT 0 1'
+        # like in psycopg, it is not possible to fetch rows if the command didn't return them
+        with patch.object(MockCursor, '__iter__', Mock(side_effect=ProgrammingError('no results to fetch'))):
+            rows, columns = query_member(None, None, cursor, None, None, 'INSERT INTO foo VALUES(1)', {})
+        self.assertEqual(rows[0][1], 'INSERT 0 1')
+        self.assertIsNone(columns)
 
     def test_query_member(self):
         with patch('patroni.ctl.get_cursor', Mock(return_value=MockConnect().cursor())):
