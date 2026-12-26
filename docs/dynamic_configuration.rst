@@ -10,7 +10,7 @@ In order to change the dynamic configuration you can use either :ref:`patronictl
 
 -  **loop\_wait**: the number of seconds the loop will sleep. Default value: 10, minimum possible value: 1
 -  **ttl**: the TTL to acquire the leader lock (in seconds). Think of it as the length of time before initiation of the automatic failover process. Default value: 30, minimum possible value: 20
--  **retry\_timeout**: timeout for DCS and PostgreSQL operation retries (in seconds). DCS or network issues shorter than this will not cause Patroni to demote the leader. Default value: 10, minimum possible value: 3
+-  **retry\_timeout**: timeout for DCS and PostgreSQL operation retries (in seconds). DCS or network issues shorter than this will not cause Patroni to demote the leader. Patroni also waits at most ``retry_timeout / 2`` seconds for the result of the monitoring query in the HA loop, because ``statement_timeout`` is enforced by PostgreSQL and could fire too late when PostgreSQL is starved of resources. If the query doesn't finish in time, Patroni uses the cached role, as when the query is canceled by ``statement_timeout``. Default value: 10, minimum possible value: 3
 
 .. warning::
     when changing values of **loop_wait**, **retry_timeout**, or **ttl** you have to follow the rule:

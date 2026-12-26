@@ -1,7 +1,6 @@
 import os
 import unittest
 
-from threading import Thread
 from unittest import mock
 from unittest.mock import Mock, patch, PropertyMock
 
@@ -32,7 +31,6 @@ class TestSlotsHandler(BaseTestPostgresql):
     @patch('subprocess.check_output', Mock(return_value=b'postgres (PostgreSQL) 19.0'))
     @patch('os.rename', Mock())
     @patch('patroni.postgresql.CallbackExecutor', Mock())
-    @patch.object(Thread, 'start', Mock())
     @patch.object(Postgresql, 'get_major_version', Mock(return_value=170000))
     @patch.object(Postgresql, 'is_running', Mock(return_value=True))
     def setUp(self):
