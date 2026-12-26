@@ -1909,7 +1909,9 @@ class TestHa(PostgresInit):
         self.p.config.check_recovery_conf = Mock(return_value=(False, False))
         self.ha._leader_timeline = 1
         self.assertEqual(self.ha.run_cycle(), 'promoted self to a standby leader because i had the session lock')
+        self.ha.load_cluster_from_dcs.reset_mock()
         self.assertEqual(self.ha.run_cycle(), 'no action. I am (leader), the standby leader with the lock')
+        self.ha.load_cluster_from_dcs.assert_called_once_with()
         self.p.set_role(PostgresqlRole.REPLICA)
         self.p.config.check_recovery_conf = Mock(return_value=(True, False))
         self.assertEqual(self.ha.run_cycle(), 'promoted self to a standby leader because i had the session lock')
@@ -1931,6 +1933,8 @@ class TestHa(PostgresInit):
         self.ha.sysid_valid = true
         self.p._sysid = True
         self.assertEqual(self.ha.run_cycle(), 'promoted self to a standby leader by acquiring session lock')
+        # at the beginning of the HA loop and after acquiring the leader lock
+        self.assertEqual(self.ha.load_cluster_from_dcs.call_count, 2)
 
     @patch.object(Cluster, 'is_unlocked', Mock(return_value=True))
     def test_process_unhealthy_standby_cluster_as_standby_leader_in_pause(self):

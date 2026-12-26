@@ -1319,7 +1319,8 @@ class Ha(object):
 
     def enforce_follow_remote_member(self, message: str) -> str:
         demote_reason = 'cannot be a real primary in standby cluster'
-        return self.follow(demote_reason, message)
+        # the cluster state was already loaded from DCS in this HA loop
+        return self.follow(demote_reason, message, refresh=False)
 
     def enforce_primary_role(self, message: str, promote_message: str) -> str:
         """
