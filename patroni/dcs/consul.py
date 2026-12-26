@@ -1,3 +1,4 @@
+import inspect
 import json
 import logging
 import os
@@ -7,8 +8,9 @@ import ssl
 import time
 
 from collections import defaultdict
+from copy import deepcopy
 from http.client import HTTPException
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, Callable, cast, Dict, List, Mapping, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import quote, urlencode, urlparse
 
 import urllib3
@@ -21,6 +23,7 @@ from ..interrupt import make_interruptible, WatchInterrupted
 from ..postgresql.misc import PostgresqlRole, PostgresqlState
 from ..postgresql.mpp import AbstractMPP
 from ..utils import deep_compare, parse_bool, Retry, RetryFailedError, split_host_port, uri, USER_AGENT
+from ..validator import consul_service_parameter_error
 from . import AbstractLongPollingDCS, catch_return_false_exception, Cluster, ClusterConfig, \
     Failover, Leader, Member, ReturnFalseException, Status, SyncState, TimelineHistory
 
@@ -28,6 +31,8 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..config import Config
 
 logger = logging.getLogger(__name__)
+
+CONSUL_SERVICE_PARAMETERS = ('meta', 'weights', 'tagged_addresses', 'connect', 'locality')
 
 
 class ConsulError(DCSError):
@@ -200,11 +205,14 @@ class ConsulClient(base.Consul):
         self.dc = config.get('dc')
 
 
+_CONSUL_ERRORS = (RetryFailedError, ConsulException, HTTPException, HTTPError, socket.error, socket.timeout)
+
+
 def catch_consul_errors(func: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return func(*args, **kwargs)
-        except (RetryFailedError, ConsulException, HTTPException, HTTPError, socket.error, socket.timeout):
+        except _CONSUL_ERRORS:
             return False
     return wrapper
 
@@ -219,6 +227,37 @@ def force_if_last_failed(func: Callable[..., Any]) -> Callable[..., Any]:
 
     setattr(wrapper, 'last_result', None)
     return wrapper
+
+
+def _service_parameters_from_config(params: Any) -> Dict[str, Any]:
+    """Return known Consul service registration parameters from *params*.
+
+    Unknown keys are ignored, and values with an invalid structure or that cannot be encoded as JSON are dropped,
+    so they can never replace values managed by Patroni or break service registration.
+    """
+    if not isinstance(params, dict):
+        if params is not None:
+            logger.warning('consul.service_parameters must be a mapping, ignoring it')
+        return {}
+    params = cast(Dict[str, Any], params)
+    unknown = sorted(str(key) for key in params if key not in CONSUL_SERVICE_PARAMETERS)
+    if unknown:
+        logger.warning('Ignoring unsupported consul.service_parameters: %s', ', '.join(unknown))
+    result: Dict[str, Any] = {}
+    for key in CONSUL_SERVICE_PARAMETERS:
+        if key not in params:
+            continue
+        error = consul_service_parameter_error(key, params[key])
+        if error:
+            logger.warning('Ignoring consul.service_parameters.%s: %s', key, error)
+            continue
+        try:
+            json.dumps(params[key])
+        except (TypeError, ValueError):
+            logger.warning('Ignoring consul.service_parameters.%s: value is not JSON serializable', key)
+            continue
+        result[key] = deepcopy(params[key])
+    return result
 
 
 def service_name_from_scope_name(scope_name: str) -> str:
@@ -281,6 +320,8 @@ class Consul(AbstractLongPollingDCS):
         self._previous_loop_register_service = self._register_service
         self._service_tags = sorted(config.get('service_tags', []))
         self._previous_loop_service_tags = self._service_tags
+        self._service_parameters = _service_parameters_from_config(config.get('service_parameters'))
+        self._previous_loop_service_parameters: Dict[str, Any] = {}
         if self._register_service:
             self._set_service_name()
         self._service_check_interval = config.get('service_check_interval', '5s')
@@ -308,6 +349,7 @@ class Consul(AbstractLongPollingDCS):
         self._previous_loop_service_tags = self._service_tags
         self._service_tags: List[str] = consul_config.get('service_tags', [])
         self._service_tags.sort()
+        self._service_parameters = _service_parameters_from_config(consul_config.get('service_parameters'))
 
         should_register_service = consul_config.get('register_service', False)
         if should_register_service and not self._register_service:
@@ -505,10 +547,19 @@ class Consul(AbstractLongPollingDCS):
         if self._scope != self._service_name:
             logger.warning('Using %s as consul service name instead of scope name %s', self._service_name, self._scope)
 
-    @catch_consul_errors
     def register_service(self, service_name: str, **kwargs: Any) -> bool:
+        parameters = inspect.signature(self._client.agent.service.register).parameters
+        unsupported = [key for key in CONSUL_SERVICE_PARAMETERS if key in kwargs and key not in parameters]
+        if unsupported:
+            logger.warning('Consul client does not support service parameters: %s', ', '.join(unsupported))
+            for key in unsupported:
+                kwargs.pop(key)
         logger.info('Register service %s, params %s', service_name, kwargs)
-        return self._client.agent.service.register(service_name, **kwargs)
+        try:
+            return self._client.agent.service.register(service_name, **kwargs)
+        except _CONSUL_ERRORS as e:
+            logger.error('Failed to register service %s: %r', service_name, e)
+            return False
 
     @catch_consul_errors
     def deregister_service(self, service_id: str) -> bool:
@@ -535,6 +586,7 @@ class Consul(AbstractLongPollingDCS):
         if data['role'] == PostgresqlRole.PRIMARY:
             tags.append(PostgresqlRole.MASTER)
         self._previous_loop_service_tags = self._service_tags
+        self._previous_loop_service_parameters = self._service_parameters
         self._previous_loop_token = self._client.token
 
         params = {
@@ -544,6 +596,7 @@ class Consul(AbstractLongPollingDCS):
             'check': check,
             'tags': tags,
         }
+        params.update(self._service_parameters)
 
         if state == PostgresqlState.STOPPED or (not self._register_service and self._previous_loop_register_service):
             self._previous_loop_register_service = self._register_service
@@ -571,6 +624,7 @@ class Consul(AbstractLongPollingDCS):
         if (
             force or update or self._register_service != self._previous_loop_register_service
             or self._service_tags != self._previous_loop_service_tags
+            or self._service_parameters != self._previous_loop_service_parameters
             or self._client.token != self._previous_loop_token
         ):
             return self._update_service(new_data)

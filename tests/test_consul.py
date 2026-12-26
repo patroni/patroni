@@ -1,3 +1,5 @@
+import datetime
+import inspect
 import unittest
 
 from unittest.mock import Mock, patch, PropertyMock
@@ -301,6 +303,207 @@ class TestConsul(unittest.TestCase):
         self.assertIsNone(self.c.update_service({}, d))
         d['role'] = PostgresqlRole.PRIMARY
         self.assertTrue(self.c.update_service({}, d))
+
+    @staticmethod
+    def _register_mock(*names):
+        mock = Mock(return_value=True)
+        params = [inspect.Parameter('self', inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        params.extend(inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD, default=None) for name in names)
+        mock.__signature__ = inspect.Signature(params)
+        return mock
+
+    def _patch_register(self, *names):
+        if not names:
+            names = ('name', 'service_id', 'address', 'port', 'tags', 'check', 'token', 'meta', 'weights')
+        return patch.object(Agent.Service, 'register', self._register_mock(*names))
+
+    def test_update_service_parameters(self):
+        d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
+             'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
+        base_config = {'host': 'localhost:1', 'register_service': True,
+                       'service_parameters': {'meta': {'environment': 'production'},
+                                              'weights': {'Passing': 10, 'Warning': 1}}}
+        reload_config = {'consul': base_config, 'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
+
+        # Without service_parameters the registration payload keeps only Patroni-managed fields
+        with self._patch_register() as mock_register:
+            self.assertTrue(self.c.update_service(d, d, force=True))
+            self.assertEqual(set(mock_register.call_args[1]),
+                             {'service_id', 'address', 'port', 'check', 'tags'})
+
+        self.c.reload_config(reload_config)
+        with self._patch_register() as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            mock_register.assert_called_once()
+            kwargs = mock_register.call_args[1]
+            self.assertEqual(kwargs['service_id'], 'test/postgresql1')
+            self.assertEqual(kwargs['address'], 'c')
+            self.assertEqual(kwargs['port'], 5432)
+            self.assertEqual(kwargs['tags'], ['replica'])
+            self.assertEqual(kwargs['meta'], {'environment': 'production'})
+            self.assertEqual(kwargs['weights'], {'Passing': 10, 'Warning': 1})
+
+        # Unchanged parameters do not trigger re-registration
+        with self._patch_register() as mock_register:
+            self.assertIsNone(self.c.update_service(d, d))
+            mock_register.assert_not_called()
+
+        # Same parameters with another key order do not trigger re-registration
+        base_config['service_parameters'] = {'weights': {'Warning': 1, 'Passing': 10},
+                                             'meta': {'environment': 'production'}}
+        self.c.reload_config(reload_config)
+        with self._patch_register() as mock_register:
+            self.assertIsNone(self.c.update_service(d, d))
+            mock_register.assert_not_called()
+
+        # Changed parameters trigger re-registration
+        base_config['service_parameters'] = {'meta': {'environment': 'staging'}}
+        self.c.reload_config(reload_config)
+        with self._patch_register() as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            kwargs = mock_register.call_args[1]
+            self.assertEqual(kwargs['meta'], {'environment': 'staging'})
+            self.assertNotIn('weights', kwargs)
+
+        # Disallowed parameters never override or reach the Consul registration
+        base_config['service_parameters'] = {'meta': {'environment': 'production'}, 'service_id': 'other',
+                                             'address': 'evil', 'port': 9999, 'tags': ['evil'], 'check': {},
+                                             'token': 'secret', 'enable_tag_override': True, 'socket_path': '/tmp/s',
+                                             'kind': 'connect-proxy', 'proxy': {'destination_service_name': 'web'}}
+        self.c.reload_config(reload_config)
+        with self._patch_register() as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            kwargs = mock_register.call_args[1]
+            self.assertEqual(kwargs['service_id'], 'test/postgresql1')
+            self.assertEqual(kwargs['address'], 'c')
+            self.assertEqual(kwargs['port'], 5432)
+            self.assertEqual(kwargs['tags'], ['replica'])
+            self.assertEqual(kwargs['meta'], {'environment': 'production'})
+            for key in ('token', 'enable_tag_override', 'socket_path', 'kind', 'proxy'):
+                self.assertNotIn(key, kwargs)
+
+        # A non-mapping value is ignored
+        base_config['service_parameters'] = []
+        self.c.reload_config(reload_config)
+        with self._patch_register() as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            self.assertEqual(set(mock_register.call_args[1]),
+                             {'service_id', 'address', 'port', 'check', 'tags'})
+
+    def test_update_service_parameters_client_support(self):
+        d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
+             'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
+        service_parameters = {
+            'meta': {'environment': 'production'},
+            'weights': {'Passing': 10},
+            'tagged_addresses': {'lan': {'address': '127.0.0.1', 'port': 80}},
+            'connect': {'sidecar_service': {}},
+            'locality': {'region': 'us-west'},
+        }
+        reload_config = {'consul': {'host': 'localhost:1', 'register_service': True,
+                                    'service_parameters': service_parameters},
+                         'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
+        managed = {'service_id', 'address', 'port', 'check', 'tags'}
+        self.c.reload_config(reload_config)
+
+        # py-consul up to 1.6.1 accepts only meta and weights
+        register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token',
+                                       'meta', 'weights')
+        with patch.object(Agent.Service, 'register', register):
+            with self.assertLogs('patroni.dcs.consul', level='WARNING') as logs:
+                self.assertTrue(self.c.update_service(d, d, force=True))
+            self.assertIn('tagged_addresses, connect, locality', logs.output[0])
+            kwargs = register.call_args[1]
+            self.assertEqual(set(kwargs) - managed, {'meta', 'weights'})
+
+        # python-consul 0.7.1 accepts none of the service parameters
+        register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token')
+        with patch.object(Agent.Service, 'register', register):
+            with self.assertLogs('patroni.dcs.consul', level='WARNING') as logs:
+                self.assertTrue(self.c.update_service(d, d, force=True))
+            self.assertIn('meta, weights, tagged_addresses, connect, locality', logs.output[0])
+            self.assertEqual(set(register.call_args[1]), managed)
+
+        # A client that accepts all parameters receives them unchanged
+        register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token',
+                                       'meta', 'weights', 'tagged_addresses', 'connect', 'locality')
+        with patch.object(Agent.Service, 'register', register):
+            self.assertTrue(self.c.update_service(d, d, force=True))
+            kwargs = register.call_args[1]
+            self.assertEqual({key: kwargs[key] for key in service_parameters}, service_parameters)
+
+    @patch.object(Session, 'create', Mock(return_value='fd4f44fe-2cac-bba5-a60b-304b51ff39b7'))
+    def test_service_parameters_from_config(self):
+        service_parameters = {'meta': {'environment': 'production'}, 'weights': {'Passing': 10}}
+        c = get_dcs({'ttl': 30, 'scope': 'test', 'name': 'postgresql1', 'retry_timeout': 10,
+                     'consul': {'host': 'localhost:1', 'register_service': True,
+                                'service_parameters': service_parameters}})
+        self.assertIsInstance(c, Consul)
+        self.assertEqual(c._service_parameters, service_parameters)
+        d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
+             'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
+        with self._patch_register() as mock_register:
+            self.assertTrue(c.update_service(d, d))
+            kwargs = mock_register.call_args[1]
+            self.assertEqual(kwargs['meta'], {'environment': 'production'})
+            self.assertEqual(kwargs['weights'], {'Passing': 10})
+
+    def test_reload_service_parameters_twice(self):
+        d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
+             'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
+
+        def config(environment):
+            return {'consul': {'host': 'localhost:1', 'register_service': True,
+                               'service_parameters': {'meta': {'environment': environment}}},
+                    'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
+
+        self.c.reload_config(config('production'))
+        with self._patch_register():
+            self.assertTrue(self.c.update_service(d, d))
+
+        # Two reloads before the next member update must not drop the change
+        self.c.reload_config(config('staging'))
+        self.c.reload_config(config('staging'))
+        with self._patch_register() as mock_register:
+            self.assertTrue(self.c.update_service(d, d))
+            self.assertEqual(mock_register.call_args[1]['meta'], {'environment': 'staging'})
+
+    def test_register_service_error(self):
+        register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token', 'meta')
+        register.side_effect = ConsulException('invalid service')
+        with patch.object(Agent.Service, 'register', register):
+            with self.assertLogs('patroni.dcs.consul', level='ERROR') as logs:
+                self.assertIs(self.c.register_service('foo', service_id='test/postgresql1',
+                                                      meta={'environment': 'production'}), False)
+            self.assertIn('Failed to register service foo', logs.output[0])
+            self.assertIn('invalid service', logs.output[0])
+
+    def test_service_parameters_invalid_values(self):
+        d = {'role': PostgresqlRole.REPLICA, 'api_url': 'http://a:8008/t',
+             'conn_url': 'postgres://c:5432', 'state': PostgresqlState.RUNNING}
+        reload_config = {'consul': {
+            'host': 'localhost:1', 'register_service': True,
+            'service_parameters': {
+                'meta': {'version': 15},
+                'weights': {'Passing': '10'},
+                'tagged_addresses': {'lan': datetime.date(2026, 12, 21)},
+                'connect': {'sidecar_service': {}},
+            },
+        }, 'loop_wait': 10, 'ttl': 30, 'retry_timeout': 10}
+        with self.assertLogs('patroni.dcs.consul', level='WARNING') as logs:
+            self.c.reload_config(reload_config)
+        output = '\n'.join(logs.output)
+        self.assertIn("Ignoring consul.service_parameters.meta: 'meta' keys and values must be strings", output)
+        self.assertIn("Ignoring consul.service_parameters.weights: 'weights' values must be integers", output)
+        self.assertIn('Ignoring consul.service_parameters.tagged_addresses: value is not JSON serializable', output)
+        register = self._register_mock('name', 'service_id', 'address', 'port', 'tags', 'check', 'token',
+                                       'meta', 'weights', 'tagged_addresses', 'connect', 'locality')
+        with patch.object(Agent.Service, 'register', register):
+            self.assertTrue(self.c.update_service(d, d, force=True))
+            kwargs = register.call_args[1]
+            self.assertEqual(kwargs['connect'], {'sidecar_service': {}})
+            for key in ('meta', 'weights', 'tagged_addresses'):
+                self.assertNotIn(key, kwargs)
 
     @patch.object(KV, 'put', Mock(side_effect=ConsulException))
     def test_reload_config(self):
