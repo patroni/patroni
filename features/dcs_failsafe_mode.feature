@@ -1,3 +1,4 @@
+@raft-non-voting
 Feature: dcs failsafe mode
   We should check the basic dcs failsafe mode functioning
 

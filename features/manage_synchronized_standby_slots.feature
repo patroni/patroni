@@ -1,3 +1,4 @@
+@raft-non-voting
 Feature: managed synchronized_standby_slots
     We should check that the manage_synchronized_standby_slots feature correctly
     manages the synchronized_standby_slots GUC for PG17+ in both synchronous_mode

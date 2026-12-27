@@ -25,6 +25,7 @@ def install_requirements(what):
     requirements += ['coverage']
     # try to split tests between psycopg2 and psycopg3
     requirements += ['psycopg[binary]'] if sys.version_info >= (3, 8, 0) and\
+        os.environ.get('PSYCOPG') != 'psycopg2' and\
         (sys.platform != 'darwin' or what == 'etcd3') else ['psycopg2-binary==2.9.9'
                                                             if sys.platform == 'darwin' else 'psycopg2-binary']
 
@@ -43,14 +44,12 @@ def install_requirements(what):
 
 
 def install_packages(what):
-    from mapping import versions
-
     packages = {
         'zookeeper': ['zookeeper', 'zookeeper-bin', 'zookeeperd'],
     }
     packages['exhibitor'] = packages['zookeeper']
     packages = packages.get(what, [])
-    ver = versions.get(what)
+    ver = os.environ['PGVERSION']
     if 16 <= float(ver) < 19:
         packages += ['postgresql-{0}-citus-14.3'.format(ver)]
     subprocess.call(['sudo', 'apt-get', 'update', '-y'])
