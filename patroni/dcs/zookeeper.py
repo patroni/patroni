@@ -342,11 +342,12 @@ class ZooKeeper(AbstractDCS):
     def _set_or_create(self, key: str, value: str, version: Optional[int] = None,
                        retry: bool = False, do_not_create_empty: bool = False) -> Union[int, bool]:
         value_bytes = value.encode('utf-8')
+        set_version = -1 if version is None else version
         try:
             if retry:
-                ret = self._client.retry(self._client.set, key, value_bytes, version=version or -1)
+                ret = self._client.retry(self._client.set, key, value_bytes, version=set_version)
             else:
-                ret = self._client.set_async(key, value_bytes, version=version or -1).get(timeout=1)
+                ret = self._client.set_async(key, value_bytes, version=set_version).get(timeout=1)
             return ret.version
         except NoNodeError:
             if do_not_create_empty and not value_bytes:

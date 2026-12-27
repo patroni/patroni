@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch, PropertyMock
 
 from kazoo.client import KazooClient
-from kazoo.exceptions import NodeExistsError, NoNodeError
+from kazoo.exceptions import BadVersionError, NodeExistsError, NoNodeError
 from kazoo.handlers.threading import SequentialThreadingHandler
 from kazoo.protocol.states import KeeperState, WatchedEvent, ZnodeStat
 from kazoo.retry import RetryFailedError
@@ -318,6 +318,36 @@ class TestZooKeeper(unittest.TestCase):
         self.zk.set_sync_state_value('ok')
         self.zk.set_sync_state_value('Exception')
         self.zk.delete_sync_state()
+
+    def test_sync_state_version_zero(self):
+        # The first ZooKeeper write creates version 0, which must not be treated as an unconditional write.
+        with patch.object(MockKazooClient, 'set', Mock(return_value=Mock(version=1))) as set_value:
+            self.assertEqual(self.zk.set_sync_state_value('ok', 0), 1)
+            set_value.assert_called_once_with(self.zk.sync_path, b'ok', version=0)
+            self.assertTrue(self.zk.delete_sync_state(0))
+            set_value.assert_called_with(self.zk.sync_path, b'{}', version=0)
+            self.assertTrue(self.zk.delete_sync_state())
+            set_value.assert_called_with(self.zk.sync_path, b'{}', version=-1)
+
+        with patch.object(MockKazooClient, 'set', Mock(side_effect=BadVersionError)) as set_value:
+            self.assertIsNone(self.zk.write_sync_state('foo', [], 0, version=0))
+            self.assertEqual(set_value.call_args.kwargs['version'], 0)
+            self.assertFalse(self.zk.delete_sync_state(0))
+            set_value.assert_called_with(self.zk.sync_path, b'{}', version=0)
+
+    def test_set_or_create_version_zero_async(self):
+        # The same helper is used for asynchronous conditional failover writes.
+        result = Mock()
+        result.get.return_value = Mock(version=1)
+        with patch.object(MockKazooClient, 'set_async', Mock(return_value=result)) as set_value:
+            self.assertTrue(self.zk.set_failover_value('ok', 0))
+            set_value.assert_called_once_with(self.zk.failover_path, b'ok', version=0)
+            self.assertTrue(self.zk.set_failover_value('ok'))
+            set_value.assert_called_with(self.zk.failover_path, b'ok', version=-1)
+
+        with patch.object(MockKazooClient, 'set_async', Mock(side_effect=BadVersionError)) as set_value:
+            self.assertFalse(self.zk.set_failover_value('ok', 0))
+            set_value.assert_called_once_with(self.zk.failover_path, b'ok', version=0)
 
     def test_set_history_value(self):
         self.zk.set_history_value('{}')
