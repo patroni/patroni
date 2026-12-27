@@ -23,11 +23,8 @@ def main():
 
     env = os.environ.copy()
     if sys.platform.startswith('linux'):
-        from mapping import versions
-
-        version = versions.get(what)
-        path = '/usr/lib/postgresql/{0}/bin:.'.format(version)
-        unbuffer = ['timeout', '1200', 'unbuffer']
+        path = '/usr/lib/postgresql/{0}/bin:.'.format(os.environ['PGVERSION'])
+        unbuffer = ['timeout', '1800', 'unbuffer']
     else:
         if sys.platform == 'darwin':
             version = os.environ.get('PGVERSION', '16.1-1')

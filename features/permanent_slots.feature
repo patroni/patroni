@@ -1,3 +1,4 @@
+@raft-non-voting
 Feature: permanent slots
   Scenario: check that physical permanent slots are created
     Given I start postgres-0
@@ -75,7 +76,8 @@ Feature: permanent slots
     Given I shut down postgres-3
     And I shut down postgres-2
     And I shut down postgres-0
-    Then postgres-1 has a physical replication slot named test_physical after 10 seconds
+    Then postgres-1 role is the primary after 10 seconds
+    And postgres-1 has a physical replication slot named test_physical after 10 seconds
     And postgres-1 has a physical replication slot named postgres_0 after 10 seconds
     And postgres-1 has a physical replication slot named postgres_3 after 10 seconds
 

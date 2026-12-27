@@ -99,28 +99,29 @@ jobs:
       with:
         flags: unit-${{ matrix.os }}
 
+  behave-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: Select combinations
+      id: matrix
+      # the PR number keeps the jobs the same for all pushes to a PR
+      run: python3 .github/workflows/mapping.py ${{ github.event.number || github.run_number }} >> "$GITHUB_OUTPUT"
+
   behave:
-    runs-on: ${{ fromJson('{"ubuntu":"ubuntu-24.04","windows":"windows-latest","macos":"macos-latest"}')[matrix.os] }}
+    needs: behave-matrix
+    runs-on: ubuntu-24.04
     env:
       DCS: ${{ matrix.dcs }}
       ETCDVERSION: 3.4.23
-      PGVERSION: 16.1-1  # for windows and macos
+      PGVERSION: ${{ matrix.postgres-version }}
+      PSYCOPG: ${{ matrix.psycopg }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu]
-        python-version: [3.8, 3.14]
-        dcs: [etcd, etcd3, consul, exhibitor, kubernetes, raft]
-        include:
-        - os: macos
-          python-version: 3.9
-          dcs: raft
-        - os: macos
-          python-version: '3.10'
-          dcs: etcd
-        - os: macos
-          python-version: 3.11
-          dcs: etcd3
+        include: ${{ fromJson(needs.behave-matrix.outputs.include) }}
 
     steps:
     - uses: actions/checkout@v7
@@ -140,7 +141,6 @@ jobs:
         sudo sh -c 'wget -qO - https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor > /etc/apt/trusted.gpg.d/apt.postgresql.org.gpg'
         sudo sh -c 'echo "deb [signed-by=/etc/apt/trusted.gpg.d/citusdata_community.gpg] https://repos.citusdata.com/community/ubuntu/ $(lsb_release -cs) main" > /etc/apt/sources.list.d/citusdata_community.list'
         sudo sh -c 'wget -qO - https://repos.citusdata.com/community/gpgkey | gpg --dearmor > /etc/apt/trusted.gpg.d/citusdata_community.gpg'
-      if: matrix.os == 'ubuntu'
     - name: Install dependencies
       run: python .github/workflows/install_deps.py
     - name: Run behave tests
@@ -149,7 +149,7 @@ jobs:
       uses: actions/upload-artifact@v7
       if: failure()
       with:
-        name: behave-${{ matrix.os }}-${{ matrix.dcs }}-${{ matrix.python-version }}-logs
+        name: behave-${{ matrix.dcs }}-${{ matrix.postgres-version }}-${{ matrix.python-version }}-logs
         path: |
           features/output/*_failed/*postgres-?.*
           features/output/*.log
