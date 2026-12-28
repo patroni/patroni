@@ -484,3 +484,7 @@ class TestEtcd3(BaseTestEtcd3):
     def test_set_socket_options(self):
         with patch('socket.SIO_KEEPALIVE_VALS', 1, create=True):
             self.etcd3.set_socket_options(Mock(), None)
+        mock_socket = Mock()
+        self.etcd3.set_socket_options(mock_socket, urllib3.connection.HTTPConnection.default_socket_options)
+        mock_socket.setsockopt.assert_any_call(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        mock_socket.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)

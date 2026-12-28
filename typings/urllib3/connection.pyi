@@ -1,9 +1,10 @@
 import ssl
 from http.client import HTTPConnection as _HTTPConnection
-from typing import Any, Optional
+from typing import Any, List, Optional, Tuple
 
 
-class HTTPConnection(_HTTPConnection): ...
+class HTTPConnection(_HTTPConnection):
+    default_socket_options: List[Tuple[int, int, int]]
 
 
 class HTTPSConnection(HTTPConnection):

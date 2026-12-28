@@ -19,6 +19,7 @@ from typing import Any, Callable, cast, Collection, Dict, List, Optional, Tuple,
 import urllib3
 import yaml
 
+from urllib3.connection import HTTPConnection
 from urllib3.exceptions import HTTPError
 
 from ..collections import EMPTY_DICT
@@ -536,8 +537,9 @@ class CoreV1ApiProxy(object):
         # If we didn't received anything after the loop_wait + retry_timeout it is a time
         # to start worrying (send keepalive messages). Finally, the connection should be
         # considered as dead if we received nothing from the socket after the ttl seconds.
+        # The default options of urllib3 (TCP_NODELAY) must be kept, otherwise every request with a body is delayed.
         self._api_client.pool_manager.connection_pool_kw['socket_options'] = \
-            list(keepalive_socket_options(ttl, int(loop_wait + retry_timeout)))
+            HTTPConnection.default_socket_options + list(keepalive_socket_options(ttl, int(loop_wait + retry_timeout)))
         self._api_client.set_read_timeout(retry_timeout)
         self._api_client.set_api_servers_cache_ttl(loop_wait)
 
