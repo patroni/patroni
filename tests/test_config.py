@@ -161,6 +161,21 @@ class TestConfig(unittest.TestCase):
             env_config = Config._build_environment_configuration()
         self.assertEqual(env_config, {'restapi': {'thread_pool_size': 10}})
 
+    def test_lists_with_ipv6_addresses_from_environment(self):
+        for value, expected in (
+            ("'[fd00::1]:2379','[fd00::2]:2379'", ['[fd00::1]:2379', '[fd00::2]:2379']),
+            ('"[fd00::1]:2379", "[fd00::2]:2379"', ['[fd00::1]:2379', '[fd00::2]:2379']),
+            ("'10.0.0.1:2379','[fd00::2]:2379'", ['10.0.0.1:2379', '[fd00::2]:2379']),
+            ("'[fd00::1]:2379'", ['[fd00::1]:2379']),
+            # already a YAML list
+            ("['[fd00::1]:2379','[fd00::2]:2379']", ['[fd00::1]:2379', '[fd00::2]:2379']),
+            ("- '[fd00::1]:2379'\n- '[fd00::2]:2379'", ['[fd00::1]:2379', '[fd00::2]:2379']),
+            # not quoted, the string is split later
+            ('10.0.0.1:2379,[fd00::2]:2379', '10.0.0.1:2379,[fd00::2]:2379'),
+        ):
+            with self.subTest(value=value), patch.dict('os.environ', {'PATRONI_ETCD3_HOSTS': value}, clear=True):
+                self.assertEqual(Config._build_environment_configuration(), {'etcd3': {'hosts': expected}})
+
     def test_consul_scheme_from_environment(self):
         with patch.dict('os.environ', {'PATRONI_CONSUL_HOST': '127.0.0.1:8501',
                                        'PATRONI_CONSUL_SCHEME': 'https'}, clear=True):

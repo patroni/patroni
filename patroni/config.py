@@ -609,7 +609,9 @@ class Config(object):
 
             :returns: *value* as :class:`list`.
             """
-            if not (value.strip().startswith('-') or '[' in value):
+            # Square brackets inside quotes belong to the item, e.g. '[::1]:2379', and don't start a YAML list
+            unquoted = re.sub(r"'[^']*'|\"[^\"]*\"", '', value)
+            if not (value.strip().startswith('-') or '[' in unquoted):
                 value = '[{0}]'.format(value)
             try:
                 return yaml.safe_load(value)
