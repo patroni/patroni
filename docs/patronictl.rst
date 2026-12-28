@@ -260,6 +260,8 @@ Description
 
 ``patronictl edit-config`` changes the dynamic configuration of the cluster and updates the DCS with that.
 
+The resulting configuration is validated before it is written to the DCS, and an empty configuration is refused. Problems that the current configuration already has are not reported, so they don't block other changes.
+
 .. note::
     When invoked through a TTY the command attempts to show a diff of the dynamic configuration through a pager. By default, it attempts to use either ``less`` or ``more``. If you want a different pager, set the ``PAGER`` environment variable with the desired one.
 

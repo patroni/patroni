@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -847,6 +848,96 @@ class TestCtl(unittest.TestCase):
             result = self.runner.invoke(ctl, ['edit-config', 'dummy'])
             assert result.exit_code == 1
             assert 'The config key does not exist in the cluster dummy' in result.output
+
+    @patch('patroni.dcs.etcd.Etcd.set_config_value')
+    def test_edit_config_not_a_mapping(self, mock_set_config_value):
+        for option in ('--apply', '--replace'):
+            for content, kind in (('', 'empty'), ('# only a comment\n', 'empty'),
+                                  ('- foo\n', 'of type list'), ('5\n', 'of type int')):
+                with self.subTest(option=option, content=content):
+                    result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force', option, '-'], input=content)
+                    self.assertEqual(result.exit_code, 1)
+                    self.assertIn('the provided document is ' + kind, result.output)
+
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as temp_dir:
+                empty = os.path.join(temp_dir, 'empty.yml')
+                with open(empty, 'w'):
+                    pass
+                result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force', option, empty])
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn('the provided document is empty', result.output)
+
+        def clear_file(args):
+            with open(args[1], 'w'):
+                return 0
+
+        with patch('subprocess.call', Mock(side_effect=clear_file)), patch.dict(os.environ, {'EDITOR': 'true'}):
+            result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force'])
+            self.assertEqual(result.exit_code, 1)
+            self.assertIn('the provided document is empty', result.output)
+
+        mock_set_config_value.assert_not_called()
+
+    @patch('patroni.dcs.etcd.Etcd.set_config_value')
+    def test_edit_config_invalid_yaml(self, mock_set_config_value):
+        def break_file(args):
+            with open(args[1], 'w') as f:
+                f.write('ttl: [')
+            return 0
+
+        with patch('subprocess.call', Mock(side_effect=break_file)), patch.dict(os.environ, {'EDITOR': 'true'}):
+            for args, content, error in ((('--apply', '-'), 'ttl: [', 'Error: Configuration is not valid YAML'),
+                                         (('--replace', '-'), 'ttl: [', 'Error: Configuration is not valid YAML'),
+                                         (('--set', 'ttl=['), None,
+                                          'Error: Invalid YAML value in parameter setting ttl=['),
+                                         ((), None, 'Error: Configuration is not valid YAML')):
+                with self.subTest(args=args):
+                    result = self.runner.invoke(ctl, ['edit-config', 'dummy', '--force'] + list(args), input=content)
+                    self.assertEqual(result.exit_code, 1)
+                    self.assertIn(error, result.output)
+
+        mock_set_config_value.assert_not_called()
+
+    @patch('patroni.dcs.etcd.Etcd.set_config_value', return_value=True)
+    def test_edit_config_validation(self, mock_set_config_value):
+        def edit(*args, **kwargs):
+            return self.runner.invoke(ctl, ['edit-config', 'dummy', '--force'] + list(args), **kwargs)
+
+        def written():
+            return json.loads(mock_set_config_value.call_args[0][0])
+
+        for content in ('{}', 'ttl: null'):
+            with self.subTest(content=content):
+                result = edit('--replace', '-', input=content)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn('Configuration must not be empty', result.output)
+
+        for args, content, error in ((('--replace', '-'), 'synchronous_mode: quorom', 'synchronous_mode quorom'),
+                                     (('--apply', '-'), 'ttl: abc', 'ttl abc'),
+                                     (('--set', 'loop_wait=0'), None, 'loop_wait 0'),
+                                     (('--pg', 'max_connections=0'), None, 'postgresql.parameters.max_connections 0')):
+            with self.subTest(args=args, content=content):
+                result = edit(*args, input=content)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn('Invalid configuration:\n' + error, result.output)
+        mock_set_config_value.assert_not_called()
+
+        # null removes a key and isn't validated
+        cluster = get_cluster_initialized_with_leader()
+        cluster.config.data.update({'standby_cluster': {'host': 'foo'}, 'synchronous_mode_strict': 'on'})
+        with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(return_value=cluster)):
+            self.assertEqual(edit('--apply', '-', input='standby_cluster: null').exit_code, 0)
+            self.assertNotIn('standby_cluster', written())
+
+            # An invalid value that is already there doesn't block other changes
+            self.assertEqual(edit('--set', 'loop_wait=5').exit_code, 0)
+            self.assertEqual(written()['loop_wait'], 5)
+            self.assertEqual(written()['synchronous_mode_strict'], 'on')
+
+            # but a new invalid value for the same key is reported
+            result = edit('--set', 'synchronous_mode_strict=5')
+            self.assertEqual(result.exit_code, 1)
+            self.assertIn('synchronous_mode_strict 5', result.output)
 
     @patch('patroni.ctl.request_patroni')
     def test_version(self, mock_request):

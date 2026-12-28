@@ -68,6 +68,7 @@ from .postgresql.misc import postgres_version_to_int, PostgresqlRole, Postgresql
 from .postgresql.mpp import get_mpp
 from .request import PatroniRequest
 from .utils import cluster_as_json, patch_config, polling_loop
+from .validator import Schema, validate_dynamic_config
 from .version import __version__
 
 CONFIG_DIR_PATH = click.get_app_dir('patroni')
@@ -2112,9 +2113,58 @@ def apply_config_changes(before_editing: str, data: Dict[str, Any], kvpairs: Lis
         if not pair or "=" not in pair:
             raise PatroniCtlException("Invalid parameter setting {0}".format(pair))
         key_path, value = pair.split("=", 1)
-        set_path_value(changed_data, key_path.strip().split("."), yaml.safe_load(value))
+        try:
+            parsed_value = yaml.safe_load(value)
+        except yaml.YAMLError as e:
+            raise PatroniCtlException("Invalid YAML value in parameter setting {0}: {1}".format(pair, e))
+        set_path_value(changed_data, key_path.strip().split("."), parsed_value)
 
     return format_config_for_editing(changed_data), changed_data
+
+
+def parse_yaml_config(content: Any) -> Dict[str, Any]:
+    """Parse *content* as a YAML document that holds Patroni configuration.
+
+    An empty document is rejected, so that an empty file or input never replaces the existing configuration.
+
+    :param content: YAML string or stream to parse.
+
+    :returns: the parsed configuration.
+
+    :raises:
+        :class:`PatroniCtlException`: if the document is not valid YAML, is empty or is not a mapping.
+    """
+    try:
+        data = yaml.safe_load(content)
+    except yaml.YAMLError as e:
+        raise PatroniCtlException('Configuration is not valid YAML: {0}'.format(e))
+    if not isinstance(data, dict):
+        raise PatroniCtlException('Configuration must be a YAML mapping, but the provided document is {0}'.format(
+            'empty' if data is None else 'of type ' + type(data).__name__))
+    return cast(Dict[str, Any], data)
+
+
+def validate_config_changes(data: Dict[str, Any], changed_data: Dict[str, Any]) -> None:
+    """Validate the dynamic configuration that is about to be written to the DCS.
+
+    Only problems that the current configuration doesn't already have are reported, so that an old value that doesn't
+    comply with the schema doesn't block unrelated changes.
+
+    :param data: current configuration.
+    :param changed_data: configuration after changes.
+
+    :raises:
+        :class:`PatroniCtlException`: if *changed_data* is empty or has new validation errors.
+    """
+    if not changed_data:
+        raise PatroniCtlException('Configuration must not be empty')
+
+    validate = Schema(validate_dynamic_config)
+    # The validator may fill in defaults, therefore it gets copies
+    known_errors = validate(copy.deepcopy(data))
+    errors = [error for error in validate(copy.deepcopy(changed_data)) if error not in known_errors]
+    if errors:
+        raise PatroniCtlException('Invalid configuration:\n' + '\n'.join(errors))
 
 
 def apply_yaml_file(data: Dict[str, Any], filename: str) -> Tuple[str, Dict[str, Any]]:
@@ -2124,14 +2174,17 @@ def apply_yaml_file(data: Dict[str, Any], filename: str) -> Tuple[str, Dict[str,
     :param filename: name of the YAML file, ``-`` is taken to mean standard input.
 
     :returns: tuple of human-readable and parsed data structure after changes.
+
+    :raises:
+        :class:`PatroniCtlException`: if the document is not valid YAML, is empty or is not a mapping.
     """
     changed_data = copy.deepcopy(data)
 
     if filename == '-':
-        new_options = yaml.safe_load(sys.stdin)
+        new_options = parse_yaml_config(sys.stdin)
     else:
         with open(filename) as fd:
-            new_options = yaml.safe_load(fd)
+            new_options = parse_yaml_config(fd)
 
     patch_config(changed_data, new_options)
 
@@ -2155,7 +2208,8 @@ def invoke_editor(before_editing: str, cluster_name: str) -> Tuple[str, Dict[str
     :raises:
         :class:`PatroniCtlException`: if
             * No suitable editor can be found; or
-            * Editor call exits with unexpected return code.
+            * Editor call exits with unexpected return code; or
+            * The edited document is not valid YAML, is empty or is not a mapping.
     """
     editor_cmd = os.environ.get('EDITOR')
     if not editor_cmd:
@@ -2178,7 +2232,7 @@ def invoke_editor(before_editing: str, cluster_name: str) -> Tuple[str, Dict[str
         with open(tmpfile, encoding='utf-8') as fd:
             after_editing = fd.read()
 
-        return after_editing, yaml.safe_load(after_editing)
+        return after_editing, parse_yaml_config(after_editing)
 
 
 @ctl.command('edit-config', help="Edit cluster configuration")
@@ -2214,6 +2268,7 @@ def edit_config(cluster_name: str, group: Optional[int], force: bool, quiet: boo
     :raises:
         :class:`PatroniCtlException`: if
             * Configuration is absent from DCS; or
+            * The new configuration is empty or invalid; or
             * Detected a concurrent modification of the configuration in the DCS.
     """
     dcs = get_dcs(cluster_name, group)
@@ -2245,6 +2300,8 @@ def edit_config(cluster_name: str, group: Optional[int], force: bool, quiet: boo
         if not quiet:
             click.echo("Not changed")
         return
+
+    validate_config_changes(cluster.config.data, changed_data)
 
     if not quiet:
         show_diff(before_editing, after_editing)
