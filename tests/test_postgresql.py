@@ -751,7 +751,16 @@ class TestPostgresql(BaseTestPostgresql):
     def test_query(self):
         self.p.query('select 1')
         self.assertRaises(PostgresConnectionException, self.p.query, 'RetryFailedError')
-        self.assertRaises(psycopg.ProgrammingError, self.p.query, 'blabla')
+
+        class InternalError(psycopg.DatabaseError):
+            diag = Mock(sqlstate='XX000')
+
+        with patch.object(self.p._connection, 'close') as mock_close:
+            self.assertRaises(psycopg.ProgrammingError, self.p.query, 'blabla')
+            mock_close.assert_not_called()
+            with patch.object(MockCursor, 'execute', Mock(side_effect=InternalError)):
+                self.assertRaises(InternalError, self.p.query, 'blabla')
+            mock_close.assert_called_once()
 
     @patch.object(Postgresql, 'pg_isready', Mock(return_value=PgIsReadyStatus.REJECT))
     def test_is_primary(self):

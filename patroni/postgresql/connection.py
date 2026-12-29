@@ -84,6 +84,11 @@ class NamedConnection:
                 if type(exc) in (psycopg.DatabaseError, psycopg.OperationalError):
                     self.close()
                 else:
+                    # An internal error (SQLSTATE class XX) can leave the session broken. For example, an extension
+                    # keeps a stale cache and every next query fails. We close the connection, so that the next
+                    # query gets a new session. The caller still gets the original error.
+                    if (exc.diag.sqlstate or '').startswith('XX'):
+                        self.close()
                     raise exc
             raise PostgresConnectionException('connection problems') from exc
 
