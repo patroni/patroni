@@ -98,9 +98,10 @@ class SlotsAdvanceThread(Thread):
                 self._failed = True
 
             new_lsn = self._scheduled.get(database, {}).get(slot, 0)
-            # remove slot from the self._scheduled structure if it is to be copied or if it wasn't changed
-            if copy or (new_lsn == lsn and database in self._scheduled):
-                self._scheduled[database].pop(slot)
+            # Remove slot from the self._scheduled structure if it is to be copied or if it wasn't changed.
+            # The structure could have been cleaned while we were advancing the slot, don't add the database back.
+            if database in self._scheduled and (copy or new_lsn == lsn):
+                self._scheduled[database].pop(slot, None)
                 if not self._scheduled[database]:
                     self._scheduled.pop(database)
 
@@ -129,6 +130,9 @@ class SlotsAdvanceThread(Thread):
                     self.sync_slots_in_database(database, slots)
                 except Exception as e:
                     logger.error('Failed to advance replication slots in database %s: %r', database, e)
+                    # Don't retry immediately, slots that still need to be advanced are scheduled by the next HA loop
+                    with self._condition:
+                        self._scheduled.pop(database, None)
 
     def run(self) -> None:
         """Thread main loop entrypoint.
