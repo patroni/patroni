@@ -304,6 +304,7 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
         from patroni.dcs import get_dcs
         from patroni.ha import Ha
         from patroni.postgresql import Postgresql
+        from patroni.postgresql.misc import PostgresqlState
         from patroni.request import PatroniRequest
         from patroni.version import __version__
         from patroni.watchdog import Watchdog
@@ -347,6 +348,8 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
 
         self._last_effective_role = None
         self._last_effective_pg_config = self.config['postgresql']
+        # Config files are written when Postgres is started, but not when Patroni joins Postgres that is already running
+        self._pg_config_applied = self.postgresql.state not in (PostgresqlState.RUNNING, PostgresqlState.STARTING)
 
     def ensure_dcs_access(self, sleep_time: int = 5) -> 'Cluster':
         """Continuously attempt to retrieve cluster from DCS with delay.
@@ -459,10 +462,24 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
             self._last_effective_role = ROLE_CONFIG_SUFFIX_MAP.get(self.postgresql.role)
             self._last_effective_pg_config = \
                 self.config.build_effective_postgresql_configuration(self.postgresql.role)
-            self.postgresql.reload_config(self._last_effective_pg_config, sighup)
+            self._apply_postgresql_config(sighup)
             self.dcs.reload_config(self.config)
         except Exception:
             logger.exception('Failed to reload config_file=%s', self.config.config_file)
+
+    def _apply_postgresql_config(self, sighup: bool = False) -> None:
+        """Apply the effective Postgres configuration and remember whether it has to be done again.
+
+        Config files are compared with the configuration and updated only when Postgres is running.
+
+        :param sighup: write all config files and reload Postgres even if nothing is changed.
+        """
+        from patroni.postgresql.misc import PostgresqlState
+
+        self._pg_config_applied = False  # the value for the case when reload_config() fails
+        is_running = self.postgresql.state == PostgresqlState.RUNNING
+        self.postgresql.reload_config(self._last_effective_pg_config, sighup)
+        self._pg_config_applied = is_running
 
     @property
     def tags(self) -> Dict[str, Any]:
@@ -520,9 +537,12 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
         Run an HA cycle and schedule the next cycle run. If any dynamic configuration change request is detected, apply
         the change and cache the new dynamic configuration values in ``patroni.dynamic.json`` file under Postgres data
         directory.
+
+        If the Postgres configuration couldn't be applied when it was received, because Postgres was starting or because
+        Patroni has just joined running Postgres, apply it as soon as Postgres is running.
         """
         from patroni.config import ROLE_CONFIG_SUFFIX_MAP
-        from patroni.postgresql.misc import PostgresqlRole
+        from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
         from patroni.utils import deep_compare
 
         logger.info(self.ha.run_cycle())
@@ -531,12 +551,17 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
         if self.dcs.cluster and self.dcs.cluster.config and self.dcs.cluster.config.data \
                 and self.config.set_dynamic_configuration(self.dcs.cluster.config):
             self.reload_config()
+
+        if not self._pg_config_applied and self.postgresql.state == PostgresqlState.RUNNING \
+                and self.ha.cluster.config is not None:  # it is known whether hot_standby_feedback must be enforced
+            # We don't know what is already applied, therefore all config files have to be written
+            self.reload_config(sighup=True)
         elif self._last_effective_role != ROLE_CONFIG_SUFFIX_MAP.get(self.postgresql.role):
             self._last_effective_role = ROLE_CONFIG_SUFFIX_MAP.get(self.postgresql.role)
             new_effective_pg_config = self.config.build_effective_postgresql_configuration(self.postgresql.role)
             if not deep_compare(self._last_effective_pg_config, new_effective_pg_config):
                 self._last_effective_pg_config = new_effective_pg_config
-                self.postgresql.reload_config(self._last_effective_pg_config)
+                self._apply_postgresql_config()
 
         if self.postgresql.role != PostgresqlRole.UNINITIALIZED:
             self.config.save_cache()

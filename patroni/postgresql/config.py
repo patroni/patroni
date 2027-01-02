@@ -497,7 +497,7 @@ class ConfigHandler(object):
     def load_current_server_parameters(self) -> None:
         """Read GUC's values from ``pg_settings`` when Patroni is joining the the postgres that is already running."""
         exclude = [name.lower() for name, value in self.CMDLINE_OPTIONS.items() if value[1] == _false_validator]
-        keep_values = {k: self._server_parameters[k] for k in exclude}
+        keep_values = {k: self._server_parameters[k] for k in exclude if k in self._server_parameters}
         server_parameters = CaseInsensitiveDict({r[0]: r[1] for r in self._postgresql.query(
             "SELECT name, pg_catalog.current_setting(name) FROM pg_catalog.pg_settings"
             " WHERE (source IN ('command line', 'environment variable') OR sourcefile = %s"
@@ -516,9 +516,28 @@ class ConfigHandler(object):
 
         self._server_parameters = CaseInsensitiveDict({**server_parameters, **keep_values})
 
+    @property
+    def recovery_params_known(self) -> bool:
+        """``True`` if recovery parameters were loaded from the running replica or written by Patroni."""
+        return bool(self._recovery_params)
+
     def setup_server_parameters(self) -> None:
         self._server_parameters = self.get_server_parameters(self._config)
         self._adjust_recovery_parameters()
+
+    @contextmanager
+    def update_server_parameters(self) -> Generator[None, None, None]:
+        """Update server parameters that are calculated differently after executing the ``with`` block.
+
+        Other parameters must stay as is, because after "joining" running Postgres they contain
+        the current values from ``pg_settings`` until the configuration is applied.
+        """
+        old_parameters = self.get_server_parameters(self._config)
+        yield
+        new_parameters = self.get_server_parameters(self._config)
+        for name in {*old_parameters, *new_parameters}:
+            if old_parameters.get(name) != new_parameters.get(name):
+                self._set_server_parameter(name, new_parameters.get(name))
 
     def try_to_create_dir(self, d: str, msg: str) -> None:
         d = os.path.join(self._postgresql.data_dir, d)
@@ -642,9 +661,6 @@ class ConfigHandler(object):
             os.rename(self._postgresql_conf, self._postgresql_base_conf)
 
         configuration = configuration or self._server_parameters.copy()
-        # Due to the permanent logical replication slots configured we have to enable hot_standby_feedback
-        if self._postgresql.enforce_hot_standby_feedback:
-            configuration['hot_standby_feedback'] = 'on'
 
         with self.config_writer(self._postgresql_conf) as f:
             include = self._config.get('custom_conf') or self._postgresql_base_conf_name
@@ -1270,6 +1286,10 @@ class ConfigHandler(object):
                 parameters.pop('synchronized_standby_slots', None)
             else:
                 parameters['synchronized_standby_slots'] = synchronized_standby_slots
+
+        # Due to the permanent logical replication slots configured we have to enable hot_standby_feedback
+        if self._postgresql.enforce_hot_standby_feedback:
+            parameters['hot_standby_feedback'] = 'on'
 
         # Handle hot_standby <-> replica rename
         if parameters.get('wal_level') == ('hot_standby' if self._postgresql.major_version >= 90600 else 'replica'):

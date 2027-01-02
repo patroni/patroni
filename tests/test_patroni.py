@@ -687,6 +687,50 @@ class TestPatroni(unittest.TestCase):
         self.assertTrue(mock_pg_reload.called)
         self.assertEqual(self.p._last_effective_role, PostgresqlRole.PRIMARY)
 
+    @patch('patroni.config.Config.save_cache', Mock())
+    @patch('patroni.config.Config.set_dynamic_configuration', Mock(return_value=False))
+    @patch.object(Postgresql, 'reload_config')
+    def test_run_cycle_applies_pending_configuration(self, mock_pg_reload):
+        """Test that _run_cycle applies the configuration that couldn't be applied when it was received."""
+        self.p.ha.run_cycle = Mock(return_value='no action')
+        self.p.ha.dcs.watch = Mock(return_value=True)
+        self.p.ha.cluster = Mock(config=ClusterConfig(1, {}, 1))
+        self.p.config['postgresql']['parameters_primary'] = {'work_mem': '128MB'}
+        self.p.postgresql.set_role(PostgresqlRole.PRIMARY)
+        self.p._last_effective_role = PostgresqlRole.PRIMARY
+
+        # Postgres is still starting, the configuration can't be applied
+        self.p.postgresql.set_state(PostgresqlState.STARTING)
+        self.p.reload_config()
+        mock_pg_reload.assert_called_once()
+        mock_pg_reload.reset_mock()
+        self.p._run_cycle()
+        mock_pg_reload.assert_not_called()
+
+        # The cluster isn't loaded from DCS yet
+        self.p.postgresql.set_state(PostgresqlState.RUNNING)
+        with patch.object(self.p.ha, 'cluster', Cluster.empty()):
+            self.p._run_cycle()
+        mock_pg_reload.assert_not_called()
+
+        # The configuration remains pending when it failed
+        mock_pg_reload.side_effect = Exception
+        self.p._run_cycle()
+        mock_pg_reload.assert_called_once()
+        mock_pg_reload.reset_mock(side_effect=True)
+
+        # All config files must be written, with parameters of the current role
+        self.p._run_cycle()
+        mock_pg_reload.assert_called_once()
+        config, sighup = mock_pg_reload.call_args[0]
+        self.assertEqual(config['parameters']['work_mem'], '128MB')
+        self.assertTrue(sighup)
+
+        # Nothing is pending
+        mock_pg_reload.reset_mock()
+        self.p._run_cycle()
+        mock_pg_reload.assert_not_called()
+
     def test_nosync(self):
         self.p.tags['nosync'] = True
         self.assertTrue(self.p.nosync)

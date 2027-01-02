@@ -30,6 +30,7 @@ from patroni.postgresql.bootstrap import Bootstrap
 from patroni.postgresql.callback_executor import CallbackAction
 from patroni.postgresql.config import _conninfo_dsn_parse, _false_validator, ConfigHandler, ConfigWriter, get_param_diff
 from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
+from patroni.postgresql.mpp import get_mpp
 from patroni.postgresql.postmaster import PostmasterProcess
 from patroni.postgresql.validator import _get_postgres_guc_validators, _load_postgres_gucs_validators, \
     _read_postgres_gucs_validators_file, Bool, Enum, EnumBool, Integer, InvalidGucValidatorsFile, Real, \
@@ -121,6 +122,7 @@ class TestPostgresql(BaseTestPostgresql):
     @patch.object(Postgresql, 'available_gucs', mock_available_gucs)
     def setUp(self):
         super(TestPostgresql, self).setUp()
+        self.p.config.reload_config(self.p.config._config)
         self.p.config.write_postgresql_conf()
 
     @patch('patroni.postgresql.time.sleep', Mock())
@@ -1425,8 +1427,38 @@ class TestPostgresql(BaseTestPostgresql):
             self.p.config._write_recovery_params(Mock(), {'recovery_target_action': 'PROMOTE'})
 
     @patch.object(Postgresql, 'is_running', Mock(return_value=True))
+    @patch.object(Postgresql, 'reload', Mock())
+    @patch.object(ConfigHandler, 'write_postgresql_conf', Mock())
     def test_set_enforce_hot_standby_feedback(self):
+        server_parameters = self.p.config._server_parameters
+        server_parameters['work_mem'] = '7MB'  # the current value, it isn't known to the configuration
+        self.assertNotIn('hot_standby_feedback', server_parameters)
         self.p.set_enforce_hot_standby_feedback(True)
+        self.assertEqual(server_parameters['hot_standby_feedback'], 'on')
+        self.assertEqual(server_parameters['work_mem'], '7MB')
+        self.p.set_enforce_hot_standby_feedback(False)
+        self.assertNotIn('hot_standby_feedback', server_parameters)
+
+        # the configured value is restored when enforcement is disabled
+        with patch.dict(self.p.config._config['parameters'], {'hot_standby_feedback': 'off'}):
+            self.p.set_enforce_hot_standby_feedback(True)
+            self.assertEqual(server_parameters['hot_standby_feedback'], 'on')
+            self.p.set_enforce_hot_standby_feedback(False)
+            self.assertEqual(server_parameters['hot_standby_feedback'], 'off')
+
+    @patch.object(ConfigHandler, 'write_postgresql_conf')
+    def test_reload_config_enforced_hot_standby_feedback(self, mock_write_conf):
+        self.p.set_state(PostgresqlState.RUNNING)
+        self.p.config._server_parameters['hot_standby_feedback'] = 'on'  # the current value after joining
+        settings = CaseInsensitiveDict({name: (name, value, None, 'string', 'sighup')
+                                        for name, value in self.p.config._server_parameters.items()})
+        self.p.set_enforce_hot_standby_feedback(True)
+        mock_write_conf.reset_mock()
+        with patch.object(ConfigHandler, '_get_pg_settings', Mock(return_value=settings)), \
+                patch('patroni.postgresql.config.logger.info') as mock_info:
+            self.p.config.reload_config(self.p.config._config)
+        mock_info.assert_called_once_with('No PostgreSQL configuration items changed, nothing to reload.')
+        mock_write_conf.assert_not_called()
 
     @patch.object(Postgresql, 'major_version', PropertyMock(return_value=140000))
     @patch.object(Postgresql, '_cluster_info_state_get', Mock(return_value=True))
@@ -1747,6 +1779,51 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertIsInstance(gucs, CaseInsensitiveSet)
         self.assertEqual(gucs, mock_available_gucs.return_value)
 
+    @patch('patroni.postgresql.CallbackExecutor', Mock())
+    @patch('patroni.postgresql.config.get_postgres_version', Mock(return_value='14.0'))
+    @patch.object(Postgresql, 'get_major_version', Mock(return_value=140000))
+    @patch.object(Postgresql, 'is_running', Mock(return_value=True))
+    def test_join_running_postgres(self):
+        # config files are written after the first HA loop
+        with patch.object(ConfigHandler, 'replace_pg_hba') as mock_replace_pg_hba, \
+                patch.object(ConfigHandler, 'write_postgresql_conf') as mock_write_conf:
+            p = Postgresql(self.p.config._config, get_mpp({}))
+        self.assertEqual(p.state, PostgresqlState.RUNNING)
+        mock_replace_pg_hba.assert_not_called()
+        mock_write_conf.assert_not_called()
+
+    @patch('patroni.postgresql.CallbackExecutor', Mock())
+    @patch('patroni.postgresql.config.get_postgres_version', Mock(return_value='14.0'))
+    @patch.object(Postgresql, 'get_major_version', Mock(return_value=140000))
+    @patch.object(Postgresql, 'is_running', Mock(return_value=True))
+    @patch.object(Postgresql, 'is_primary', Mock(return_value=False))
+    @patch.object(Postgresql, 'reload', Mock())
+    @patch.object(ConfigHandler, 'write_postgresql_conf')
+    def test_join_starting_standby(self, mock_write_conf):
+        with patch.object(Postgresql, 'pg_isready', Mock(return_value=PgIsReadyStatus.REJECT)):
+            p = Postgresql(self.p.config._config, get_mpp({}))
+        self.assertEqual(p.state, PostgresqlState.STARTING)
+        self.assertFalse(p.config.recovery_params_known)
+
+        # postgresql.conf isn't written without recovery parameters
+        p.set_enforce_hot_standby_feedback(True)
+        self.assertTrue(p.enforce_hot_standby_feedback)
+        mock_write_conf.assert_not_called()
+
+        # current parameters are loaded when startup is finished
+        with patch.object(Postgresql, 'pg_isready', Mock(return_value=PgIsReadyStatus.RUNNING)):
+            self.assertFalse(p.check_for_startup())
+        self.assertTrue(p.config.recovery_params_known)
+        p.set_enforce_hot_standby_feedback(False)
+        mock_write_conf.assert_called_once()
+
+        # current parameters are already known when Postgres is started by Patroni
+        p.set_state(PostgresqlState.STARTING)
+        p._Postgresql__cb_pending = CallbackAction.ON_START
+        with patch.object(ConfigHandler, 'load_current_server_parameters') as mock_load:
+            self.assertFalse(p.check_for_startup())
+            mock_load.assert_not_called()
+
     def test_primary_conninfo_application_name(self):
         local_member = Member(0, 'primary', 1, {'conn_url': 'postgres://replicator@127.0.0.1/postgres'})
         params = self.p.config.primary_conninfo_params(local_member)
@@ -1796,6 +1873,12 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertEqual(dict(self.p.config._recovery_params),
                          {'primary_conninfo': {'host': 'a', 'port': '5433', 'passfile': '/blabla', 'sslmode': 'prefer',
                           'gssencmode': 'prefer', 'channel_binding': 'prefer', 'sslnegotiation': 'postgres'}})
+
+        # values of parameters defined by Patroni aren't loaded, even if they are missing in the configuration
+        del self.p.config._server_parameters['cluster_name']
+        with patch.object(Postgresql, 'query', Mock(return_value=[('work_mem', '4MB')])):
+            self.p.config.load_current_server_parameters()
+        self.assertEqual({'work_mem', 'listen_addresses', 'port'}, set(self.p.config._server_parameters))
 
     def test_format_dsn(self):
         params = {'host': '1', 'port': 2, 'target_session_attrs': 'read-write', 'gssencmode': 'prefer',

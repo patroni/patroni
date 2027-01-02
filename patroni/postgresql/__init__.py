@@ -107,6 +107,7 @@ class Postgresql(ClusterSite):
         self.set_role(PostgresqlRole.UNINITIALIZED)
         self.bootstrap = Bootstrap(self)
         self.bootstrapping = False
+        self._enforce_hot_standby_feedback = False
         self.config = ConfigHandler(self, config)
         self.config.check_directories()
 
@@ -142,7 +143,6 @@ class Postgresql(ClusterSite):
 
         self._cluster_info_state = {}
         self._should_query_slots = True
-        self._enforce_hot_standby_feedback = False
         self._cached_replica_timeline = None
 
         # Last known running process
@@ -156,22 +156,9 @@ class Postgresql(ClusterSite):
             self.check_startup_state_changed()
 
         if self.state == PostgresqlState.RUNNING:  # we are "joining" already running postgres
-            # we know that PostgreSQL is accepting connections and can read some GUC's from pg_settings
-            self.config.load_current_server_parameters()
-
+            # Config files are updated after the first HA loop (see Patroni._run_cycle()), because only then we know
+            # whether this node is a standby leader, and whether hot_standby_feedback must be enforced.
             self.set_role(PostgresqlRole.PRIMARY if self.is_primary() else PostgresqlRole.REPLICA)
-
-            hba_saved = self.config.replace_pg_hba()
-            ident_saved = self.config.replace_pg_ident()
-            hosts_saved = self.config.replace_pg_hosts()
-
-            if self.major_version < 120000 or self.role == PostgresqlRole.PRIMARY:
-                # If PostgreSQL is running as a primary or we run PostgreSQL that is older than 12 we can
-                # call reload_config() once again (the first call happened in the ConfigHandler constructor),
-                # so that it can figure out if config files should be updated and pg_ctl reload executed.
-                self.config.reload_config(config, sighup=bool(hba_saved or ident_saved or hosts_saved))
-            elif hba_saved or ident_saved or hosts_saved:
-                self.reload()
         elif not self.is_running() and self.role == PostgresqlRole.PRIMARY:
             self.set_role(PostgresqlRole.DEMOTED)
 
@@ -491,8 +478,11 @@ class Postgresql(ClusterSite):
     def set_enforce_hot_standby_feedback(self, value: bool) -> None:
         # If we enable or disable the hot_standby_feedback we need to update postgresql.conf and reload
         if self._enforce_hot_standby_feedback != value:
-            self._enforce_hot_standby_feedback = value
-            if self.is_running():
+            with self.config.update_server_parameters():
+                self._enforce_hot_standby_feedback = value
+            # Recovery parameters aren't known while the replica that we are "joining" is starting. We must not remove
+            # them from postgresql.conf, therefore it is written when startup is finished (see Patroni._run_cycle()).
+            if self.is_running() and (self.config.recovery_params_known or not self.is_starting()):
                 self.config.write_postgresql_conf()
                 self.reload()
 
@@ -1152,6 +1142,9 @@ class Postgresql(ClusterSite):
                 # Let the main loop of run cycle clean up the mess.
                 logger.warning("%s status returned from pg_isready",
                                "Unknown" if ready == PgIsReadyStatus.UNKNOWN else "Invalid")
+            if self.__cb_pending is None:  # Postgres wasn't started by us, i.e. we are "joining" it
+                # we know that PostgreSQL is accepting connections and can read some GUC's from pg_settings
+                self.config.load_current_server_parameters()
             self.set_state(PostgresqlState.RUNNING)
             self.slots_handler.schedule()
             self.config.save_configuration_files(True)
