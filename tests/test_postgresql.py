@@ -1441,12 +1441,19 @@ class TestPostgresql(BaseTestPostgresql):
             ("restrict_nonsystem_relation_kind", 'view', 160005),
             ('fork_specific_param', 'no_validation_file', 170001),
             ('compute_query_id', 'regress', 140003),
+            ('debug_logical_replication_streaming', 'immediate', 160000),
             ('autovacuum', 'f', 140003),
         )
         for i in not_none_values:
             self.assertIsNotNone(
                 transform_postgresql_parameter_value(i[2], i[0], i[1], mock_available_gucs.return_value)
             )
+
+        # the lowest value of maintenance_work_mem is 64kB since PostgreSQL 17 and 1MB before
+        for version, value in ((160000, 1024), (170000, '512kB')):
+            self.assertEqual(transform_postgresql_parameter_value(version, 'maintenance_work_mem', '512kB',
+                                                                  mock_available_gucs.return_value), value)
+        mock_warning.reset_mock()
 
         none_values = (
             ("archive_cleanup_command", 'foo', 160003, False),  # name, value, version, unexpected param
@@ -1455,6 +1462,8 @@ class TestPostgresql(BaseTestPostgresql):
             ('compute_query_id', 'regress', 140002, False),
             ('compute_query_id', 'f', 140003, False),  # enum parameters don't accept prefixes of boolean values
             ('autovacuum', 'o', 140003, False),
+            ('debug_logical_replication_streaming', 'immediate', 150000, True),
+            ('logical_replication_mode', 'immediate', 160000, True),
         )
         for i in none_values:
             self.assertIsNone(

@@ -363,6 +363,12 @@ class TestConfig(unittest.TestCase):
         expected_params.pop('max_connections')
         self.assertEqual(self.config._process_postgresql_parameters(input_params), expected_params)
 
+        # values higher than the maximum are rejected by PostgreSQL
+        for name in ('max_connections', 'max_worker_processes', 'max_prepared_transactions', 'max_wal_senders',
+                     'max_replication_slots'):
+            self.assertEqual(self.config._process_postgresql_parameters({name: 262143}), {name: 262143})
+            self.assertEqual(self.config._process_postgresql_parameters({name: 262144}), {})
+
         # boolean parameters accept the same prefixes as PostgreSQL
         expected_params.update({'track_commit_timestamp': 't', 'wal_log_hints': 'f'})
         input_params.update({'track_commit_timestamp': 't', 'wal_log_hints': 'f'})

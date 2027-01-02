@@ -55,7 +55,7 @@ For the parameters below, PostgreSQL does not require equal values among the pri
 - **wal_keep_size**: default value 128MB, minimal value 16MB
 - **wal_log_hints**: on
 
-These parameters are validated to ensure they are sane, or meet a minimum value.
+These parameters are validated to ensure they are sane, or meet a minimum value. The maximum value of **max_connections**, **max_worker_processes**, **max_prepared_transactions**, **max_wal_senders**, and **max_replication_slots** is 262143, the same as in PostgreSQL. An invalid value is replaced with the default one.
 
 There are some other Postgres parameters controlled by Patroni:
 

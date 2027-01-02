@@ -412,7 +412,7 @@ parameters:
     version_from: 160000
   debug_logical_replication_streaming:
   - type: Enum
-    version_from: 170000
+    version_from: 160000
     possible_values:
     - buffered
     - immediate
@@ -1098,13 +1098,6 @@ parameters:
   log_truncate_on_rotation:
   - type: Bool
     version_from: 90300
-  logical_replication_mode:
-  - type: Enum
-    version_from: 160000
-    version_till: 170000
-    possible_values:
-    - buffered
-    - immediate
   maintenance_io_concurrency:
   - type: Integer
     version_from: 130000
@@ -1113,12 +1106,12 @@ parameters:
   maintenance_work_mem:
   - type: Integer
     version_from: 90300
-    version_till: 180000
+    version_till: 170000
     min_val: 1024
     max_val: 2147483647
     unit: kB
   - type: Integer
-    version_from: 180000
+    version_from: 170000
     min_val: 64
     max_val: 2147483647
     unit: kB
