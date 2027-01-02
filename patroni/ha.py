@@ -2456,11 +2456,32 @@ class Ha(object):
             return 'failed to start postgres'
         return None
 
-    def cancel_initialization(self) -> None:
-        logger.info('removing initialize key after failed attempt to bootstrap the cluster')
-        self.dcs.cancel_initialization()
-        self.state_handler.stop('immediate', stop_timeout=self.patroni.config['retry_timeout'])
-        self.state_handler.move_data_directory()
+    def cancel_initialization(self, sync_state: Optional[SyncState] = None, sync_attempted: bool = False) -> None:
+        # Do not let another node initialize the cluster while the failed bootstrap's PostgreSQL is still running.
+        if self.state_handler.stop('immediate', stop_timeout=self.patroni.config['retry_timeout']):
+            self.state_handler.move_data_directory()
+            # An unacknowledged write may have created the initial sync state. Use its observed version
+            # only for a conditional delete while still holding the initialization key.
+            if sync_attempted and sync_state is None:
+                try:
+                    observed = self.dcs.get_cluster().sync
+                    if observed.leader == self.state_handler.name and not observed.voters and observed.quorum == 0:
+                        sync_state = observed
+                except DCSError:
+                    logger.exception('Failed to read sync key after bootstrap failure')
+            if sync_state is not None and sync_state.version is not None:
+                try:
+                    self.dcs.delete_sync_state(sync_state.version)
+                except DCSError:
+                    logger.exception('Failed to remove sync key after bootstrap failure')
+            logger.info('removing initialize key after failed attempt to bootstrap the cluster')
+            try:
+                if not self.dcs.cancel_initialization():
+                    logger.error('Failed to remove initialize key after bootstrap failure')
+            except DCSError:
+                logger.exception('Failed to remove initialize key after bootstrap failure')
+        else:
+            logger.error('Retaining initialize key because PostgreSQL could not be stopped')
         raise PatroniFatalException('Failed to bootstrap cluster')
 
     def post_bootstrap(self) -> str:
@@ -2479,18 +2500,39 @@ class Ha(object):
                                                      args=(self.patroni.config['bootstrap'], self._async_response))
             return ret or 'running post_bootstrap'
 
+        sync_state = None
+        synchronous = self.is_synchronous_mode()
+        quorum = synchronous and self.is_quorum_commit_mode()
+        if synchronous and not quorum:
+            self.state_handler.sync_handler.set_synchronous_standby_names([], global_config.min_synchronous_nodes)
+            # Confirm the initial synchronous state before publishing a leader. Refresh the DCS version
+            # before a single retry: an unacknowledged write may have created the object. A read alone
+            # is not confirmation because some backends serve a cached view of the cluster.
+            # Do this before activating the watchdog: the DCS operations may exceed its timeout.
+            for attempt in range(2):
+                try:
+                    sync_version = (self.dcs.get_cluster() if attempt else self.cluster).sync.version
+                    sync_state = self.dcs.write_sync_state(self.state_handler.name, [], 0, version=sync_version)
+                except DCSError:
+                    sync_state = None
+                if sync_state is not None:
+                    break
+            if sync_state is None:
+                logger.error('Cancelling bootstrap because synchronous replication state was not confirmed')
+                self.cancel_initialization(sync_attempted=True)
+
         self.state_handler.bootstrapping = False
         # A standby leader isn't a primary, enforce_follow_remote_member() doesn't activate the watchdog either
         if not self.is_standby_cluster() and not self.watchdog.activate():
             logger.error('Cancelling bootstrap because watchdog activation failed')
-            self.cancel_initialization()
+            self.cancel_initialization(sync_state)
 
         self._rewind.ensure_checkpoint_after_promote(self.wakeup)
         self.dcs.initialize(create_new=(self.cluster.initialize is None), sysid=self.state_handler.sysid)
         self.dcs.set_config_value(json.dumps(self.patroni.config.dynamic_configuration, separators=(',', ':')))
         self.dcs.take_leader()
         self.set_is_leader(True)
-        if self.is_synchronous_mode():
+        if quorum:
             self.state_handler.sync_handler.set_synchronous_standby_names([], global_config.min_synchronous_nodes)
         self.state_handler.call_nowait(CallbackAction.ON_START)
         self.load_cluster_from_dcs()

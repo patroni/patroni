@@ -977,8 +977,177 @@ class TestHa(PostgresInit):
         self.assertEqual(self.ha.run_cycle(), 'waiting for end of recovery after bootstrap')
         self.p.is_primary = true
         self.ha.is_synchronous_mode = true
-        self.assertEqual(self.ha.run_cycle(), 'running post_bootstrap')
-        self.assertEqual(self.ha.run_cycle(), 'initialized a new cluster')
+        with patch.object(self.ha.dcs, 'write_sync_state',
+                          return_value=SyncState(1, self.p.name, None, 0)):
+            self.assertEqual(self.ha.run_cycle(), 'running post_bootstrap')
+            self.assertEqual(self.ha.run_cycle(), 'initialized a new cluster')
+
+    @patch('patroni.psycopg.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.quote_ident', Mock())
+    @patch.object(Postgresql, 'connection', Mock(return_value=None))
+    def test_bootstrap_writes_sync_state(self):
+        self.ha.cluster = get_cluster_not_initialized_without_leader()
+        self.e.initialize = true
+        self.assertEqual(self.ha.bootstrap(), 'trying to bootstrap a new cluster')
+        self.p.is_primary = false
+        self.assertEqual(self.ha.run_cycle(), 'waiting for end of recovery after bootstrap')
+        self.p.is_primary = true
+        self.ha.is_synchronous_mode = true
+        with patch.object(self.ha.dcs, 'write_sync_state',
+                          return_value=SyncState(1, self.p.name, None, 0)) as write_sync_state:
+            self.assertEqual(self.ha.run_cycle(), 'running post_bootstrap')
+            self.assertEqual(self.ha.run_cycle(), 'initialized a new cluster')
+            write_sync_state.assert_called_once_with(self.ha.state_handler.name, [], 0, version=None)
+
+    @patch('patroni.psycopg.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.connect', psycopg_connect)
+    @patch('patroni.postgresql.mpp.citus.quote_ident', Mock())
+    @patch.object(Postgresql, 'connection', Mock(return_value=None))
+    def test_bootstrap_does_not_write_sync_state(self):
+        for sync_mode, quorum_commit in ((false, false), (true, true)):
+            self.ha.cluster = get_cluster_not_initialized_without_leader()
+            self.e.initialize = true
+            self.assertEqual(self.ha.bootstrap(), 'trying to bootstrap a new cluster')
+            self.p.is_primary = false
+            self.assertEqual(self.ha.run_cycle(), 'waiting for end of recovery after bootstrap')
+            self.p.is_primary = true
+            self.ha.is_synchronous_mode = sync_mode
+            self.ha.is_quorum_commit_mode = quorum_commit
+            with patch.object(self.ha.dcs, 'write_sync_state', Mock(return_value=True)) as write_sync_state:
+                self.assertEqual(self.ha.run_cycle(), 'running post_bootstrap')
+                self.assertEqual(self.ha.run_cycle(), 'initialized a new cluster')
+                write_sync_state.assert_not_called()
+            # reset the state so the next iteration of the loop starts from scratch
+            self.ha.set_is_leader(False)
+
+    def test_bootstrap_sync_write_failure(self):
+        self.ha.cluster = get_cluster_bootstrapping_without_leader()
+        self.ha.is_synchronous_mode = true
+        self.ha.is_quorum_commit_mode = false
+        self.p.is_running = true
+        self.p.bootstrapping = True
+        self.ha._async_response.complete(True)
+        with patch.object(self.ha.dcs, 'write_sync_state', return_value=None) as write, \
+                patch.object(self.ha.dcs, 'get_cluster', return_value=self.ha.cluster) as read, \
+                patch.object(self.ha.dcs, 'initialize') as initialize, \
+                patch.object(self.ha.dcs, 'set_config_value') as set_config, \
+                patch.object(self.ha.dcs, 'take_leader') as take_leader, \
+                patch.object(self.ha.dcs, 'cancel_initialization') as cancel, \
+                patch.object(self.p, 'stop') as stop, patch.object(self.p, 'move_data_directory') as move, \
+                patch.object(self.p, 'call_nowait') as callback:
+            self.assertRaises(PatroniFatalException, self.ha.post_bootstrap)
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(read.call_count, 2)
+            cancel.assert_called_once()
+            stop.assert_called_once()
+            move.assert_called_once()
+            initialize.assert_not_called()
+            set_config.assert_not_called()
+            take_leader.assert_not_called()
+            callback.assert_not_called()
+
+    def test_bootstrap_cancel_preserves_initialize_key_if_stop_fails(self):
+        with patch.object(self.p, 'stop', return_value=False) as stop, \
+                patch.object(self.ha.dcs, 'cancel_initialization') as cancel, \
+                patch.object(self.p, 'move_data_directory') as move:
+            self.assertRaises(PatroniFatalException, self.ha.cancel_initialization)
+            stop.assert_called_once()
+            cancel.assert_not_called()
+            move.assert_not_called()
+
+    def test_bootstrap_cancel_stops_postgres_before_releasing_initialize_key(self):
+        operations = Mock()
+        operations.stop.return_value = True
+        operations.cancel.side_effect = DCSError('unavailable')
+        with patch.object(self.p, 'stop', side_effect=lambda *args, **kwargs: operations.stop()), \
+                patch.object(self.p, 'move_data_directory', side_effect=lambda: operations.move()), \
+                patch.object(self.ha.dcs, 'cancel_initialization', side_effect=lambda: operations.cancel()):
+            self.assertRaises(PatroniFatalException, self.ha.cancel_initialization)
+            self.assertEqual([c[0] for c in operations.mock_calls], ['stop', 'move', 'cancel'])
+
+    def test_bootstrap_watchdog_failure_cleans_confirmed_sync_state(self):
+        self.ha.cluster = get_cluster_bootstrapping_without_leader()
+        self.ha.is_synchronous_mode = true
+        self.ha.is_quorum_commit_mode = false
+        self.p.is_running = true
+        self.p.bootstrapping = True
+        self.ha._async_response.complete(True)
+        sync = SyncState(1, self.p.name, None, 0)
+        operations = Mock()
+        operations.stop.return_value = True
+        with patch.object(self.ha.dcs, 'write_sync_state', return_value=sync), \
+                patch.object(self.ha.watchdog, 'activate', return_value=False), \
+                patch.object(self.p, 'stop', side_effect=lambda *args, **kwargs: operations.stop()), \
+                patch.object(self.p, 'move_data_directory', side_effect=lambda: operations.move()), \
+                patch.object(self.ha.dcs, 'delete_sync_state',
+                             side_effect=lambda version: operations.delete(version)), \
+                patch.object(self.ha.dcs, 'cancel_initialization', side_effect=lambda: operations.cancel()), \
+                patch.object(self.ha.dcs, 'take_leader') as leader:
+            self.assertRaises(PatroniFatalException, self.ha.post_bootstrap)
+            leader.assert_not_called()
+            self.assertEqual([c[0] for c in operations.mock_calls], ['stop', 'move', 'delete', 'cancel'])
+            operations.delete.assert_called_once_with(sync.version)
+
+    def test_bootstrap_sync_dcs_failure(self):
+        self.ha.cluster = get_cluster_bootstrapping_without_leader()
+        self.ha.is_synchronous_mode = true
+        self.ha.is_quorum_commit_mode = false
+        self.p.is_running = true
+        self.p.bootstrapping = True
+        self.ha._async_response.complete(True)
+        with patch.object(self.ha.dcs, 'write_sync_state', side_effect=DCSError('unavailable')), \
+                patch.object(self.ha.dcs, 'take_leader') as leader, \
+                patch.object(self.ha.dcs, 'cancel_initialization', side_effect=DCSError('unavailable')), \
+                patch.object(self.p, 'stop', return_value=True) as stop, \
+                patch.object(self.p, 'move_data_directory') as move:
+            self.assertRaises(PatroniFatalException, self.ha.post_bootstrap)
+            leader.assert_not_called()
+            stop.assert_called_once()
+            move.assert_called_once()
+
+    def test_bootstrap_sync_uses_existing_version(self):
+        self.ha.cluster = get_cluster("", None, [], None, SyncState.empty('old-resource-version'))
+        self.ha.is_synchronous_mode = true
+        self.ha.is_quorum_commit_mode = false
+        self.p.is_running = true
+        self.p.bootstrapping = True
+        self.ha._async_response.complete(True)
+        with patch.object(self.ha.dcs, 'write_sync_state',
+                          return_value=SyncState('new-resource-version', self.p.name, None, 0)) as write:
+            self.assertEqual(self.ha.post_bootstrap(), 'initialized a new cluster')
+            write.assert_called_once_with(self.p.name, [], 0, version='old-resource-version')
+
+    def test_bootstrap_cancel_removes_unacknowledged_sync_state_conditionally(self):
+        confirmed = get_cluster("", None, [], None, SyncState('observed-version', self.p.name, None, 0))
+        with patch.object(self.p, 'stop', return_value=True), \
+                patch.object(self.p, 'move_data_directory'), \
+                patch.object(self.ha.dcs, 'get_cluster', return_value=confirmed), \
+                patch.object(self.ha.dcs, 'delete_sync_state') as delete, \
+                patch.object(self.ha.dcs, 'cancel_initialization'):
+            self.assertRaises(PatroniFatalException, self.ha.cancel_initialization, sync_attempted=True)
+            delete.assert_called_once_with('observed-version')
+
+    def test_bootstrap_sync_unacknowledged_write(self):
+        self.ha.cluster = get_cluster_bootstrapping_without_leader()
+        self.ha.is_synchronous_mode = true
+        self.ha.is_quorum_commit_mode = false
+        self.p.is_running = true
+        self.p.bootstrapping = True
+        self.ha._async_response.complete(True)
+        operations = Mock()
+        with patch.object(self.ha.dcs, 'write_sync_state', side_effect=lambda *a, **kw: operations.write(*a, **kw)), \
+                patch.object(self.ha.dcs, 'get_cluster', side_effect=lambda: operations.read()), \
+                patch.object(self.ha.dcs, 'initialize', side_effect=lambda **kw: operations.initialize()), \
+                patch.object(self.ha.dcs, 'set_config_value', side_effect=lambda *a: operations.configure()), \
+                patch.object(self.ha.dcs, 'take_leader', side_effect=lambda: operations.leader()), \
+                patch.object(self.p, 'call_nowait', side_effect=lambda *a: operations.callback(*a)):
+            operations.write.side_effect = [None, SyncState(2, self.p.name, None, 0)]
+            operations.read.return_value = get_cluster("", None, [], None, SyncState(1, self.p.name, None, 0))
+            self.assertEqual(self.ha.post_bootstrap(), 'initialized a new cluster')
+            self.assertEqual([c[0] for c in operations.mock_calls],
+                             ['write', 'read', 'write', 'initialize', 'configure', 'leader', 'callback'])
+            self.assertEqual(operations.write.call_args_list[-1].kwargs['version'], 1)
 
     def test_bootstrap_release_initialize_key_on_failure(self):
         self.ha.cluster = get_cluster_not_initialized_without_leader()
@@ -1000,8 +1169,7 @@ class TestHa(PostgresInit):
                 patch('patroni.ha.logger.error') as mock_logger:
             self.assertEqual(self.ha.post_bootstrap(), 'running post_bootstrap')
             self.assertRaises(PatroniFatalException, self.ha.post_bootstrap)
-            self.assertTrue(mock_logger.call_args[0][0].startswith('Cancelling bootstrap because'
-                                                                   ' watchdog activation failed'))
+            mock_logger.assert_any_call('Cancelling bootstrap because watchdog activation failed')
 
     @patch('patroni.psycopg.connect', psycopg_connect)
     def test_reinitialize(self):

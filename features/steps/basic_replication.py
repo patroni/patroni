@@ -22,6 +22,11 @@ def start_patroni(context, name):
     return context.pctl.start(name)
 
 
+@step('I start {name:name} with dynamic configuration {config}')
+def start_patroni_with_dynamic_config(context, name, config):
+    return context.pctl.start(name, custom_config={'bootstrap': {'dcs': json.loads(config)}})
+
+
 @step('I start duplicate {name:name} on port {port:d}')
 def start_duplicate_patroni(context, name, port):
     config = {
